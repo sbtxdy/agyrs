@@ -59,6 +59,13 @@ impl RustWorkspaceInfo {
 }
 
 impl ImportResolver {
+    pub(crate) fn rust_lib_roots(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.rust_workspace
+            .crates_by_ident
+            .iter()
+            .filter_map(|(ident, info)| Some((ident.as_str(), info.lib_root.as_deref()?)))
+    }
+
     fn enclosing_rust_crate(&self, source_rel: &str) -> Option<&RustCrateInfo> {
         self.rust_workspace
             .crates_by_dir

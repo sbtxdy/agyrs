@@ -996,7 +996,7 @@ test("ANALYZE_ACTION_LOCKSTEP enforces the registered navigation route and rejec
   const missingActionIssues = checkAnalyzeActionLockstep(
     actions,
     [
-      { rel: "plugin/rules/AGENTS.windows.md", text: realWinRule.replace("`task_context`", "`diagnostics`") },
+      { rel: "plugin/rules/AGENTS.windows.md", text: realWinRule.replaceAll("`task_context`", "`diagnostics`") },
       goodRules[1],
     ]
   );

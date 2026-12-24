@@ -46,6 +46,7 @@ struct Context<'a> {
     borrowed: rank::BorrowedSources,
     verified: SourceVersions,
     candidate_coverage: Coverage,
+    impact_coverage: Coverage,
     budget: DualBudget,
 }
 
@@ -60,6 +61,7 @@ struct Owner {
 }
 
 struct Source {
+    fingerprint: FileFingerprint,
     path: PathBuf,
     text: String,
     symbols: Arc<[OutlineSymbol]>,
@@ -136,6 +138,7 @@ impl Context<'_> {
                 std::borrow::Cow::Owned(source) => source,
             };
             self.last_source = Some(Source {
+                fingerprint,
                 path: path.into(),
                 text,
                 symbols,
@@ -176,6 +179,9 @@ impl Context<'_> {
         if rank::retain_current_sources(self, files) {
             return result;
         }
+        // Both the deadline fallback and the retry discard the first impact scan.
+        self.candidate_coverage = Coverage::default();
+        self.impact_coverage = Coverage::default();
         if self.expired() {
             // Only direct implementation hits were independently checked by
             // source(). A stale document can invalidate every inferred link.
@@ -189,7 +195,6 @@ impl Context<'_> {
         // A changed source can alter even unrelated scores and local links.
         // Recompute once, reading only the missing and changed files from disk.
         self.verified.clear();
-        self.candidate_coverage = Coverage::default();
         self.last_source = None;
         self.missing_grammars = missing;
         self.incomplete = incomplete;
@@ -247,7 +252,7 @@ impl Context<'_> {
             if code.is_empty() && hit.infer {
                 #[cfg(test)]
                 profile_tests::mark("evidence", 0);
-                impact = self.impact(&hit.path, owner.as_ref(), None);
+                impact = self.impact(&hit.path, owner.as_ref(), None, false);
             }
             direct.push(hit.association.is_empty());
             code.push(hit.render(owner.map(|owner| (owner.name, owner.line))));
@@ -259,30 +264,106 @@ impl Context<'_> {
                 .map(|hit| hit.render(None))
                 .collect()
         };
-        let mut sections = impact.sections(code);
-        // Reserve this position in view_rev even when a later query finds a
-        // direct match, so unchanged caller and documentation sections stay aligned.
-        sections.insert(1, (LOCAL_CLUES, clues));
-        sections.extend([
-            ("Rules", group(Group::Rule)),
-            ("Related tests", group(Group::Test)),
-            ("Docs", group(Group::Doc)),
-        ]);
+        let sections = impact.sections(code, self, |sections| {
+            // Reserve the slot in view_rev even if later queries find a direct match.
+            sections.insert(1, (LOCAL_CLUES, clues));
+            sections.extend([
+                ("Rules", group(Group::Rule)),
+                ("Related tests", group(Group::Test)),
+                ("Docs", group(Group::Doc)),
+            ]);
+        });
         (sections, direct)
     }
 }
 
+fn hidden_on_first_read(title: &str, lines: &[String]) -> bool {
+    lines.is_empty() && matches!(title, LOCAL_CLUES | crate::affected_tests::callers::TITLE)
+}
+
+fn full_report_fits(sections: &Sections, context: &Context<'_>) -> bool {
+    let rev = content_rev("");
+    let mut left = context.budget.sub(&rev);
+    if !context.missing_grammars.is_empty() {
+        left = left.sub(".").sub(&rev).sub("\n## Unavailable grammars");
+        for name in &context.missing_grammars {
+            left = left
+                .sub("\n")
+                .sub(&agyrs_core::lang::grammar_unavailable(name));
+        }
+    }
+    for (title, lines) in sections {
+        left = left.sub(".").sub(&rev);
+        if hidden_on_first_read(title, lines) {
+            continue;
+        }
+        left = left.sub("\n## ").sub(title);
+        if lines.is_empty() {
+            left = left.sub("\n(no matches)");
+        }
+        for line in lines {
+            left = left.sub("\n").sub(line);
+        }
+    }
+    left.fits("[static] [partial] Task context [view_rev:]")
+}
+
+/// Show a first example from each evidence group before spending a short
+/// preview on additional callers. Keep continuation hints with their row.
+fn evidence_preview(visible: Sections, budget: DualBudget) -> String {
+    let mut primary = String::new();
+    let mut secondary = String::new();
+    let mut leads = String::new();
+    let mut rest = String::new();
+    for (title, lines) in visible {
+        if !matches!(
+            title,
+            "Unavailable grammars"
+                | "Implementation"
+                | "Possible callers"
+                | "Test callers"
+                | LOCAL_CLUES
+                | "Related tests"
+        ) {
+            secondary.push_str(&format!("\n## {title}\n{}", lines.join("\n")));
+            continue;
+        }
+        primary.push_str(&format!("\n## {title}\n{}", lines.join("\n")));
+        let keep = if title == "Unavailable grammars" {
+            lines.len()
+        } else {
+            1
+        };
+        leads.push_str(&format!("\n## {title}\n{}", lines[..keep].join("\n")));
+        if lines.len() > keep {
+            rest.push_str(&format!("\n## More {title}\n{}", lines[keep..].join("\n")));
+        }
+    }
+    if budget.fits_joined(&primary, &secondary, "") {
+        return primary + &secondary;
+    }
+    if budget.fits(&primary) && !primary.is_empty() {
+        return primary;
+    }
+    leads + &rest + &secondary
+}
+
 fn render(
-    sections: Vec<(&str, Vec<String>)>,
+    sections: Sections,
     scope: &str,
     previous: Option<&str>,
-    incomplete: bool,
+    context: &Context<'_>,
     budget: DualBudget,
 ) -> Report {
+    let incomplete = context.incomplete || context.expired();
     let mut revs = vec![content_rev(scope)];
     let mut body = String::new();
+    let mut visible = Vec::new();
     let mut prior = previous.unwrap_or_default().split('.');
-    let delta = !incomplete && prior.next() == Some(revs[0].as_str());
+    // Counts alone cannot identify changes to omitted locations.
+    let mut coverage = context.impact_coverage.clone();
+    let comparable = !incomplete && coverage.complete();
+    let delta = comparable && prior.next() == Some(revs[0].as_str());
     for (title, lines) in sections {
         let section = format!(
             "\n## {title}\n{}",
@@ -296,10 +377,12 @@ fn render(
         let show = if delta {
             prior.next() != Some(&rev)
         } else {
-            !matches!(title, LOCAL_CLUES | crate::affected_tests::callers::TITLE)
-                || !lines.is_empty()
+            !hidden_on_first_read(title, &lines)
         };
         if show {
+            if !delta && !lines.is_empty() {
+                visible.push((title, lines));
+            }
             body.push_str(&section);
         }
         revs.push(rev);
@@ -313,22 +396,38 @@ fn render(
     };
     let full = format!("{status} [view_rev:{}]{body}", revs.join("."));
     let remaining = budget.sub("[static] [partial] ");
-    let mut coverage = Coverage::default();
-    if !incomplete && remaining.fits(&full) {
+    if comparable && remaining.fits(&full) {
         return Report {
             text: full,
             coverage,
         };
     }
-    let reason = if incomplete {
+    let mut header = status.to_owned();
+    if incomplete {
         coverage.scan_gap("incomplete_scan");
-        "incomplete scan"
+        header.push_str(" [incomplete scan]");
+    }
+    // Dropping only the optional revision does not omit any results.
+    let omission = if incomplete || comparable {
+        ""
     } else {
-        coverage.omit("output_budget");
-        "omitted by budget"
+        " [results omitted]"
     };
-    let text = format!("{status} [{reason}]{body}");
-    Report::bounded(text, remaining, coverage)
+    if remaining.fits_joined(&header, omission, &body) {
+        return Report {
+            text: header + omission + &body,
+            coverage,
+        };
+    }
+    // A preview may drop entire sections before bounded() sees the text.
+    coverage.omit("output_budget");
+    header.push_str(" [omitted by budget]");
+    // On a partial first read, spend the last bytes on evidence. A changed
+    // section that became empty must still be delivered to delta readers.
+    if !delta && !visible.is_empty() && !remaining.fits_joined(&header, &body, "") {
+        body = evidence_preview(visible, remaining.sub(&header));
+    }
+    Report::bounded(header + &body, remaining, coverage)
 }
 
 pub(super) async fn run(
@@ -425,6 +524,7 @@ pub(super) async fn run(
             borrowed: Default::default(),
             verified: Default::default(),
             candidate_coverage: Coverage::default(),
+            impact_coverage: Coverage::default(),
             budget,
         };
         if request.is_closed() {
@@ -458,8 +558,8 @@ pub(super) async fn run(
                 [def] if !truncated => {
                     let owner = context.owner(&root.join(&def.rel_path), def.start_line);
                     context
-                        .impact(&def.rel_path, owner.as_ref(), symbol.owner.as_deref())
-                        .sections(code)
+                        .impact(&def.rel_path, owner.as_ref(), symbol.owner.as_deref(), true)
+                        .sections(code, &mut context, |_| {})
                 }
                 [] => vec![("No matching definition", code)],
                 _ => vec![("Ambiguous target: specify def_file or qualify symbol", code)],
@@ -508,13 +608,7 @@ pub(super) async fn run(
             args["symbol"],
             args["def_file"]
         );
-        let mut report = render(
-            sections,
-            &scope,
-            previous.as_deref(),
-            context.incomplete || context.expired(),
-            budget,
-        );
+        let mut report = render(sections, &scope, previous.as_deref(), &context, budget);
         // A partial optional graph still has a stable rendered section for since_rev.
         report.coverage.merge(&context.candidate_coverage);
         if !context.missing_grammars.is_empty() {

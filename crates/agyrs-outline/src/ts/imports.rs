@@ -59,7 +59,12 @@ pub(crate) fn source_may_have_imports(lang: FileLang, clean: &str) -> bool {
         | FileLang::Svelte => {
             clean.contains("import") || clean.contains("export") || clean.contains("require")
         }
-        FileLang::Rust => clean.contains("use") || clean.contains("mod") || clean.contains("::"),
+        FileLang::Rust => {
+            clean.contains("use")
+                || clean.contains("mod")
+                || clean.contains("::")
+                || clean.contains("extern")
+        }
         FileLang::Python => clean.contains("import"),
         FileLang::Go => clean.contains("import"),
         FileLang::C | FileLang::Cpp => clean.contains("include"),
@@ -523,16 +528,26 @@ fn collect_rust_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModule
                 }
                 WalkControl::SkipChildren
             }
-            "function_item"
-            | "impl_item"
-            | "struct_item"
-            | "enum_item"
-            | "trait_item"
-            | "const_item"
-            | "static_item"
-            | "type_item"
-            | "macro_definition"
-            | "extern_crate_declaration" => {
+            "extern_crate_declaration" => {
+                // Only an unrestricted, top-level export creates a root alias.
+                if node.parent() == Some(root)
+                    && node
+                        .child(0)
+                        .is_some_and(|child| node_text(child, src) == "pub")
+                    && !rust_is_test_item(node, src)
+                    && let Some(name) = node.child_by_field_name("name")
+                {
+                    push_import(out, node_text(name, src), "use", node, 0, true);
+                    if let Some(import) = out.last_mut() {
+                        import.alias = node
+                            .child_by_field_name("alias")
+                            .map(|alias| node_text(alias, src).to_owned());
+                    }
+                }
+                WalkControl::SkipChildren
+            }
+            "function_item" | "impl_item" | "struct_item" | "enum_item" | "trait_item"
+            | "const_item" | "static_item" | "type_item" | "macro_definition" => {
                 if rust_is_test_item(node, src) {
                     WalkControl::SkipChildren
                 } else {

@@ -99,7 +99,7 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
 
     fn call_graph_abi(&self) -> Option<&'static str> {
         // Bump for grammar, call extraction or import changes between releases.
-        Some(concat!(env!("CARGO_PKG_VERSION"), "/calls-1/full"))
+        Some(concat!(env!("CARGO_PKG_VERSION"), "/calls-2/full"))
     }
 
     fn extract_call_graph(&self, path: &Path, source: &str) -> Option<agyrs_core::CallGraphFile> {
@@ -163,6 +163,10 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
         source: &str,
     ) -> Result<(usize, usize), String> {
         self.resolve_symbol_edit_range(name, symbols, path, source, SymbolRangeKind::Delete)
+    }
+
+    fn js_module_call_exclusions(&self, path: &Path, source: &str) -> Vec<(usize, usize)> {
+        ts::js::module_call_exclusions(path, source)
     }
 
     fn has_js_test_entrypoint(&self, path: &Path, source: &str) -> bool {

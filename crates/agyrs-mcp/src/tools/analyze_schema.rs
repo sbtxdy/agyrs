@@ -33,39 +33,27 @@ pub(super) fn build_analyze_definition(inline_max_bytes: usize) -> Value {
         .join(", ");
     let mut props = Map::new();
     for (k, v) in [
-        (
-            "action",
-            s_enum(&ANALYZE_ACTIONS, "Analysis action to run."),
-        ),
+        ("action", s_enum(&ANALYZE_ACTIONS, "Analysis.")),
         ("cwd", s_str("Repository root.")),
         ("patch", s_str("Codex *** Begin Patch text (patch_impact).")),
-        (
-            "query",
-            s_str("Task keywords. Omit query and symbol for module map."),
-        ),
-        ("since_rev", s_str("Previous task_context view_rev.")),
-        (
-            "history_impact",
-            s_bool("Git co-change hints (affected_tests)."),
-        ),
+        ("query", s_str("task_context keywords. Excludes symbol.")),
+        ("since_rev", s_str("task_context view_rev.")),
+        ("history_impact", s_bool("Git co-changes (affected_tests).")),
         (
             "paths",
             s_str_array(
                 None,
                 max_paths,
                 format!(
-                    "Path limits: {path_limits}. diagnostics accepts files only. To restrict semantic_refs results, pass path for the target and paths for the scope."
+                    "Path limits: {path_limits}. diagnostics accepts files only. semantic_refs: path for the target and paths for the scope."
                 ),
             ),
         ),
         (
             "path",
-            s_str("Target file (diagnostics, semantic_refs) or project (lsp_status)."),
+            s_str("File (diagnostics, semantic_refs) or project (lsp_status)."),
         ),
-        (
-            "language",
-            s_str("LSP language for lsp_status project discovery."),
-        ),
+        ("language", s_str("lsp_status project language.")),
         ("line", s_int(1, None, "1-based line (semantic_refs).")),
         (
             "character",
@@ -91,7 +79,7 @@ pub(super) fn build_analyze_definition(inline_max_bytes: usize) -> Value {
             s_int(
                 MIN_CALLERS_PER_SYMBOL,
                 Some(MAX_CALLERS_PER_SYMBOL),
-                "Max callers per symbol.",
+                "Per symbol (diff_impact, patch_impact).",
             ),
         ),
         (
@@ -111,10 +99,13 @@ pub(super) fn build_analyze_definition(inline_max_bytes: usize) -> Value {
             "include_external",
             s_bool("Include external imports (dep_graph)."),
         ),
-        ("exclude_tests", s_bool("Skip test files.")),
+        (
+            "exclude_tests",
+            s_bool("Skip tests (dep_graph, symbol_refs, pack_context, semantic_refs only)."),
+        ),
         (
             "symbol",
-            s_str("Target (task_context impact, symbol_refs, semantic_refs)."),
+            s_str("Target (task_context, symbol_refs, semantic_refs)."),
         ),
         (
             "def_file",
@@ -177,7 +168,7 @@ pub(super) fn build_analyze_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "analyze",
         "title": "Analyze repository",
-        "description": format!("Start with task_context: module map, query for code/rules/tests or symbol for pre-edit impact. Actions: {} ({inline_max_bytes}B max).", ANALYZE_ACTIONS.join(", ")),
+        "description": format!("task_context: symbol[,def_file] for caller and test examples, query for fixes, neither for map. For exhaustive references check aliases. Limit {inline_max_bytes}B."),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object",
@@ -220,6 +211,16 @@ mod tests {
     fn analyze_shared_fields_advertise_the_union_and_document_each_action() {
         let schema = build_analyze_definition(4096);
         let props = &schema["inputSchema"]["properties"];
+        for field in ["exclude_tests", "max_callers_per_symbol"] {
+            let description = props[field]["description"].as_str().unwrap();
+            for action in arguments::action_names() {
+                assert_eq!(
+                    description.contains(action),
+                    arguments::fields(action).unwrap().contains(&field),
+                    "{field}: {action}"
+                );
+            }
+        }
         let paths = &props["paths"];
         let description = paths["description"].as_str().unwrap();
         assert_eq!(

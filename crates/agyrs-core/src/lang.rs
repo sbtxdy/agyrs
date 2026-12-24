@@ -56,6 +56,9 @@ pub fn is_test_path(path: &Path) -> bool {
             })
     };
     let named = match detect_file_lang(path) {
+        // JS/TS file names are handled by test_base. A plain test/ directory
+        // also contains helpers that should not select a test runner.
+        Some(FileLang::JavaScript | FileLang::TypeScript | FileLang::Tsx) => false,
         Some(FileLang::PowerShell) if ext.eq_ignore_ascii_case("ps1") => has_test_suffix(stem),
         Some(FileLang::Cpp | FileLang::CSharp | FileLang::Java) => {
             has_test_suffix(stem)
@@ -489,6 +492,21 @@ mod tests {
             test_base(Path::new("crates/a/src/parser_tests.rs")),
             Some("parser")
         );
+    }
+
+    #[test]
+    fn js_test_directory_is_classified_without_selecting_a_runner() {
+        for file in [
+            "test/res.js",
+            "pkg/test/unit/foo.ts",
+            "test/helpers/view.tsx",
+        ] {
+            assert!(is_test_path(Path::new(file)), "{file}");
+            assert_eq!(test_base(Path::new(file)), None);
+        }
+        for file in ["lib/test.js", "contest/app.js", "test-utils/index.ts"] {
+            assert!(!is_test_path(Path::new(file)), "{file}");
+        }
     }
 
     #[test]

@@ -545,6 +545,167 @@ pub(super) fn collect_js_pattern_idents(node: Node<'_>, ctx: &TsCtx<'_>, out: &m
     }
 }
 
+/// Resolve JSON members and shadowed calls using lexical scopes. Declarations
+/// after a use also shadow the global, and siblings on one line stay distinct.
+pub(crate) fn module_call_exclusions(path: &Path, source: &str) -> Vec<(usize, usize)> {
+    use super::walk::{
+        MAX_AST_ANALYSIS_BYTES, WalkControl, strip_utf8_bom, walk_tree_with_context,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    let Some(lang @ (FileLang::JavaScript | FileLang::TypeScript | FileLang::Tsx)) =
+        detect_file_lang(path)
+    else {
+        return Vec::new();
+    };
+    let (source, _) = strip_utf8_bom(source);
+    if source.len() > MAX_AST_ANALYSIS_BYTES {
+        return Vec::new();
+    }
+    let Some(tree) = super::extract::parse_tree_for_lang(lang, source) else {
+        return Vec::new();
+    };
+    let root = tree.root_node();
+    let ctx = TsCtx::new(source, root.end_position().row + 1);
+    let mut sites = Vec::new();
+    let mut module_functions = HashSet::new();
+    let mut module_json = false;
+    let mut shadows = Vec::new();
+    let mut names = Vec::new();
+    walk_tree_with_context(root, (root, root), |node, (block, function)| {
+        let mut scope = *block;
+        let binding = match node.kind() {
+            "member_expression" => {
+                if let Some(object) = node.child_by_field_name("object")
+                    && object.kind() == "identifier"
+                    && ctx.text(object) == "JSON"
+                    && let Some(property) = node.child_by_field_name("property")
+                    && matches!(ctx.text(property), "parse" | "stringify")
+                {
+                    sites.push((property.start_position(), "JSON", true));
+                }
+                None
+            }
+            "call_expression" => {
+                if let Some(callee) = node.child_by_field_name("function")
+                    && callee.kind() == "identifier"
+                {
+                    sites.push((callee.start_position(), ctx.text(callee), false));
+                }
+                None
+            }
+            "function_declaration"
+            | "generator_function_declaration"
+            | "method_definition"
+            | "function_expression"
+            | "generator_function"
+            | "arrow_function" => {
+                *block = node;
+                // Hoisted var bindings cover the body, excluding parameter
+                // initializers and computed method names.
+                *function = node.child_by_field_name("body").unwrap_or(node);
+                match node.kind() {
+                    "method_definition" => None,
+                    "arrow_function" => {
+                        scope = node;
+                        node.child_by_field_name("parameter")
+                    }
+                    "function_expression" | "generator_function" => {
+                        scope = node;
+                        node.child_by_field_name("name")
+                    }
+                    _ => {
+                        let name = node.child_by_field_name("name");
+                        if scope == root
+                            && let Some(name) = name
+                        {
+                            module_functions.insert(ctx.text(name));
+                        }
+                        name
+                    }
+                }
+            }
+            "statement_block" | "switch_body" | "for_statement" | "catch_clause" => {
+                *block = node;
+                scope = node;
+                node.child_by_field_name("parameter")
+            }
+            "for_in_statement" => {
+                *block = node;
+                node.child_by_field_name("kind").and_then(|kind| {
+                    scope = if kind.kind() == "var" {
+                        *function
+                    } else {
+                        node
+                    };
+                    node.child_by_field_name("left")
+                })
+            }
+            "variable_declarator" => {
+                if node
+                    .parent()
+                    .is_some_and(|p| p.kind() == "variable_declaration")
+                {
+                    scope = *function; // var, unlike let and const
+                }
+                node.child_by_field_name("name")
+            }
+            "formal_parameters" => {
+                let mut cursor = node.walk();
+                for param in node.named_children(&mut cursor) {
+                    let pattern = param.child_by_field_name("pattern").unwrap_or(param);
+                    collect_js_pattern_idents(pattern, &ctx, &mut names);
+                }
+                None
+            }
+            "class_declaration" => node.child_by_field_name("name"),
+            "import_clause" | "namespace_import" => node.named_child(0),
+            "import_specifier" => node
+                .child_by_field_name("alias")
+                .or_else(|| node.child_by_field_name("name")),
+            _ => return WalkControl::Continue,
+        };
+        if let Some(pattern) = binding {
+            collect_js_pattern_idents(pattern, &ctx, &mut names);
+        }
+        for name in names.drain(..) {
+            if scope == root {
+                module_json |= name == "JSON";
+            } else {
+                // A method's computed key is evaluated outside its parameters.
+                let start = if node.kind() == "formal_parameters" {
+                    node.start_position()
+                } else {
+                    scope.start_position()
+                };
+                shadows.push((start, scope.end_position(), name));
+            }
+        }
+        WalkControl::Continue
+    });
+    shadows.sort_unstable();
+    let mut shadows = shadows.into_iter().peekable();
+    let mut shadow_end = HashMap::new();
+    // Direct callees and bare receivers occur in source order. After entering a
+    // scope the furthest end for each name covers all nested shadowing scopes.
+    sites
+        .into_iter()
+        .filter_map(|(point, name, json_member)| {
+            while let Some((_, limit, binding)) = shadows.next_if(|(start, _, _)| *start <= point) {
+                let end = shadow_end.entry(binding).or_insert(limit);
+                *end = (*end).max(limit);
+            }
+            let local = shadow_end.get(name).is_some_and(|end| point < *end);
+            let exclude = if json_member {
+                !module_json && !local
+            } else {
+                local && module_functions.contains(name)
+            };
+            exclude.then_some((point.row + 1, point.column))
+        })
+        .collect()
+}
+
 fn ts_member_is_private(node: Node<'_>, name: &str, ctx: &TsCtx<'_>) -> bool {
     if name.starts_with('#') {
         return true;

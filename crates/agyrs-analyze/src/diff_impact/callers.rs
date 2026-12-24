@@ -1,5 +1,8 @@
 //! Concurrent cross-file caller scan and AST noise filtering for `diff_impact`.
 
+mod ranking;
+
+use self::ranking::{Candidate, FileHits};
 use super::caller_locals::RustLocals;
 use super::callers_ctor::{
     SecondaryScanInput, file_may_have_secondary_ctor_caller, is_js_ts_lang,
@@ -7,8 +10,10 @@ use super::callers_ctor::{
 };
 use super::callers_filter::{
     MethodDeclarations, Occurrence, PowerShellTargets, collect_rust_inline_test_ranges,
-    expand_one_hop_barrels, is_def_exclusion, is_non_prod_caller_path, line_in_ranges,
+    expand_one_hop_barrels, is_def_exclusion, is_python_class_def_at, is_resolver_manifest_path,
+    line_in_ranges,
 };
+use crate::dep_graph::bindings::origins::{ImportClue, Origins};
 use crate::dep_graph::resolve::ImportResolver;
 use crate::identity::{Bindings, SiteKind};
 pub(super) use crate::symbol_query::{is_ident_char, is_valid_ident_chars};
@@ -70,6 +75,7 @@ impl CallerTarget {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CallerHit {
+    pub import: Option<Arc<ImportClue>>,
     pub rel_path: String,
     pub line: usize,
     pub snippet: String,
@@ -123,32 +129,12 @@ pub(crate) fn line_calls_symbol(line: &str, symbol: &str) -> bool {
     })
 }
 
-fn is_python_class_def_at(line: &str, match_start: usize) -> bool {
-    line[..match_start]
-        .trim_end()
-        .strip_suffix("class")
-        .is_some_and(has_ident_boundary_before)
-}
-
 pub(super) fn overlaps_noise(
     line_noise: Option<&Vec<(usize, usize)>>,
     start: usize,
     end: usize,
 ) -> bool {
     line_noise.is_some_and(|spans| spans.iter().any(|&(s, e)| s < end && start < e))
-}
-
-fn is_resolver_manifest_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| {
-            name.eq_ignore_ascii_case("tsconfig.json")
-                || name.eq_ignore_ascii_case("jsconfig.json")
-                || matches!(
-                    name,
-                    "go.mod" | "Cargo.toml" | "pyproject.toml" | "setup.py" | "setup.cfg"
-                )
-        })
 }
 
 struct CallerScanFile {
@@ -160,7 +146,10 @@ struct CallerScanFile {
 
 pub(crate) enum CallerSource<'a> {
     Workspace(Option<&'a WorkspaceEngine>),
-    WorkspaceForChecks(Option<&'a WorkspaceEngine>),
+    WorkspaceForChecks {
+        engine: Option<&'a WorkspaceEngine>,
+        evidence_for: Option<&'a str>,
+    },
     /// All files are from the same Git version or in-memory patch preview.
     Snapshot {
         files: Vec<(String, String)>,
@@ -315,6 +304,7 @@ fn scan(
         }
     }
 
+    let check_json = bare_index.contains_key("stringify") || bare_index.contains_key("parse");
     let bare_re = (!bare_index.is_empty())
         .then(|| {
             let pat = format!(
@@ -357,9 +347,13 @@ fn scan(
         false
     };
     let historical = matches!(&source, CallerSource::Snapshot { .. });
-    let for_checks = matches!(&source, CallerSource::WorkspaceForChecks(_));
+    let for_checks = matches!(&source, CallerSource::WorkspaceForChecks { .. });
+    let evidence_for = match &source {
+        CallerSource::WorkspaceForChecks { evidence_for, .. } => *evidence_for,
+        _ => None,
+    };
     let (workspace_engine, mut scan_files) = match source {
-        CallerSource::Workspace(engine) | CallerSource::WorkspaceForChecks(engine) => {
+        CallerSource::Workspace(engine) | CallerSource::WorkspaceForChecks { engine, .. } => {
             (engine, None)
         }
         CallerSource::Snapshot { files, partial } => {
@@ -571,11 +565,21 @@ fn scan(
     let incomplete = AtomicBool::new(false);
     // A Rust `pub use` can appear in any source module, including `api.rs`.
     // Inspect each referenced forwarding module at most once per scan.
-    let rust_modules: HashMap<_, _> = candidate_files
+    // A facade may export a crate without spelling the searched function.
+    // Keep its root available even when the trigram filter skipped that file.
+    let lib_roots: HashMap<_, _> = resolver
+        .iter()
+        .filter(|_| collect_owners)
+        .flat_map(|resolver| resolver.rust_lib_roots())
+        .collect();
+    let mut rust_modules: HashMap<_, _> = candidate_files
         .iter()
         .filter(|file| collect_owners && !historical && file.rel_path.ends_with(".rs"))
-        .map(|file| (file.rel_path.as_str(), (file, OnceLock::new())))
+        .map(|file| (file.rel_path.as_str(), (Some(file), OnceLock::new())))
         .collect();
+    for &root in lib_roots.values() {
+        rust_modules.entry(root).or_default();
+    }
     let lookup_exports = |path: &str, name: &str| {
         let indices = bare_index.get(name)?;
         if indices
@@ -587,23 +591,19 @@ fn scan(
         }
         let (module, exports) = rust_modules.get(path)?;
         Some(exports.get_or_init(|| {
-            let cached = module.ram_text.as_deref().zip(module.fingerprint);
-            let Some((text, _)) = read_caller_text(&module.abs_path, cached, &stale_ram_detected)
-            else {
+            let cached = module.and_then(|file| file.ram_text.as_deref().zip(file.fingerprint));
+            let absolute = repo_root.join(path);
+            let Some((text, _)) = read_caller_text(&absolute, cached, &stale_ram_detected) else {
                 incomplete.store(true, Ordering::Relaxed);
                 return Default::default();
             };
-            if !text.contains("pub") || !text.contains("use") {
+            if !text.contains("pub") || !(text.contains("use") || text.contains("extern")) {
                 return Default::default();
             }
-            let imports = ast_analyzer.extract_imports(&module.abs_path, &text);
+            let imports = ast_analyzer.extract_imports(&absolute, &text);
             Bindings::collect(path, &[], &imports, resolver.as_deref()).exports
         }))
     };
-    struct FileHits {
-        hits: Vec<(usize, CallerHit)>,
-        inline_tests: Vec<(usize, usize)>,
-    }
     let per_file_hits: Vec<_> = candidate_files
         .par_iter()
         .filter_map(|wf| {
@@ -632,10 +632,7 @@ fn scan(
                         resolver.as_deref(),
                         &incomplete,
                     )
-                    .map(|hits| FileHits {
-                        hits,
-                        inline_tests: Vec::new(),
-                    });
+                    .map(FileHits::powershell);
             }
             let has_primary = combined_re.is_match(&raw_content);
             let has_secondary = !special_targets.is_empty()
@@ -693,10 +690,22 @@ fn scan(
             }
 
             let lines: Vec<&str> = normalized.split('\n').collect();
-            let mut bindings =
-                Bindings::collect(&wf.rel_path, &lines, &imports_arc, resolver.as_deref());
-            if file_lang == Some(FileLang::Rust) && !bindings.expand_reexports(lookup_exports) {
-                incomplete.store(true, Ordering::Relaxed);
+            let mut origins = evidence_for
+                .zip(fp)
+                .map(|(target, fp)| Origins::new(target, fp));
+            let mut bindings = Bindings::collect_with_origins(
+                &wf.rel_path,
+                &lines,
+                &imports_arc,
+                resolver.as_deref(),
+                None,
+                origins.as_mut(),
+            );
+            if file_lang == Some(FileLang::Rust) {
+                bindings.bind_crate_exports(&lib_roots, lookup_exports);
+                if !bindings.expand_reexports(lookup_exports) {
+                    incomplete.store(true, Ordering::Relaxed);
+                }
             }
             let shadowed: HashSet<_> = symbols_arc
                 .iter()
@@ -704,6 +713,15 @@ fn scan(
                 .map(|symbol| symbol.name.as_str())
                 .collect();
             let js = is_js_ts_lang(file_lang);
+            let js_exclusions = if js
+                && collect_owners
+                && (shadowed.iter().any(|name| bare_index.contains_key(*name))
+                    || (check_json && normalized.contains("JSON")))
+            {
+                ast_analyzer.js_module_call_exclusions(&wf.abs_path, &normalized)
+            } else {
+                Vec::new()
+            };
             let aliases: Vec<_> = bindings
                 .aliases()
                 .filter(|(_, name)| bare_index.contains_key(*name))
@@ -763,29 +781,40 @@ fn scan(
             } else {
                 Vec::new()
             };
-            let mut file_hits: Vec<(usize, CallerHit)> = Vec::new();
-            let mut seen_hits: HashMap<(usize, usize), usize> = HashMap::new();
-            let mut push_hit = |target_idx: usize, line_num: usize, line: &str, kind: SiteKind| {
+            let mut file_hits: Vec<Candidate> = Vec::new();
+            let mut seen_hits = HashMap::new();
+            let mut push_hit = |target_idx: usize,
+                                line_num: usize,
+                                line: &str,
+                                kind: SiteKind,
+                                import: Option<Arc<ImportClue>>,
+                                other: Option<&str>| {
+                let other_module = other
+                    .and_then(|path| resolver.as_ref()?.known_files().get(path))
+                    .map(String::as_str);
                 if (!exclude_inline_tests || !line_in_ranges(line_num, &inline_test_ranges))
                     && !is_def_exclusion(&targets[target_idx], &wf.rel_path, line_num)
                 {
-                    if let Some(&index) = seen_hits.get(&(target_idx, line_num)) {
-                        // An earlier import or value on this line cannot hide a later call.
-                        let hit = &mut file_hits[index].1;
-                        hit.kind = hit.kind.min(kind);
+                    // Keep distinct bindings until the cross-file definition check.
+                    let key = (target_idx, line_num, other_module);
+                    if let Some(&index) = seen_hits.get(&key) {
+                        let previous: &mut Candidate = &mut file_hits[index];
+                        previous.prefer(kind, import);
                         return;
                     }
-                    seen_hits.insert((target_idx, line_num), file_hits.len());
-                    file_hits.push((
-                        target_idx,
-                        CallerHit {
+                    seen_hits.insert(key, file_hits.len());
+                    file_hits.push(Candidate {
+                        target: target_idx,
+                        other_module,
+                        hit: CallerHit {
+                            import,
                             rel_path: wf.rel_path.clone(),
                             line: line_num,
                             snippet: slice_safe_chars(line.trim(), MAX_SNIPPET_CHARS).to_string(),
                             priority: 1,
                             kind,
                         },
-                    ));
+                    });
                 }
             };
 
@@ -844,11 +873,13 @@ fn scan(
                                 let target = &targets[target_idx];
                                 let occurrence = Occurrence {
                                     source: &wf.rel_path,
+                                    task_context: for_checks,
                                     language: file_lang,
                                     bindings: &bindings,
                                     shadowed: &shadowed,
                                     local: &local,
                                     rust_locals: &rust_locals,
+                                    js_exclusions: &js_exclusions,
                                     symbols: &symbols_arc,
                                     methods: &methods,
                                     line,
@@ -859,7 +890,17 @@ fn scan(
                                     target,
                                     &effective_source_paths[target_idx],
                                 ) {
-                                    push_hit(target_idx, line_num, line, kind);
+                                    let import = origins
+                                        .as_ref()
+                                        .filter(|_| kind == SiteKind::Direct)
+                                        .and_then(|o| o.at_call(prefix, m.as_str()));
+                                    let other = occurrence.other_module(
+                                        prefix,
+                                        m.as_str(),
+                                        target,
+                                        &effective_source_paths[target_idx],
+                                    );
+                                    push_hit(target_idx, line_num, line, kind, import, other);
                                 }
                             }
                         }
@@ -880,7 +921,7 @@ fn scan(
                             {
                                 continue;
                             }
-                            push_hit(target_idx, line_num, line, SiteKind::Direct);
+                            push_hit(target_idx, line_num, line, SiteKind::Direct, None, None);
                             break;
                         }
                     }
@@ -901,83 +942,43 @@ fn scan(
                     targets,
                     &special_targets,
                     &symbols_arc,
-                    |index, number, line| push_hit(index, number, line, SiteKind::Direct),
+                    |index, number, line| {
+                        push_hit(index, number, line, SiteKind::Direct, None, None)
+                    },
                 );
             }
 
-            if file_hits.is_empty() {
+            let mut definitions = Vec::new();
+            if collect_owners && (js || file_lang == Some(FileLang::Python)) {
+                for name in shadowed {
+                    if let Some(indices) = bare_index.get(name) {
+                        definitions
+                            .extend(indices.iter().map(|&index| (index, wf.rel_path.as_str())));
+                    }
+                }
+            }
+            if file_hits.is_empty() && definitions.is_empty() {
                 return None;
             }
 
-            for (target_idx, hit) in &mut file_hits {
-                let imports_target = effective_source_paths[*target_idx]
-                    .iter()
-                    .any(|sp| sp == &wf.rel_path || bindings.files.contains(sp));
-                let is_import_line =
-                    bindings.lines.contains(&hit.line) && hit.kind != SiteKind::Direct;
-                hit.priority = u8::from(!imports_target) + if is_import_line { 2 } else { 0 };
+            for candidate in &mut file_hits {
+                candidate.assign_priority(&bindings, &effective_source_paths[candidate.target]);
             }
 
             Some(FileHits {
                 hits: file_hits,
+                definitions,
                 inline_tests: inline_test_ranges,
             })
         })
         .collect();
 
-    let mut grouped: BTreeMap<usize, Vec<(bool, CallerHit)>> = BTreeMap::new();
-    for file in per_file_hits {
-        let sample = prefer_production
-            && file
-                .hits
-                .first()
-                .is_some_and(|(_, hit)| is_non_prod_caller_path(Path::new(&hit.rel_path)));
-        for (target_idx, hit) in file.hits {
-            let non_prod =
-                sample || (prefer_production && line_in_ranges(hit.line, &file.inline_tests));
-            grouped.entry(target_idx).or_default().push((non_prod, hit));
-        }
-    }
-
-    let reports = targets
-        .iter()
-        .enumerate()
-        .map(|(idx, target)| {
-            let mut hits = grouped.remove(&idx).unwrap_or_default();
-            hits.sort_by(|(sample_a, a), (sample_b, b)| {
-                (
-                    a.priority >= 2,
-                    sample_a,
-                    a.priority,
-                    a.kind,
-                    &a.rel_path,
-                    a.line,
-                )
-                    .cmp(&(
-                        b.priority >= 2,
-                        sample_b,
-                        b.priority,
-                        b.kind,
-                        &b.rel_path,
-                        b.line,
-                    ))
-            });
-            let total_hits = hits.len();
-            let total_use_hits = hits.iter().filter(|(_, hit)| hit.priority < 2).count();
-            let hits = hits
-                .into_iter()
-                .take(max_callers_per_symbol)
-                .map(|(_, hit)| hit)
-                .collect();
-            CallerReport {
-                display_name: target.display_name.clone(),
-                hits,
-                total_hits,
-                total_use_hits,
-            }
-        })
-        .collect();
-
+    let reports = ranking::reports(
+        per_file_hits,
+        targets,
+        prefer_production,
+        max_callers_per_symbol,
+    );
     let stale_ram_detected = stale_ram_detected.load(Ordering::Relaxed);
     CallerScanResult {
         reports,

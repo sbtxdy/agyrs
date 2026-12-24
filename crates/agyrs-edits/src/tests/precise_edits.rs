@@ -304,6 +304,8 @@ async fn cached_plan_revalidates_the_session_boundaries_and_source_before_commit
     .await;
     let data = preview.structured_content.unwrap();
     assert_eq!(data["edits_cached"], true, "{}", preview.text);
+    assert!(preview.text.contains("keep session_id as sent"));
+    assert!(preview.text.contains("[session] is a hash"));
     let commit = json!({"plan_id":data["plan_id"],"session_id":"owner","auto_mark":true,"verify":"node --check file.js"});
     assert!(apply(&other, commit.clone()).await.is_error);
     for (key, value) in [

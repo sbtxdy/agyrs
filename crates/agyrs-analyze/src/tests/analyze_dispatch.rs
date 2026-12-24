@@ -1249,6 +1249,779 @@ async fn task_context_keeps_unknown_terms_and_ranks_nearby_evidence() {
 }
 
 #[tokio::test]
+async fn task_context_follows_a_public_crate_alias_to_a_reexport() {
+    let ws = TempDirGuard::new("crate-alias");
+    ws.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = ['api', 'lib', 'app', 'other']\n",
+    );
+    for (dir, name) in [
+        ("api", "api"),
+        ("lib", "search-lib"),
+        ("app", "app"),
+        ("other", "other"),
+    ] {
+        ws.write(
+            &format!("{dir}/Cargo.toml"),
+            &format!("[package]\nname = '{name}'\nversion = '1.0.0'\n"),
+        );
+    }
+    ws.write(
+        "api/src/lib.rs",
+        "pub extern crate search_lib as cli;\nextern crate search_lib as hidden;\npub(crate) extern crate search_lib as internal;\nmod nested { pub extern crate search_lib as sub; }\n",
+    );
+    ws.write(
+        "lib/src/lib.rs",
+        "mod pattern;\npub use crate::pattern::parse_input;\n",
+    );
+    ws.write("lib/src/pattern.rs", "pub fn parse_input() {}\n");
+    ws.write(
+        "other/src/lib.rs",
+        "pub mod cli { pub fn parse_input() {} }\n",
+    );
+    ws.write(
+        "app/src/main.rs",
+        "fn main() {\n api::cli::parse_input();\n other::cli::parse_input();\n api::hidden::parse_input();\n api::internal::parse_input();\n api::sub::parse_input();\n}\n",
+    );
+    let out = run_analyze(
+        json!({"action":"task_context","symbol":"parse_input","def_file":"lib/src/pattern.rs"}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(
+        out.text.contains("app/src/main.rs:2  main -> parse_input"),
+        "{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains(" L3")
+            && !out.text.contains(" L4")
+            && !out.text.contains(" L5")
+            && !out.text.contains(" L6"),
+        "{}",
+        out.text
+    );
+}
+
+#[tokio::test]
+async fn task_context_separates_js_builtin_calls_and_test_helpers() {
+    let ws = TempDirGuard::new("js-receivers");
+    ws.write(
+        "lib/response.js",
+        "export function stringify(x) {\n  return JSON.stringify(x)\n}\nJSON?.stringify(1)\nstringify(2)\nJSON.stringify(3); stringify(4)\n",
+    );
+    ws.write("lib/other.js", "JSON . stringify(5)\n");
+    ws.write(
+        "lib/user.js",
+        "import * as JSON from './response.js'\nJSON.stringify(6)\n",
+    );
+    ws.write("test/helper.js", "stringify(7)\n");
+    ws.write(
+        "lib/local.js",
+        "function f(JSON) { return JSON.stringify(1) }\nfunction g() {\n  const JSON = { stringify }\n  return JSON.stringify(2)\n}\nfunction h() { return JSON.stringify(3) }\n",
+    );
+    let out = run_analyze(
+        json!({"action":"task_context","symbol":"stringify","def_file":"lib/response.js"}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    let calls = out
+        .text
+        .split("## Possible callers")
+        .nth(1)
+        .unwrap()
+        .split("## Registrations")
+        .next()
+        .unwrap();
+    for expected in [
+        "lib/response.js:5 ",
+        "lib/response.js:6 ",
+        "lib/user.js:2 ",
+        "lib/local.js:1 ",
+        "lib/local.js:4 ",
+    ] {
+        assert!(calls.contains(expected), "{}", out.text);
+    }
+    for excluded in [
+        "lib/response.js:2 ",
+        "lib/response.js:4 ",
+        "lib/other.js",
+        "lib/local.js:6 ",
+        "test/",
+    ] {
+        assert!(!calls.contains(excluded), "{}", out.text);
+    }
+    assert!(
+        out.text.contains("## Test callers\ntest/helper.js:1 "),
+        "{}",
+        out.text
+    );
+}
+
+#[tokio::test]
+async fn task_context_distinguishes_recursion_from_a_shadowed_fallback() {
+    let ws = TempDirGuard::new("shadowed-fallback");
+    ws.write(
+        "tools.js",
+        r#"function stringify(obj, fallback) {
+  try {
+    return JSON.stringify(obj)
+  } catch (err) {
+    const stringify = fallback || this.safe
+    return stringify(obj)
+  }
+}
+function normal(obj) { return stringify(obj) }
+function nested(obj) {
+  { let stringify = custom; stringify(obj) }
+  return stringify(obj)
+}
+"#,
+    );
+    let out = run_analyze(
+        json!({"action":"task_context","symbol":"stringify","def_file":"tools.js"}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(
+        out.text.contains("tools.js:9  normal -> stringify"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("tools.js:12  nested -> stringify"),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("stringify -> stringify"), "{}", out.text);
+}
+
+#[test]
+fn task_context_js_shadowing_respects_switch_loop_and_method_boundaries() {
+    let source = r#"function stringify(x) { return x }
+function run(xs, m) {
+  switch (m) { case 1: const stringify = g; return stringify(1) }
+  for (stringify of xs) { stringify(2) }
+  for (let stringify of xs) { stringify(3) }
+  for (var JSON of xs) {}
+  return stringify(JSON.stringify(4))
+}
+class C {
+  [stringify(5)](stringify) { return stringify(6) }
+  [stringify(7)]() { var stringify = g; return stringify(8) }
+}
+JSON.stringify(9)
+"#;
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter(|(index, _)| matches!(index + 1, 3 | 5 | 10 | 11 | 13))
+        .map(|(index, line)| (index + 1, line.rfind("stringify").unwrap()))
+        .collect::<Vec<_>>();
+    for file in ["probe.js", "probe.ts", "probe.tsx"] {
+        assert_eq!(
+            analyzer().js_module_call_exclusions(file.as_ref(), source),
+            expected,
+            "{file}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn task_context_distinguishes_global_json_from_scoped_receivers() {
+    let ws = TempDirGuard::new("scoped-json");
+    ws.write("lib/api.js", "export function stringify(x) { return x }\n");
+    ws.write(
+        "lib/calls.js",
+        r#"log(JSON)
+class C {
+  #JSON;
+  a(JSON) { return JSON.stringify(1) }
+  b() { return JSON.stringify(2) }
+  c() { return this.#JSON.stringify(3) }
+}
+function f({ codec: JSON }) { return JSON.stringify(4) }
+function g() { const [JSON] = list; return JSON.stringify(5) }
+JSON
+  .stringify(6)
+function twice() { stringify(7); stringify(8) }
+"#,
+    );
+    let out = run_analyze(
+        json!({"action":"task_context","symbol":"stringify","def_file":"lib/api.js"}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    let calls = out
+        .text
+        .split("## Possible callers")
+        .nth(1)
+        .unwrap()
+        .split("## Registrations")
+        .next()
+        .unwrap();
+    for line in [4, 6, 8, 9, 12] {
+        assert!(
+            calls.contains(&format!("lib/calls.js:{line} ")),
+            "{}",
+            out.text
+        );
+    }
+    assert!(
+        !calls.contains("other caller") && !calls.contains(" L12"),
+        "{}",
+        out.text
+    );
+}
+
+#[tokio::test]
+async fn task_context_preserves_caller_clues_and_reports_omissions() {
+    let ws = TempDirGuard::new("caller-clues");
+    ws.write("src/core.js", "export function advanceCursor() {}\n");
+    ws.write(
+        "src/reader.js",
+        "import { advanceCursor as advance } from './core.js'\nfunction read() {\n  advance()\n  advance()\n}\nadvance()\n",
+    );
+    ws.write(
+        "src/other.js",
+        "function a() { advanceCursor() }\nfunction b() { advanceCursor() }\nfunction c() { advanceCursor() }\nfunction d() { advanceCursor() }\nfunction e() { advanceCursor() }\n",
+    );
+    ws.write(
+        "test/reader.js",
+        "import { advanceCursor as next } from '../src/core.js'\nfunction check() {\n  next(1)\n  next(2)\n}\n",
+    );
+    let mut args =
+        json!({"action":"task_context","symbol":"advanceCursor","def_file":"src/core.js"});
+    let out = run_analyze(
+        args.clone(),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    for expected in [
+        "src/reader.js:3  read -> advanceCursor [import hint] L4  advance()",
+        "[L1 ./core.js advanceCursor as advance]",
+        "[L1 ../src/core.js advanceCursor as next] [test path]",
+        "## Test callers\ntest/reader.js:3  check -> advanceCursor [import hint] L4  next(1)",
+        "a -> advanceCursor [other candidate]",
+        "<module> -> advanceCursor [import hint]  advance()",
+        "+2 other callers (more refs: analyze action=symbol_refs)",
+    ] {
+        assert!(out.text.contains(expected), "{}", out.text);
+    }
+    args["max_chars"] = json!(512);
+    let small = run_analyze(args, ws.path(), ToolRuntimeConfig::default(), analyzer()).await;
+    for expected in [
+        "read -> advanceCursor L4 [import?]",
+        "a -> advanceCursor [weak]",
+        "c -> advanceCursor",
+        "+2 other callers (more refs: analyze action=symbol_refs)",
+        "[partial]",
+    ] {
+        assert!(small.text.contains(expected), "{}", small.text);
+    }
+    assert!(small.text.chars().count() <= 512);
+    assert!(!small.text.contains("[L1 "), "{}", small.text);
+}
+
+#[tokio::test]
+async fn task_context_shows_require_aliases_only_for_unambiguous_receivers() {
+    let ws = TempDirGuard::new("require-clues");
+    ws.write(
+        "lib.js",
+        "exports.compute = compute\nfunction compute() {}\n",
+    );
+    ws.write("client.js", "const run = require('./lib').compute\nrun()\n");
+    ws.write(
+        "test/client.js",
+        "const api = require('../lib')\napi.compute()\n",
+    );
+    ws.write(
+        "other.js",
+        "const api = require('./lib')\nobj.api.compute()\n",
+    );
+    let out = run_analyze(
+        json!({"action":"task_context","symbol":"compute","def_file":"lib.js"}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    for expected in [
+        "client.js:2 ",
+        "run() [L1 run=require('./lib').compute]",
+        "api.compute() [L1 api=require('../lib')] [test path]",
+    ] {
+        assert!(out.text.contains(expected), "{}", out.text);
+    }
+    assert!(
+        !out.text.contains("[L1 api=require('./lib')]"),
+        "{}",
+        out.text
+    );
+}
+
+#[tokio::test]
+async fn task_context_keeps_local_calls_ahead_of_weak_directory_imports() {
+    let ws = TempDirGuard::new("weak-directory-clues");
+    ws.write(
+        "index.js",
+        "exports.compute = compute\nfunction compute() {}\nfunction local() { compute() }\n",
+    );
+    for i in 0..5 {
+        ws.write(
+            &format!("client{i}/use.js"),
+            "const api = require('..')\nconst unrelated = require('../index')\napi.compute()\n",
+        );
+    }
+    let out = run_analyze(
+        json!({"action":"task_context","symbol":"compute","def_file":"index.js"}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(
+        out.text
+            .contains("index.js:3  local -> compute [same file]"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("[other candidate]  api.compute() [L1 api=require('..') ?]"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("+1 other caller"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn task_context_resolves_unique_require_members_with_or_without_clues() {
+    let ws = TempDirGuard::new("require-members");
+    ws.write(
+        "lib.js",
+        "exports.compute = compute\nfunction compute() {}\n",
+    );
+    ws.write("client.js", "const run = require('./lib').compute\nrun()\n");
+    ws.write(
+        "ambiguous.js",
+        "const run = require('./lib').compute\n{\n  const run = require('other').compute // shadow\n  run()\n}\n",
+    );
+    ws.write(
+        "mixed.js",
+        "import { compute as run } from './lib'\n{\n  const run = require('other').compute\n  run()\n}\n",
+    );
+    for args in [
+        json!({"action":"task_context","query":"compute"}),
+        json!({"action":"task_context","symbol":"compute","def_file":"lib.js"}),
+    ] {
+        let out = run_analyze(args, ws.path(), ToolRuntimeConfig::default(), analyzer()).await;
+        assert!(
+            out.text.contains("client.js:2  <module> -> compute"),
+            "{}",
+            out.text
+        );
+        assert!(!out.text.contains("ambiguous.js:4 "), "{}", out.text);
+        assert!(!out.text.contains("mixed.js:4 "), "{}", out.text);
+    }
+}
+
+#[tokio::test]
+async fn task_context_checks_the_require_binding_when_both_modules_are_imported() {
+    let ws = TempDirGuard::new("require-targets");
+    for file in ["lib.js", "other.js"] {
+        ws.write(file, "exports.compute = compute\nfunction compute() {}\n");
+    }
+    for (client, declaration, call) in [
+        ("client.js", "run = require('./other').compute", "run()"),
+        (
+            "named.js",
+            "compute = require('./other').compute",
+            "compute()",
+        ),
+        ("ns.js", "api = require('./other')", "api.compute()"),
+    ] {
+        ws.write(
+            client,
+            &format!("const {declaration}\nconst unrelated = require('./lib')\n{call}\n"),
+        );
+    }
+    for file in ["lib.js", "other.js"] {
+        let out = run_analyze(
+            json!({"action":"task_context","symbol":"compute","def_file":file}),
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            analyzer(),
+        )
+        .await;
+        for site in ["client.js:3 ", "named.js:3 ", "ns.js:3 "] {
+            assert_eq!(out.text.contains(site), file == "other.js", "{}", out.text);
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_context_checks_the_python_alias_when_both_modules_are_imported() {
+    let ws = TempDirGuard::new("python-targets");
+    for file in ["lib.py", "other.py"] {
+        ws.write(file, "def compute(): pass\n");
+    }
+    ws.write(
+        "client.py",
+        "from other import compute as run\nimport lib\nrun()\n",
+    );
+    ws.write(
+        "named.py",
+        "from other import compute\nimport lib\ncompute()\n",
+    );
+    ws.write("module.py", "import other\nimport lib\nother.compute()\n");
+    for file in ["lib.py", "other.py"] {
+        let out = run_analyze(
+            json!({"action":"task_context","symbol":"compute","def_file":file}),
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            analyzer(),
+        )
+        .await;
+        for site in ["client.py:3 ", "named.py:3 ", "module.py:3 "] {
+            assert_eq!(out.text.contains(site), file == "other.py", "{}", out.text);
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_context_keeps_calls_through_possible_forwarders() {
+    let ws = TempDirGuard::new("forwarder-calls");
+    ws.write("lib.js", "export function compute() {}\n");
+    ws.write("facade.js", "export { compute } from './lib'\n");
+    ws.write(
+        "client.js",
+        "import { compute } from './facade'\ncompute()\n",
+    );
+    ws.write("index.js", "exports.compute = require('./lib').compute\n");
+    ws.write(
+        "consumer.js",
+        "const api = require('./index')\napi.compute()\n",
+    );
+    let out = run_analyze(
+        json!({"action":"task_context","symbol":"compute","def_file":"lib.js"}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    for site in ["client.js:2 ", "consumer.js:2 "] {
+        assert!(out.text.contains(site), "{}", out.text);
+    }
+}
+
+#[tokio::test]
+async fn task_context_export_from_does_not_shadow_local_calls() {
+    let ws = TempDirGuard::new("export-from");
+    ws.write("other.js", "export function other() {}\n");
+    ws.write("lib.js", "export { other as compute } from './other'\nfunction compute() {}\nfunction f() { compute() }\n");
+    let out = run_analyze(
+        json!({"action":"task_context","symbol":"compute","def_file":"lib.js"}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(
+        out.text.contains("lib.js:3  f -> compute [same file]"),
+        "{}",
+        out.text
+    );
+}
+
+#[tokio::test]
+async fn task_context_distinguishes_local_delegation_and_same_line_values() {
+    let ws = TempDirGuard::new("delegate-value");
+    ws.write("other.js", "export function compute() {}\n");
+    ws.write(
+        "lib.js",
+        "import { compute as base } from './other'\nexport function compute() {}\nfunction f() { base() }\n",
+    );
+    ws.write(
+        "client.js",
+        "import { compute as run } from './other'\nimport { compute as real } from './lib'\nrun(real)\n",
+    );
+    for file in ["lib.js", "other.js"] {
+        let out = run_analyze(
+            json!({"action":"task_context","symbol":"compute","def_file":file}),
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            analyzer(),
+        )
+        .await;
+        assert_eq!(
+            out.text.contains("lib.js:3  f -> compute"),
+            file == "other.js",
+            "{}",
+            out.text
+        );
+        assert_eq!(
+            out.text.contains("client.js:3  <module> -> compute"),
+            file == "other.js",
+            "{}",
+            out.text
+        );
+        assert_eq!(
+            out.text
+                .contains("## Function values\nclient.js:3  run(real)"),
+            file == "lib.js",
+            "{}",
+            out.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn task_context_keeps_python_aliases_from_distinct_importers() {
+    let ws = TempDirGuard::new("python-import-clues");
+    ws.write("pkg/__init__.py", "");
+    ws.write("pkg/utils.py", "def compute(value):\n    return value\n");
+    ws.write(
+        "pkg/a.py",
+        "from .utils import compute\n\
+         def a(): return compute(1)\n\
+         def b(): return compute(2)\n\
+         def c(): return compute(3)\n\
+         def d(): return compute(4)\n\
+         def e(): return compute(5)\n",
+    );
+    ws.write(
+        "pkg/z.py",
+        "from .utils import compute as run\ndef use(): return run(6)\n",
+    );
+    let out = run_analyze(
+        json!({"action":"task_context","symbol":"compute","def_file":"pkg/utils.py"}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(out.text.contains("pkg/z.py:2 "), "{}", out.text);
+    assert!(
+        out.text.contains("run(6) [L1 .utils.compute as run]"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("more refs:"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn task_context_distinguishes_module_aliases_in_one_caller() {
+    let ws = TempDirGuard::new("module-clues");
+    ws.write("src/lib.rs", "mod fast;\nmod slow;\nuse crate::fast as selected;\nuse crate::slow as backup;\nfn run() {\n    backup::compute();\n    selected::compute();\n}\n");
+    ws.write("src/slow.rs", "pub fn compute() {}\n");
+    ws.write("src/fast.rs", "pub fn compute() {}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn check() { compute(); }\n    fn unknown() { super::compute(); }\n}\n");
+    let out = run_analyze(
+        json!({"action":"task_context","symbol":"compute","def_file":"src/fast.rs"}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    for expected in [
+        "src/lib.rs:7 ",
+        "selected::compute(); [L3 crate::fast as selected]",
+        "## Test callers\nsrc/fast.rs:6 ",
+        "## Unconfirmed\nsrc/fast.rs:7 ",
+        "[inline test L",
+    ] {
+        assert!(out.text.contains(expected), "{}", out.text);
+    }
+    assert!(!out.text.contains("as backup]"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn task_context_keeps_other_callers_when_one_has_many_lines() {
+    let ws = TempDirGuard::new("many-call-lines");
+    let calls = "  advanceCursor()\n".repeat(55);
+    let mut source = format!("export function advanceCursor() {{}}\nfunction a() {{\n{calls}}}\n");
+    for name in ["b", "c", "d", "e", "f"] {
+        source.push_str(&format!("function {name}() {{ advanceCursor() }}\n"));
+    }
+    ws.write("processing_pipeline.js", &source);
+    let out = run_analyze(
+        json!({"action":"task_context","symbol":"advanceCursor","max_chars":512}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    for expected in [
+        "a -> advanceCursor +54 lines [local]",
+        "e -> advanceCursor",
+        "+1 other caller (more refs: analyze action=symbol_refs)",
+    ] {
+        assert!(out.text.contains(expected), "{}", out.text);
+    }
+    assert!(out.text.chars().count() <= 512);
+
+    // Long caller names can push the last rows past the truncation boundary.
+    ws.write(
+        "processing_pipeline.js",
+        &source.replace("\nfunction ", "\nfunction processLongerCaller_"),
+    );
+    let truncated = run_analyze(
+        json!({"action":"task_context","symbol":"advanceCursor","max_chars":512}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    for expected in ["+54 lines [local]", "action=symbol_refs", "[truncated:"] {
+        assert!(truncated.text.contains(expected), "{}", truncated.text);
+    }
+    assert!(truncated.text.chars().count() <= 512);
+}
+
+#[tokio::test]
+async fn task_context_folded_lines_offer_continuation_without_omitted_callers() {
+    let ws = TempDirGuard::new("folded-lines");
+    let calls = "  advanceCursor()\n".repeat(48);
+    ws.write(
+        "src/core.js",
+        &format!("export function advanceCursor() {{}}\nfunction read() {{\n{calls}}}\n"),
+    );
+    // At 600 the compact report fits, but its line count still hides locations.
+    for limit in [512, 600] {
+        let out = run_analyze(
+            json!({"action":"task_context","symbol":"advanceCursor","max_chars":limit}),
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            analyzer(),
+        )
+        .await;
+        assert!(
+            out.text.contains("read -> advanceCursor +47 lines [local]"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("action=symbol_refs"), "{}", out.text);
+        assert!(!out.text.contains("other caller"), "{}", out.text);
+        assert!(out.text.chars().count() <= limit);
+        assert!(!out.text.contains("view_rev"), "{}", out.text);
+        let metadata = out.structured_content.unwrap();
+        assert_eq!(metadata["scan_complete"], true);
+        assert_eq!(metadata["results_omitted"], true);
+    }
+}
+
+#[tokio::test]
+async fn task_context_preserves_test_location_with_many_multibyte_callers() {
+    let ws = TempDirGuard::new("multiple-callers");
+    ws.write("src/core.js", "export function advanceCursor() {}\n");
+    for name in ["alpha", "bravo", "charlie", "delta", "echo"] {
+        ws.write(
+            &format!("src/处理流程/{name}.js"),
+            &format!("function processLongerCaller_{name}() {{ advanceCursor() }}\n"),
+        );
+    }
+    ws.write("test/读取.js", "function check() { advanceCursor() }\n");
+    let args = json!({"action":"task_context","symbol":"advanceCursor","max_chars":512});
+    let cfg = ToolRuntimeConfig {
+        inline_max_bytes: 512,
+        ..ToolRuntimeConfig::default()
+    };
+    let out = run_analyze(args, ws.path(), cfg, analyzer()).await;
+    for expected in [
+        "src/core.js:1",
+        "src/处理流程/alpha.js:1",
+        "## Test callers\ntest/读取.js:1",
+    ] {
+        assert!(out.text.contains(expected), "{}", out.text);
+    }
+    assert!(out.text.len() <= 512);
+    assert_eq!(out.structured_content.unwrap()["results_omitted"], true);
+}
+
+#[tokio::test]
+async fn task_context_capped_callers_cannot_return_an_unchanged_view() {
+    let ws = TempDirGuard::new("capped-view");
+    let mut source = "export function advanceCursor() {}\n".to_owned();
+    for name in ["a", "b", "c", "d", "e"] {
+        source.push_str(&format!("function {name}() {{ advanceCursor() }}\n"));
+    }
+    ws.write("core.js", &source);
+    let mut args = json!({"action":"task_context","symbol":"advanceCursor"});
+    let cfg = ToolRuntimeConfig::default();
+    let full = run_analyze(args.clone(), ws.path(), cfg, analyzer()).await;
+    let rev = full
+        .text
+        .split_once("[view_rev:")
+        .unwrap()
+        .1
+        .split(']')
+        .next()
+        .unwrap();
+    args["since_rev"] = json!(rev);
+    for gap in ["", "\n"] {
+        ws.write(
+            "core.js",
+            &format!("{source}{gap}function f() {{ advanceCursor() }}\n"),
+        );
+        let out = run_analyze(args.clone(), ws.path(), cfg, analyzer()).await;
+        assert!(!out.text.contains("view_rev") && !out.text.contains("Unchanged"));
+        assert!(out.text.contains("+1 other caller"), "{}", out.text);
+        let meta = out.structured_content.unwrap();
+        assert_eq!(meta["results_omitted"], true);
+        assert_eq!(meta["scan_complete"], true);
+        assert!(
+            meta["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("caller_limit"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn task_context_small_report_keeps_test_evidence_after_a_long_definition() {
+    let ws = TempDirGuard::new("compact-test-callers");
+    let path = format!("src/{}/core.js", "nested/".repeat(20));
+    ws.write(&path, "export function advanceCursor() {}\n");
+    ws.write(
+        "src/run.js",
+        "function start() { advanceCursor() }\nexports.step = advanceCursor\n",
+    );
+    ws.write(
+        "test/run.js",
+        "function check() {\n  advanceCursor()\n  advanceCursor()\n  advanceCursor()\n}\n",
+    );
+    let out = run_analyze(
+        json!({"action":"task_context","symbol":"advanceCursor","max_chars":512}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    for expected in [
+        "[partial]",
+        "src/run.js:1",
+        "## Test callers\ntest/run.js:2",
+        "+2 lines [weak]",
+        "action=symbol_refs",
+    ] {
+        assert!(out.text.contains(expected), "{}", out.text);
+    }
+    assert!(out.text.chars().count() <= 512);
+    assert!(!out.text.contains("view_rev"));
+}
+
+#[tokio::test]
 async fn task_context_previews_a_unique_target_without_git() {
     let ws = TempDirGuard::new("task-pre-edit");
     ws.write("Cargo.toml", "[package]\nname='preview'\nversion='0.1.0'\n");
@@ -1268,7 +2041,11 @@ async fn task_context_previews_a_unique_target_without_git() {
     );
     args["def_file"] = json!("src/lib.rs");
     let out = run_analyze(args, ws.path(), cfg, analyzer()).await;
-    for expected in ["work -> compute", "check -> compute", "cargo test"] {
+    for expected in [
+        "work -> compute [same file]",
+        "check -> compute",
+        "cargo test",
+    ] {
         assert!(out.text.contains(expected), "{}", out.text);
     }
     for invalid in [

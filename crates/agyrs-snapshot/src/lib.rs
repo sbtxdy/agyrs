@@ -377,36 +377,50 @@ async fn build_workspace_snapshot_inner(
         header.push_str("\nCLI: ");
         header.push_str(&cli_path);
     }
-    if let Some(summary) = lsp_summary {
-        header.push_str("\nLSP (lazy): ");
-        header.push_str(&sanitize::sanitize_snapshot_text(
-            &languages.filter(summary),
-            Some(100),
-        ));
-    }
-
     if hook_host == Some(HostKind::Codex) {
         header.push_str(
-            "\nIn Code Mode, forward agyrs result r with text(r.structuredContent?.text ?? r.content). \
-             For long replies, store(key, r) first and recover clipped spans with load(key).\n\
-             For each failed check, separate disk state, diagnostic and root cause. \
-             With only a receipt, say 'root cause unknown' and identify the evidence needed. \
-             Check the diff and baseline before suggesting a fix.",
+            "\nCode Mode: text(r.structuredContent?.text ?? r.content). Long: store(key,r) then load(key).\n\
+             Failed checks: separate disk state, diagnostic and cause. Receipt alone: say 'root cause unknown' and name missing evidence. Check diff and baseline before fixes.",
         );
     }
 
     // Emit static, high-reuse sections first and volatile Git state last to preserve KV-cache prefix.
     // Size the static prefix strictly from `max_bytes` alone (never inspecting `git_summary`) so
     // `full.starts_with(&stable)` always holds for any budget ceiling.
-    let static_cap = compute_static_cap(header.len(), max_bytes);
+    // A scan deadline may change the known backends. Keep that line after the
+    // stable layout and reserve a fixed width so it cannot change tree clipping.
+    const LSP_LABEL: &str = "\nLSP (lazy): ";
+    const LSP_BYTES: usize = 100;
+    let lsp_line = lsp_summary.map(|summary| {
+        let status = sanitize::sanitize_snapshot_text(&languages.filter(summary), Some(LSP_BYTES));
+        format!("{LSP_LABEL}{}", slice_utf8_bytes(&status, LSP_BYTES))
+    });
+    let reserve = if lsp_line.is_some() {
+        LSP_LABEL.len() + LSP_BYTES
+    } else {
+        0
+    };
+    let static_cap = compute_static_cap(header.len() + reserve, max_bytes);
+    let (layout_cap, suffix) = if static_cap >= header.len() + reserve {
+        (static_cap - reserve, lsp_line)
+    } else {
+        // On tiny budgets keep the original header truncation behavior.
+        if let Some(line) = lsp_line {
+            header.push_str(&line);
+        }
+        (static_cap, None)
+    };
 
     let mut snapshot = build_static_snapshot_prefix(
         &header,
         rule_warning.as_deref(),
         project_summary.as_deref(),
         tree_summary.as_deref(),
-        static_cap,
+        layout_cap,
     );
+    if let Some(line) = suffix {
+        snapshot.push_str(&line);
+    }
 
     if let Some(ref git) = git_summary
         && max_bytes > snapshot.len().saturating_add(1)
@@ -1229,6 +1243,7 @@ mod tests {
         let raw = run_session_start_from_stdin(&other).await;
         let other_prefix = extract_system_message(&raw).unwrap();
         assert!(!other_prefix.contains("structuredContent"));
+        assert!(!other_prefix.contains("action=task_context"));
         assert!(!other_prefix.contains("root cause unknown"));
     }
 

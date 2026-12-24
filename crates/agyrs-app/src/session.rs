@@ -215,10 +215,13 @@ impl McpHandler for UnifiedSession {
     fn instructions(&self) -> Option<Cow<'_, str>> {
         let host = self.shell.host_profile().kind;
         const CWD: &str = "Always pass absolute cwd when the tool accepts it.";
+        const ROUTE: &str = "Impact: analyze(action=task_context,symbol[,def_file]). Fixes: query.";
+        let has_analyze = self.registry.find("analyze").is_some();
         if host == HostKind::Antigravity {
-            let mut hints = CWD.to_owned();
-            if self.registry.find("analyze").is_some() {
-                hints.push_str(" Locate via analyze(action=task_context,query).");
+            let mut hints = "Pass absolute cwd.".to_owned();
+            if has_analyze {
+                hints.push(' ');
+                hints.push_str(ROUTE);
             }
             if self.registry.can_execute() {
                 hints.push_str(" Shell runs unsandboxed with full user permissions.");
@@ -226,7 +229,20 @@ impl McpHandler for UnifiedSession {
             return Some(Cow::Owned(hints));
         }
         let mut sections = Vec::new();
-        if self.registry.has_code() {
+        let has_code = self.registry.has_code();
+        let codex_code = host == HostKind::Codex && has_code;
+        if has_code {
+            if codex_code {
+                // The Code Mode namespace preview can cut off arguments and result handling.
+                if has_analyze {
+                    sections.push(
+                        "Caller + test examples: analyze(cwd,action=task_context,symbol[,def_file])."
+                            .to_owned(),
+                    );
+                }
+                sections.push(CWD.to_string());
+                sections.push("JS: text(r.structuredContent?.text ?? r.content).".to_owned());
+            }
             let tools = self
                 .registry
                 .tool_names()
@@ -239,12 +255,14 @@ impl McpHandler for UnifiedSession {
             } else {
                 format!("Inspect workspace source (read-only; tools: {tools}).")
             });
-            if host == HostKind::Codex {
-                sections.push(
-                    "In Code Mode use text(r.structuredContent?.text ?? r.content). \
-                     For long results store(key, r) first and recover clipped spans with load(key)."
-                        .to_owned(),
-                );
+            if codex_code {
+                if has_analyze {
+                    sections.push(
+                        "For exhaustive calls search aliases too. For unfamiliar fixes use query."
+                            .to_owned(),
+                    );
+                }
+                sections.push("Long Code Mode results: store(key,r) then load(key).".to_owned());
             }
         }
         if self.registry.has_shell() {
@@ -252,7 +270,9 @@ impl McpHandler for UnifiedSession {
                 &self.registry.shell_filter(),
             ));
         }
-        sections.push(CWD.to_string());
+        if !codex_code {
+            sections.push(CWD.to_string());
+        }
         let names = crate::guides::enabled_prompt_names(&self.registry, host);
         if !names.is_empty() {
             sections.push(format!("Guides (MCP prompts): {}.", names.join(", ")));

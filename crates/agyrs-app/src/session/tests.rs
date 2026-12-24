@@ -492,6 +492,13 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
 
     {
         assert_ne!(initial_modern["tools"], codex_modern["tools"]);
+        let instructions = session.instructions().expect("Codex instructions");
+        let preview: String = instructions.chars().take(247).collect();
+        assert!(preview.contains("analyze(cwd,action=task_context,symbol[,def_file])"));
+        assert!(preview.contains("absolute cwd"));
+        assert!(preview.contains("text(r.structuredContent?.text ?? r.content)"));
+        assert!(preview.contains("apply_edits"));
+        assert_eq!(instructions.matches("absolute cwd").count(), 1);
         let tools = codex_modern["tools"].as_array().expect("tools array");
         let mut eager: Vec<&str> = tools
             .iter()
@@ -563,7 +570,8 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
             let instructions = agy_session.instructions().expect("instructions");
             assert!(
                 instructions.contains("absolute cwd")
-                    && instructions.contains("analyze(action=task_context,query)")
+                    && instructions.contains("analyze(action=task_context,symbol[,def_file])")
+                    && instructions.contains("Fixes: query")
                     && instructions.contains("full user permissions")
             );
             assert!(!instructions.contains("guide") && instructions.len() < 160);

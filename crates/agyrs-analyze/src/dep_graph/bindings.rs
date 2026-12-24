@@ -1,7 +1,10 @@
 //! File-level imports and reexports shared by static analysis and the call cache.
+pub(crate) mod origins;
+
 use super::resolve::js_ts::TsProject;
 use super::resolve::{ImportResolver, ResolvedImport};
 use agyrs_core::{CallFunction, ImportedModule};
+use origins::{ImportForm, Origins};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -72,7 +75,21 @@ impl Bindings {
         resolver: Option<&ImportResolver>,
         project: Option<&TsProject>,
     ) -> Self {
+        Self::collect_with_origins(source, lines, imports, resolver, project, None)
+    }
+
+    /// Expose the resolved statement while it is still paired with its names.
+    /// Line provenance is request-local and never part of the link cache.
+    pub(crate) fn collect_with_origins(
+        source: &str,
+        lines: &[&str],
+        imports: &[ImportedModule],
+        resolver: Option<&ImportResolver>,
+        project: Option<&TsProject>,
+        mut origins: Option<&mut Origins>,
+    ) -> Self {
         let mut bindings = Self::default();
+        let mut requires = HashMap::new();
         for import in imports {
             if import.kind != "path" {
                 bindings
@@ -90,10 +107,31 @@ impl Bindings {
                     bindings.aliases.insert(local.to_owned(), name.to_owned());
                 }
             }
-            let Some(ResolvedImport::Local(paths)) = resolver.map(|r| match project {
+            let resolved = resolver.map(|r| match project {
                 Some(project) => r.resolve_js_ts(source, &import.specifier, Some(project)),
                 None => r.resolve(source, import),
-            }) else {
+            });
+            if import.kind == "require"
+                && let Some((local, member)) = origins::require_declaration(source, lines, import)
+            {
+                if let Some(origins) = origins.as_deref_mut() {
+                    origins.require(source, import, resolved.as_ref(), local, member);
+                }
+                // A second declaration, even an external one, makes this local ambiguous.
+                requires
+                    .entry(local)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert_with(|| {
+                        let ResolvedImport::Local(paths) = resolved.as_ref()? else {
+                            return None;
+                        };
+                        let [path] = paths.as_slice() else {
+                            return None;
+                        };
+                        Some((member, path.clone()))
+                    });
+            }
+            let Some(ResolvedImport::Local(paths)) = resolved else {
                 continue;
             };
             if paths.is_empty() {
@@ -111,10 +149,30 @@ impl Bindings {
                     .or_default()
                     .extend(paths.iter().cloned());
             }
+            let mut bind = |original: &str, local: &str, form: ImportForm| {
+                if reexport && form != ImportForm::Namespace {
+                    bindings
+                        .exports
+                        .entry(local.to_owned())
+                        .or_default()
+                        .extend(paths.iter().map(|path| (original.to_owned(), path.clone())));
+                }
+                // ESM export-from forwards a name without declaring it locally.
+                if import.kind == "reexport" {
+                    return;
+                }
+                if let Some(origins) = origins.as_deref_mut() {
+                    origins.record(import, original, local, form, &paths);
+                }
+                bindings.bind(original, local, &paths);
+                if form == ImportForm::Namespace {
+                    bindings.namespaces.insert(local.to_owned());
+                }
+            };
             if rust_use {
                 let original = import.specifier.rsplit("::").next().unwrap_or_default();
                 let local = import.alias.as_deref().unwrap_or(original);
-                bindings.bind(original, local, &paths, reexport);
+                bind(original, local, ImportForm::Rust);
             } else if import.kind == "import" && source.ends_with(".py") {
                 // Each `from` item already has its own specifier and alias in the AST.
                 if statement
@@ -127,12 +185,11 @@ impl Bindings {
                         import.specifier.rsplit('.').next().unwrap_or_default()
                     };
                     let local = import.alias.as_deref().unwrap_or(original);
-                    bindings.bind(original, local, &paths, reexport);
+                    bind(original, local, ImportForm::Named);
                 } else {
                     let original = import.specifier.split('.').next().unwrap_or_default();
                     let local = import.alias.as_deref().unwrap_or(original);
-                    bindings.bind(original, local, &paths, false);
-                    bindings.namespaces.insert(local.to_owned());
+                    bind(original, local, ImportForm::Namespace);
                 }
             } else if matches!(import.kind.as_str(), "import" | "reexport") {
                 let raw = statement.join(" ");
@@ -150,21 +207,20 @@ impl Bindings {
                         .strip_prefix("import ")
                         .unwrap_or_default()
                         .trim();
-                    if let Some(namespace) = clause
+                    if let Some(name) = clause
                         .rsplit(',')
                         .next()
                         .and_then(|part| part.trim().strip_prefix("* as "))
                     {
-                        let local = namespace.trim();
-                        bindings.bind(local, local, &paths, false);
-                        bindings.namespaces.insert(local.to_owned());
+                        let local = name.trim();
+                        bind(local, local, ImportForm::Namespace);
                     }
                     if let Some(default) = clause.split(',').next().map(str::trim)
                         && !default.is_empty()
                         && !default.starts_with('{')
                         && !default.contains(' ')
                     {
-                        bindings.bind(default, default, &paths, false);
+                        bind(default, default, ImportForm::Default);
                     }
                 }
                 if let Some(named) = named {
@@ -174,28 +230,38 @@ impl Bindings {
                         .filter(|name| !name.is_empty())
                     {
                         let (original, local) = name.split_once(" as ").unwrap_or((name, name));
-                        bindings.bind(original.trim(), local.trim(), &paths, reexport);
+                        bind(original.trim(), local.trim(), ImportForm::Named);
                     }
                 }
             }
             bindings.files.extend(paths);
         }
+        // Bind independently of the optional task_context display evidence.
+        for (local, declaration) in requires {
+            // A require can shadow an ESM import. File-level resolution
+            // cannot safely choose either declaration for this local.
+            if bindings.names.remove(local).is_some() {
+                bindings.aliases.remove(local);
+                bindings.namespaces.remove(local);
+                continue;
+            }
+            if let Some((member, path)) = declaration {
+                bindings.bind(member.unwrap_or(local), local, &[path]);
+                if member.is_none() {
+                    bindings.namespaces.insert(local.to_owned());
+                }
+            }
+        }
         bindings
     }
 
-    fn bind(&mut self, original: &str, local: &str, paths: &[String], reexport: bool) {
+    fn bind(&mut self, original: &str, local: &str, paths: &[String]) {
         self.names
             .entry(local.to_owned())
             .or_default()
             .extend(paths.iter().cloned());
         if local != original {
             self.aliases.insert(local.to_owned(), original.to_owned());
-        }
-        if reexport {
-            self.exports
-                .entry(local.to_owned())
-                .or_default()
-                .extend(paths.iter().map(|path| (original.to_owned(), path.clone())));
         }
     }
 
@@ -205,6 +271,22 @@ impl Bindings {
 
     pub(crate) fn binds_file(&self, local: &str, path: &str) -> Option<bool> {
         self.names.get(local).map(|paths| paths.contains(path))
+    }
+
+    pub(crate) fn other_import(
+        &self,
+        local: &str,
+        receiver: bool,
+        targets: &HashSet<String>,
+    ) -> Option<&str> {
+        if targets.is_empty() || (receiver && !self.namespaces.contains(local)) {
+            return None;
+        }
+        let paths = self.names.get(local)?;
+        if paths.len() != 1 || !paths.is_disjoint(targets) {
+            return None;
+        }
+        paths.iter().next().map(String::as_str)
     }
 
     pub(crate) fn imports_any<T>(&self, exports: &HashMap<String, T>) -> bool {
@@ -264,6 +346,36 @@ impl Bindings {
                 && inline.contains(&(self.imported_module(alias), original))
             {
                 self.aliases.insert(alias.clone(), original.to_owned());
+            }
+        }
+    }
+
+    // For facade::alias::item, require both crate roots and the exact public
+    // alias. The existing reexport walk then follows item inside that crate.
+    pub(crate) fn bind_crate_exports<'a>(
+        &mut self,
+        roots: &HashMap<&str, &str>,
+        lookup: impl Fn(&str, &str) -> Option<&'a Reexports>,
+    ) {
+        for (qualified, paths) in &mut self.names {
+            let mut parts = qualified.trim_start_matches("::").split("::");
+            let (Some(facade), Some(alias), Some(item), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Some(&root) = roots.get(facade) else {
+                continue;
+            };
+            if paths.contains(root)
+                && let Some(origins) = lookup(root, item).and_then(|exports| exports.get(alias))
+            {
+                for (ident, path) in origins {
+                    if roots.get(ident.as_str()).copied() == Some(path.as_str()) {
+                        paths.insert(path.clone());
+                        self.files.insert(path.clone());
+                    }
+                }
             }
         }
     }

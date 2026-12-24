@@ -737,6 +737,9 @@ pub(super) async fn run_transaction(
     let mut header = format!("{header}{}{dry_format_note}", tx.suffix);
     if let Some(id) = &progress.plan_id {
         header.push_str(&format!(" [plan_id: {id}]"));
+        header.push_str(
+            " Replay: keep session_id as sent (leave absent if unset). [session] is a hash.",
+        );
     }
     let applied_full = format!("{header}\n{}", summary_lines.join("\n"));
     let sig_deltas = if let Some(analyzer) = ast_analyzer.as_ref() {

@@ -47,6 +47,7 @@ fn ranking_context<'a>(
         borrowed: Default::default(),
         verified: Default::default(),
         candidate_coverage: Default::default(),
+        impact_coverage: Default::default(),
         budget: super::DualBudget::new(9800, 9800),
     }
 }
@@ -521,7 +522,7 @@ fn task_context_deadline_keeps_only_bounded_observed_lines_and_marks_partial() {
         sections,
         "demo",
         None,
-        context.incomplete,
+        &context,
         DualBudget::new(4096, 4096),
     );
     assert!(!report.coverage.scan_complete());
@@ -559,7 +560,7 @@ fn task_context_deadline_keeps_only_bounded_observed_lines_and_marks_partial() {
         sections,
         "mixed",
         None,
-        context.incomplete,
+        &context,
         DualBudget::new(4096, 4096),
     );
     assert!(report.text.contains("a.rs:2  fn settle_invoices() {}"));
@@ -594,11 +595,94 @@ fn warm_expiry_during_checks_keeps_confirmed_implementation_only() {
     context.engine = Some(&engine);
     // Trigger expired() after the implementation has been read, without a timer.
     crate::diff_impact::register_post_sync_hook(repo.root().to_owned(), move || drop(waiting));
+    context.impact_coverage.omit("output_budget");
     let sections = context.sections(&files, &Query::parse("settle_invoices").unwrap());
     assert!(request.is_closed() && context.incomplete);
+    assert!(context.impact_coverage.complete());
     assert_eq!(sections.len(), 1);
     assert_eq!(sections[0].0, "Implementation");
     assert!(sections[0].1[0].contains("src/lib.rs:1"));
+}
+
+#[test]
+fn task_context_dropping_only_the_revision_keeps_results_complete() {
+    let ws = TempDirGuard::new("preview-revision");
+    let (request, _waiting) = tokio::sync::oneshot::channel();
+    let context = ranking_context(&ws, &request);
+    let line = "源.rs:1  read";
+    let expected = format!("Task context\n## Implementation\n{line}");
+    let wire = format!("[static] [partial] {expected}");
+    let render = |bytes| {
+        super::render(
+            vec![("Implementation", vec![line.into()])],
+            "preview",
+            None,
+            &context,
+            super::DualBudget::new(wire.chars().count(), bytes),
+        )
+    };
+    let exact = render(wire.len());
+    assert_eq!(exact.text, expected);
+    assert!(exact.coverage.complete());
+    assert_eq!(
+        render(wire.len() - 1).coverage.metadata()["results_omitted"],
+        true
+    );
+}
+
+#[test]
+fn task_context_explains_budget_when_secondary_sections_are_dropped() {
+    let ws = TempDirGuard::new("preview-omissions");
+    let (request, _waiting) = tokio::sync::oneshot::channel();
+    for incomplete in [false, true] {
+        let mut context = ranking_context(&ws, &request);
+        context.incomplete = incomplete;
+        if !incomplete {
+            context.impact_coverage.omit("caller_limit");
+        }
+        let sections = vec![
+            ("Implementation", vec!["core.js:1  read".into()]),
+            ("Possible callers", vec!["app.js:2  start -> read".into()]),
+            ("Test callers", vec!["test.js:3  check -> read".into()]),
+            ("Suggested checks (not run)", vec!["x".repeat(512)]),
+        ];
+        let report = super::render(
+            sections,
+            "preview",
+            None,
+            &context,
+            super::DualBudget::new(512, 512),
+        );
+        assert!(
+            report.text.contains("[omitted by budget]"),
+            "{}",
+            report.text
+        );
+        assert_eq!(report.text.contains("[incomplete scan]"), incomplete);
+        assert!(report.text.contains("app.js:2") && report.text.contains("test.js:3"));
+        assert!(!report.text.contains("Suggested checks"));
+        let meta = report.coverage.metadata();
+        assert_eq!(meta["scan_complete"], !incomplete);
+        assert_eq!(meta["results_omitted"], true);
+        assert!(
+            meta["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("output_budget"))
+        );
+    }
+}
+
+#[test]
+fn task_context_reserves_unavailable_grammar_and_utf8_bytes() {
+    let ws = TempDirGuard::new("grammar-preview");
+    let (request, _waiting) = tokio::sync::oneshot::channel();
+    let mut context = ranking_context(&ws, &request);
+    let sections = vec![("Implementation", vec!["源".repeat(60)])];
+    context.budget = super::DualBudget::new(300, 300);
+    assert!(super::full_report_fits(&sections, &context));
+    context.missing_grammars.insert("typescript");
+    assert!(!super::full_report_fits(&sections, &context));
 }
 
 #[tokio::test]

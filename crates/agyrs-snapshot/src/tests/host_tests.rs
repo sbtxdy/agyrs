@@ -18,6 +18,22 @@ async fn snapshot(ws: &TempDirGuard, codex: bool, status: &str) -> String {
 }
 
 #[tokio::test]
+async fn lsp_scan_status_keeps_the_same_layout_prefix() {
+    let ws = TempDirGuard::new("lsp-prefix");
+    fs::write(ws.path().join("main.rs"), "").unwrap();
+    for codex in [true, false] {
+        let known = snapshot(&ws, codex, "rust").await;
+        let incomplete = snapshot(&ws, codex, "detection incomplete").await;
+        let prefix = known.strip_suffix("LSP (lazy): rust").unwrap();
+        assert!(prefix.contains("main.rs"));
+        assert_eq!(
+            incomplete,
+            format!("{prefix}LSP (lazy): detection incomplete")
+        );
+    }
+}
+
+#[tokio::test]
 async fn snapshot_scopes_rules_to_the_hook_host_and_prefers_codex_override() {
     let ws = TempDirGuard::new("rules-per-host");
     fs::create_dir_all(ws.path().join(".gemini/rules")).unwrap();

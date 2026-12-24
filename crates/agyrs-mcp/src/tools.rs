@@ -578,7 +578,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "name": "batch_search",
         "title": "Batch search",
         "description": format!(
-            "Parallel queries ({inline_max_bytes}B). For unfamiliar fixes use analyze (action=task_context, query) first if available. Use queries[].output_mode for text/regex/glob/ast. Limit depth with max_depth."
+            "Search ({inline_max_bytes}B). All calls: include aliases. If enabled, analyze task_context: symbol for impact, query first for fixes. queries[].output_mode: text/regex/glob/ast. max_depth."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {

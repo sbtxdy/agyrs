@@ -5,6 +5,8 @@ use super::callers::{
     CallerHit, CallerMatchKind, CallerTarget, MAX_CALLER_FILE_BYTES, MAX_SNIPPET_CHARS,
     call_suffix, is_ident_char, is_valid_ident_chars, read_caller_text,
 };
+use super::callers_ctor::is_js_ts_lang;
+use crate::dep_graph::bindings::origins::call_binding;
 use crate::dep_graph::resolve::{ImportResolver, ResolvedImport};
 use crate::identity::{Bindings, Resolution, SiteKind};
 use crate::workspace_io::push_unique_str;
@@ -19,6 +21,26 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+pub(super) fn is_python_class_def_at(line: &str, match_start: usize) -> bool {
+    line[..match_start]
+        .trim_end()
+        .strip_suffix("class")
+        .is_some_and(super::callers::has_ident_boundary_before)
+}
+
+pub(super) fn is_resolver_manifest_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("tsconfig.json")
+                || name.eq_ignore_ascii_case("jsconfig.json")
+                || matches!(
+                    name,
+                    "go.mod" | "Cargo.toml" | "pyproject.toml" | "setup.py" | "setup.cfg"
+                )
+        })
+}
 
 pub(super) fn is_caller_eligible_symbol_kind(kind: &str) -> bool {
     !matches!(
@@ -156,6 +178,7 @@ impl<'a> PowerShellTargets<'a> {
             hits.push((
                 idx,
                 CallerHit {
+                    import: None,
                     rel_path: rel.to_owned(),
                     line: site.line,
                     snippet: slice_safe_chars(line.trim(), MAX_SNIPPET_CHARS).to_owned(),
@@ -170,11 +193,13 @@ impl<'a> PowerShellTargets<'a> {
 
 pub(super) struct Occurrence<'a> {
     pub source: &'a str,
+    pub task_context: bool,
     pub language: Option<FileLang>,
     pub bindings: &'a Bindings,
     pub shadowed: &'a HashSet<&'a str>,
     pub local: &'a [agyrs_core::CallFunction],
     pub rust_locals: &'a RustLocals<'a>,
+    pub js_exclusions: &'a [(usize, usize)],
     pub symbols: &'a [OutlineSymbol],
     pub methods: &'a MethodDeclarations<'a>,
     pub line: &'a str,
@@ -193,6 +218,16 @@ impl Occurrence<'_> {
         let call = call_suffix(suffix);
         let callable = matches!(target.match_kind, CallerMatchKind::Call { .. });
         let member = prefix.ends_with('.') || prefix.ends_with("::");
+        // Only apply module-level binding evidence to unqualified targets.
+        if callable
+            && target.qualified_owner.is_none()
+            && self
+                .js_exclusions
+                .binary_search(&(self.number, token.start()))
+                .is_ok()
+        {
+            return None;
+        }
         if callable || target.qualified_owner.is_some() {
             if !member
                 && (matches!(
@@ -294,6 +329,28 @@ impl Occurrence<'_> {
         } else {
             Some(SiteKind::Reference)
         }
+    }
+
+    // Resolve the receiver of this call, not an unrelated import in the same file.
+    pub(super) fn other_module(
+        &self,
+        prefix: &str,
+        token: &str,
+        target: &CallerTarget,
+        paths: &HashSet<String>,
+    ) -> Option<&str> {
+        if target.qualified_owner.is_some()
+            || !matches!(target.match_kind, CallerMatchKind::Call { .. })
+            || !(is_js_ts_lang(self.language) || self.language == Some(FileLang::Python))
+        {
+            return None;
+        }
+        let (local, receiver) = call_binding(prefix, token)?;
+        // diff_impact intentionally retains weak literal matches.
+        if !self.task_context && (receiver || self.bindings.original(local) == local) {
+            return None;
+        }
+        self.bindings.other_import(local, receiver, paths)
     }
 
     fn reject_owner(

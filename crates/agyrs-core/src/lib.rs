@@ -435,6 +435,12 @@ pub trait AstAnalyzer: Send + Sync {
         }
     }
 
+    /// Sorted (1-based line, 0-based UTF-8 byte column) tokens that cannot
+    /// refer to a bare JS module function. Keep candidates without evidence.
+    fn js_module_call_exclusions(&self, _path: &Path, _source: &str) -> Vec<(usize, usize)> {
+        Vec::new()
+    }
+
     /// Recognizes JS/TS test registration or checks that run at module scope.
     fn has_js_test_entrypoint(&self, path: &Path, source: &str) -> bool {
         self.extract_symbols_from_str(path, source)
