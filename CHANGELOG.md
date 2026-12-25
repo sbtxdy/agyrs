@@ -6,20 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Changed
-- Preview independent Codex patch blocks together with `patch_impact`. Separate complete blocks with newlines. Disjoint edits share one base and overlapping edits report block numbers. Cross-block hints on edited lines precede caller display limits. JS/TS previews follow named imports and one re-export hop, flag imports of moved or deleted files, and compare simple TypeScript argument counts.
-- Show how to read an entry file and its imports together with `analyze` and `pack_context`, list files with glob queries and read small known files directly in Codex. For all call sites, Codex starts with `symbol_refs` and `def_file`. Antigravity searches for the symbol and its aliases with `batch_search`. With imports and all declarations shown, pinned static references use spare space for missing alias hints. Missing arguments now include examples for file discovery and dependency packing.
-
-### Fixed
-- Match cross-patch calls to their declarations and public exports, including constructors, Go methods, aliases and Vue or Svelte scripts. Check multiline calls and keep TypeScript overloads separate from fixed argument counts.
-- Mark Python references as unconfirmed when different imports bind the same local name.
-- Check fractional seconds in the agent benchmark, recognize JSON-encoded slice requests and retain consistent Antigravity usage totals when a step omits its thinking count.
-- Flag edited JS/TS named imports that still request a removed public alias from an explicit re-export list in another patch. Skip ambiguous replacements such as wildcard exports.
-- Keep filtered log matches, byte offsets, batch output and job handles recoverable within the host response limit. Follow the returned cursor to read additional job IDs.
-- Refresh language diagnostics after Windows case-only renames and writes under a nested writable directory shared by two hosts.
-- Migrate old tool selections and Bash overrides during plugin upgrades. Report differences between custom Codex hooks and the installed cache.
-
-## [6.0.0] - 2026-12-20
+## [6.0.0] - 2026-12-25
 
 ### Added
 - Use `batch_search` with `output_mode:"totals"` or `agyrs search --mode totals` for per-query totals without file listings. Incomplete scans still report gaps.
@@ -35,6 +22,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Extended PowerShell, batch, XML, SQL, YAML and JSON outlines. Windows diagnostics can check directories with `file-locks` and filter listeners with `port-listeners --all --process`.
 - Workspace Broker remains opt-in for sharing language services across hosts under the documented root and IPC isolation rules.
 - Added read-only `analyze(action: "patch_impact")` previews with input revisions, caller analysis and suggested tests. Added bounded `doctor --performance` diagnostics and file-lock attribution on matching command failures.
+- Rank test candidates from reverse call paths, report coverage gaps, and reuse verified workspace symbols for `task_context` test discovery.
+- Warn when registering a background job that matches an already running job.
+- Added paired agent benchmarks with offline replay and L3 behavior contract checks with targeted mutation testing.
 
 ### Removed
 - Retired `AGYRS_NATIVE_SCAN` and `AGYRS_NATIVE_WATCH`. Workspaces use standard directory enumeration, `notify` directory watching and snapshot validation.
@@ -42,7 +32,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Retired standalone `repo_map`, hot reload, slim builds, interactive jobs, text readiness and batch dependencies. See the [v6 migration notes](docs/configuration.md#experiments-and-migration--实验与迁移).
 
 ### Changed
-- Codex guidance shows how to forward structured replies and recover clipped text. Antigravity points unfamiliar fixes to `task_context` and shows how to resume reads. Long queries now use declaration and function body evidence. Paired repair runs can share per-session tool permissions.
+- Preview independent Codex patch blocks together with `patch_impact`. Separate complete blocks with newlines. Disjoint edits share one base and overlapping edits report block numbers. Cross-block hints on edited lines precede caller display limits. JS/TS previews follow named imports and one re-export hop, flag imports of moved or deleted files, and compare simple TypeScript argument counts.
+- Show how to read an entry file and its imports together with `analyze` and `pack_context`, list files with glob queries and read small known files directly in Codex. For all call sites, Codex starts with `symbol_refs` and `def_file`. Antigravity searches for the symbol and its aliases with `batch_search`. With imports and all declarations shown, pinned static references use spare space for missing alias hints. Missing arguments now include examples for file discovery and dependency packing.
+- Improved caller resolution and `task_context` budgeting, and tailored guidance per host. Codex guidance shows how to forward structured replies and recover clipped text. Antigravity points unfamiliar fixes to `task_context` and shows how to resume reads. Long queries now use declaration and function body evidence. Paired repair runs can share per-session tool permissions.
+- Reuse call graphs across target switches and process restarts, share cold `task_context` bundle parses with digest-validated per-request call reuse, stream bounded trace snapshots while releasing speculative syntax before linking, and skip speculative walks on normalized cache inputs.
+- Omit `isError` on successful MCP tool responses.
 - `schema --manifest` exposes `codex_default_tools` separately from capability profiles. Both installers check their defaults against the engine before writing configuration.
 - Shortened tool descriptions and the two quickstarts. See the [configuration reference](docs/configuration.md) for host settings and migration notes.
 - Foreground MCP execution can summarize long Cargo, pytest, Go and JavaScript test logs automatically, including recognized script wrappers. Set `options.verify_compact:"off"` to opt out. Retained logs keep the original output available through `log_read`.
@@ -51,6 +45,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Managed Codex hooks launch the native executable. Custom hooks that call the old Python launcher should use the commands in `codex/hooks.json`.
 
 ### Fixed
+- Match cross-patch calls to their declarations and public exports, including constructors, Go methods, aliases and Vue or Svelte scripts. Check multiline calls and keep TypeScript overloads separate from fixed argument counts.
+- Mark Python references as unconfirmed when different imports bind the same local name.
+- Check fractional seconds in the agent benchmark, recognize JSON-encoded slice requests and retain consistent Antigravity usage totals when a step omits its thinking count.
+- Flag edited JS/TS named imports that still request a removed public alias from an explicit re-export list in another patch. Skip ambiguous replacements such as wildcard exports.
+- Keep filtered log matches, byte offsets, batch output and job handles recoverable within the host response limit. Follow the returned cursor to read additional job IDs.
+- Refresh language diagnostics after Windows case-only renames, external config changes, and writes under a nested writable directory shared by two hosts.
+- Migrate old tool selections and Bash overrides during plugin upgrades, reject malformed persisted JSON configs before syncing, and report differences between custom Codex hooks and the installed cache.
+- Preserve file identity and declaration boundary directives through edits and rollback, prevent false-green verification deltas, prioritize explicit TypeScript project matches, and reconcile external change journal views.
+- Flush PowerShell formatting before exit, preserve hidden failure diagnostics in `exec` and batch summaries, honor queued stop grace deadlines and job-kill cancellation acceptance, and verify watched root identity across replacements.
 - Foreground results combine incomplete stdout and stderr capture warnings and flag a possible open pipe when descendants are still running.
 - Warn about lost characters and size limits. Hand-off audit records identify their trigger, and simple empty searches keep exit 1 with a no-match hint.
 - Aligned analysis limits, CLI hints and the bilingual examples with the supported arguments. Installation checks now compare the selected binary, including builds in a custom Cargo target directory.
