@@ -135,6 +135,15 @@ async fn request<T: DeserializeOwned>(root: &Path, query: Query, start: bool) ->
     serde_json::from_value(reply).ok()
 }
 
+fn resolve_slot(raw_root: &Path, canon_root: &Path, file: &Path) -> Option<Slot> {
+    let candidate = if rel_posix_under(raw_root, file).is_some() {
+        canonicalize_best_effort(file)
+    } else {
+        file.to_path_buf()
+    };
+    Slot::resolve(canon_root, &candidate)
+}
+
 pub(crate) async fn semantic<T: DeserializeOwned>(
     manager: &LspManager,
     root: &Path,
@@ -151,10 +160,10 @@ pub(crate) async fn semantic<T: DeserializeOwned>(
             ..
         }
     );
-    let root = canonicalize_best_effort(root);
-    let slot = Slot::resolve(&root, file)?;
+    let canon_root = canonicalize_best_effort(root);
+    let slot = resolve_slot(root, &canon_root, file)?;
     request(
-        &root,
+        &canon_root,
         Query::Semantic {
             slot,
             request: query,
@@ -182,9 +191,9 @@ pub(crate) async fn diagnostics(
     }
     let mut groups = HashMap::<PathBuf, Vec<(usize, Slot)>>::new();
     for (i, &(file, root)) in targets.iter().enumerate() {
-        let root = canonicalize_best_effort(root);
-        if let Some(slot) = Slot::resolve(&root, file) {
-            groups.entry(root).or_default().push((i, slot));
+        let canon_root = canonicalize_best_effort(root);
+        if let Some(slot) = resolve_slot(root, &canon_root, file) {
+            groups.entry(canon_root).or_default().push((i, slot));
         }
     }
     let mut pending = tokio::task::JoinSet::new();
@@ -243,23 +252,24 @@ pub(crate) async fn append_status(
         return;
     }
     for root in roots {
+        let canon_root = canonicalize_best_effort(root);
         let reply = timeout(
             Duration::from_millis(250),
-            request::<Status>(root, Query::Status, false),
+            request::<Status>(&canon_root, Query::Status, false),
         )
         .await;
         let Ok(Some(status)) = reply else { continue };
         for (config, server) in status.servers {
-            let project = Path::new(&server.project_root);
+            let project = canonicalize_best_effort(Path::new(&server.project_root));
             if server.pid.is_none()
-                || rel_posix_under(root, project).is_none()
-                || wire::fingerprint(server.language, project).as_ref() != Some(&config)
+                || rel_posix_under(&canon_root, &project).is_none()
+                || wire::fingerprint(server.language, &project).as_ref() != Some(&config)
             {
                 continue;
             }
             snapshot.servers.retain(|s| {
                 s.language != server.language
-                    || s.project_root != server.project_root
+                    || canonicalize_best_effort(Path::new(&s.project_root)) != project
                     || s.pid.is_some()
             });
             snapshot.servers.push(server);

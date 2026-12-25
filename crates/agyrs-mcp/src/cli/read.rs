@@ -585,7 +585,13 @@ mod tests {
         assert_eq!(first.exit_code, 0, "{first:?}");
         assert!(first.stdout.chars().count() <= 64);
         let args: Value = serde_json::from_str(&first.stderr).expect("replayable CLI request");
-        assert_eq!(std::path::Path::new(args["cwd"].as_str().unwrap()), dir);
+        let expected_dir = agyrs_core::paths::strip_windows_verbatim(
+            agyrs_core::paths::canonicalize_best_effort(&dir),
+        );
+        assert_eq!(
+            std::path::Path::new(args["cwd"].as_str().unwrap()),
+            expected_dir
+        );
         assert_eq!(args["session_id"], "default");
         assert_eq!(args["encoding"], "utf-8");
         let shown = first

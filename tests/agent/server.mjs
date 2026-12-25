@@ -69,17 +69,17 @@ function localPath(path) {
     }
   }
   const target = resolve(cwd, path)
-  check(target)
-  // Let agyrs diagnose missing files, but check any existing junction in the path.
+  // Let agyrs diagnose missing files, but resolve existing ancestors (including 8.3 short paths
+  // and junctions) before enforcing the benchmark workspace boundary.
   let ancestor = target
-  while (ancestor !== cwd && !lstatSync(ancestor, { throwIfNoEntry: false })) {
+  while (!lstatSync(ancestor, { throwIfNoEntry: false })) {
     const parent = dirname(ancestor)
     if (parent === ancestor) throw new Error('Benchmark workspace unavailable')
-    check(parent)
     ancestor = parent
   }
-  check(realpathSync.native(ancestor))
-  return target
+  const realAncestor = realpathSync.native(ancestor)
+  check(realAncestor)
+  return ancestor === target ? realAncestor : join(realAncestor, relative(ancestor, target))
 }
 
 // The Rust parsers also accept JSON-encoded arrays and single paths.

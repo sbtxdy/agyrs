@@ -70,8 +70,9 @@ impl Subdirectory {
         if self.path.is_empty() || has_windows_ntfs_ads(&self.path) || Instant::now() >= deadline {
             return None;
         }
-        let cwd = canonicalize_best_effort(&resolve_checked_path(&self.path, root).ok()?);
-        if rel_posix_under(root, &cwd)? != self.path {
+        let canon_root = canonicalize_best_effort(root);
+        let cwd = canonicalize_best_effort(&resolve_checked_path(&self.path, &canon_root).ok()?);
+        if rel_posix_under(&canon_root, &cwd)? != self.path {
             return None;
         }
         ReadJournal::since(&cwd, session, self.anchor, deadline)
@@ -186,7 +187,8 @@ pub(crate) async fn read_slices(
     // Keep path resolution and continuation relative to cwd. Only the watch
     // belongs to the enclosing workspace that receives the hook and journal.
     let registered = call.sessions.map(|s| s.snapshot()).unwrap_or_default();
-    let enclosing = |path: &&PathBuf| rel_posix_under(path, &root).is_some();
+    let enclosing =
+        |path: &&PathBuf| rel_posix_under(&canonicalize_best_effort(path), &root).is_some();
     let watch_root = registered
         .iter()
         .filter_map(|(path, ids)| ids.contains(&session).then_some(path))
@@ -230,7 +232,8 @@ fn change(
     if has_windows_ntfs_ads(&read.path) {
         return None;
     }
-    let target = rel_posix_under(root, &canonicalize_best_effort(&path))?;
+    let canon_root = canonicalize_best_effort(root);
+    let target = rel_posix_under(&canon_root, &canonicalize_best_effort(&path))?;
     if let Err(error) = fs::symlink_metadata(&path) {
         return (error.kind() == std::io::ErrorKind::NotFound).then_some(Update::Notify);
     }

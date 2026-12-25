@@ -214,9 +214,10 @@ impl Context {
             ));
         }
         if let Some(caller) = caller.filter(|_| caller_lang == Some(FileLang::PowerShell)) {
-            let root = self.root(&caller.path)?;
+            let root = canonicalize_best_effort(self.root(&caller.path)?);
+            let caller_path = canonicalize_best_effort(&caller.path);
             if found.len() > 1
-                && let Some(source) = rel_posix_under(root, &caller.path)
+                && let Some(source) = rel_posix_under(&root, &caller_path)
             {
                 let imports: std::collections::HashSet<_> = self
                     .analyzer
@@ -228,8 +229,9 @@ impl Context {
                     .map(|path| path.to_ascii_lowercase())
                     .collect();
                 let bound = |(path, _, _): &(PathBuf, usize, String)| {
-                    path == &caller.path
-                        || rel_posix_under(root, path)
+                    let canon = canonicalize_best_effort(path);
+                    canon == caller_path
+                        || rel_posix_under(&root, &canon)
                             .is_some_and(|rel| imports.contains(&rel.to_ascii_lowercase()))
                 };
                 if found.iter().any(bound) {

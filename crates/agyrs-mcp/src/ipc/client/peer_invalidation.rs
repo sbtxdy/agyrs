@@ -30,13 +30,15 @@ pub(in crate::ipc) fn peer_invalidation_dir(
     if !local.is_absolute() || !runtime.is_absolute() {
         return None;
     }
-    let relative = rel_posix_under(local, &runtime)?;
+    let canon_local = canonicalize_best_effort(local);
+    let canon_runtime = canonicalize_best_effort(&runtime);
+    let relative = rel_posix_under(&canon_local, &canon_runtime)?;
     let peer = match relative.to_ascii_lowercase().as_str() {
         "agyrs/ipc" => "agyrs-codex",
         "agyrs-codex/ipc" => "agyrs",
         _ => return None,
     };
-    Some(local.join(peer).join("ipc"))
+    Some(canon_local.join(peer).join("ipc"))
 }
 
 fn filter_peer_invalidation_paths<'a>(

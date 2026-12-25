@@ -319,8 +319,32 @@ fn run_sandboxed_with_stdin(sandbox: &Path, args: &[&str], stdin_bytes: &[u8]) -
     child.wait_with_output().expect("wait child")
 }
 
+fn canonicalize_best_effort_path(path: &Path) -> PathBuf {
+    let mut cur = path;
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return path.to_path_buf();
+        };
+        cur = parent;
+    }
+}
+
 fn wait_for_hook_policy(state: &Path, expected_dir: &Path) {
-    let expected = expected_dir.to_string_lossy();
+    let canon = canonicalize_best_effort_path(expected_dir);
+    let expected_raw = canon.to_string_lossy();
+    let expected = expected_raw.strip_prefix(r"\\?\").unwrap_or(&expected_raw);
     let policy_dir = state.join("plugin-data").join("hook-state");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -331,7 +355,7 @@ fn wait_for_hook_policy(state: &Path, expected_dir: &Path) {
             .filter_map(Result::ok)
             .filter(|entry| entry.file_name().to_string_lossy().starts_with("policy-"))
             .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-            .any(|contents| contents.replace("\\\\", "\\").contains(expected.as_ref()));
+            .any(|contents| contents.replace("\\\\", "\\").contains(expected));
         if published {
             return;
         }

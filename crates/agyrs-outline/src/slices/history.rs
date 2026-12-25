@@ -104,6 +104,7 @@ pub(super) fn remember(
 }
 
 pub(super) fn recent(session: &str, root: &Path) -> Vec<coverage::Reading> {
+    let canon_root = canonicalize_best_effort(root);
     let history = RECENT.lock();
     let mut readings = Vec::new();
     for entry in history
@@ -111,7 +112,7 @@ pub(super) fn recent(session: &str, root: &Path) -> Vec<coverage::Reading> {
         .filter(|entry| entry.session == session && entry.created.elapsed() <= TTL)
     {
         if let Some(delivery) = &entry.delivery
-            && let Some(path) = agyrs_core::paths::rel_posix_under(root, &entry.path)
+            && let Some(path) = agyrs_core::paths::rel_posix_under(&canon_root, &entry.path)
         {
             readings.push(coverage::Reading {
                 path,

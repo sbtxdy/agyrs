@@ -2086,7 +2086,10 @@ fn isolated_invalidation_host(modes: &[&str]) -> Option<(String, PathBuf, PathBu
         return None;
     };
 
-    let local = std::env::current_dir().expect("private LocalAppData");
+    let local =
+        agyrs_core::paths::strip_windows_verbatim(agyrs_core::paths::canonicalize_best_effort(
+            &std::env::current_dir().expect("private LocalAppData"),
+        ));
     assert!(agyrs_core::paths::is_same_dir(
         &local,
         Path::new(&std::env::var_os("LOCALAPPDATA").expect("private IPC fixture")),

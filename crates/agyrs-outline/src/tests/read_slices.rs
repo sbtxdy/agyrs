@@ -239,7 +239,13 @@ fn since_rev_pages_only_changed_functions_and_rejects_stale_cursors() {
         }
         next = metadata["cursor"]["arguments"].clone();
         assert_eq!(next["session_id"], "alpha");
-        assert_eq!(std::path::Path::new(next["cwd"].as_str().unwrap()), ws.dir);
+        let expected_dir = agyrs_core::paths::strip_windows_verbatim(
+            agyrs_core::paths::canonicalize_best_effort(&ws.dir),
+        );
+        assert_eq!(
+            std::path::Path::new(next["cwd"].as_str().unwrap()),
+            expected_dir
+        );
         assert_eq!(next["slices"][0]["expected_rev"], content_rev(&updated));
     }
     assert_eq!(joined, full.text);
@@ -460,7 +466,13 @@ fn small_pages_reassemble_escaped_unicode_and_empty_lines_with_exact_scope() {
                 break;
             }
             let args = &meta["cursor"]["arguments"];
-            assert_eq!(std::path::Path::new(args["cwd"].as_str().unwrap()), ws.dir);
+            let expected_dir = agyrs_core::paths::strip_windows_verbatim(
+                agyrs_core::paths::canonicalize_best_effort(&ws.dir),
+            );
+            assert_eq!(
+                std::path::Path::new(args["cwd"].as_str().unwrap()),
+                expected_dir
+            );
             assert_eq!(args["session_id"], "reassemble");
             assert_eq!(args["encoding"], "utf-8");
             assert_eq!(args["slices"][0]["expected_rev"], rev);

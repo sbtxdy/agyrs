@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -198,7 +198,7 @@ function watchedChanges(events) {
 }
 
 async function watchEditFixture(t, profile = 'antigravity', prepare) {
-  const state = mkdtempSync(join(tmpdir(), 'agyrs-watch-edits-'))
+  const state = realpathSync.native(mkdtempSync(join(tmpdir(), 'agyrs-watch-edits-')))
   const dir = join(state, 'workspace')
   const src = join(dir, 'src')
   const clients = []
@@ -383,7 +383,7 @@ async function checkCaseRename({ dir, src, client, changes }) {
 
 for (const scope of ['subdirectory', 'sibling']) {
   test('peer receives forwarded ' + scope + ' writes and rollback without a workspace broker', options, async t => {
-    const state = mkdtempSync(join(tmpdir(), 'agyrs-peer-'))
+    const state = realpathSync.native(mkdtempSync(join(tmpdir(), 'agyrs-peer-')))
     const a = join(state, 'a')
     const b = join(state, 'b')
     const src = join(b, 'src')
