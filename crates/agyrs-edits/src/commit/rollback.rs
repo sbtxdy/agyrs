@@ -1,12 +1,13 @@
 //! Reverse-order disk rollback and backup cleanup for committed write transactions.
 
 use super::RollbackFailure;
-use super::cas::replace_snapshot;
+use super::cas::{check_commit_snapshot, check_published, replace_snapshot};
 use super::transaction::{
-    CommittedStep, make_sibling_temp_path, preserve_recovery_backup, restore_casing_on_windows,
-    restore_regular_file_bytes,
+    CommittedStep, make_sibling_temp_path, preserve_recovery_backup, restore_regular_file_bytes,
 };
-use crate::commit::fs_ops::{create_file_symlink, remove_file_ignore_not_found, rename_with_retry};
+use crate::commit::fs_ops::{
+    create_file_symlink, remove_file_ignore_not_found, rename_with_retry_checked,
+};
 use crate::lock_diagnostics::{LockConflicts, format_io_error, is_lock_conflict};
 use crate::types::{DiskSnapshot, PlanOp, PlannedWrite};
 use agyrs_core::paths::to_windows_io_path;
@@ -15,46 +16,79 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-fn try_restore_backup(backup_path: Option<&Path>, dest: &Path) -> bool {
-    backup_path.is_some_and(|bak| {
-        fs::symlink_metadata(to_windows_io_path(bak).as_ref()).is_ok()
-            && rename_with_retry(bak, dest).is_ok()
-    })
-}
-
-struct RollbackTarget<'a> {
-    dest: &'a Path,
-    restore_dest: &'a Path,
-    backup_path: Option<&'a Path>,
-    snapshot: &'a DiskSnapshot,
-}
-
-fn rollback_written_target(t: RollbackTarget<'_>) -> io::Result<()> {
-    let nothing_to_restore = matches!(
-        t.snapshot,
-        DiskSnapshot::Absent | DiskSnapshot::VacatedInBatch
-    );
-    if t.backup_path.is_none() && nothing_to_restore {
-        remove_file_ignore_not_found(t.dest)?;
-        return Ok(());
-    }
-    if t.backup_path.is_some() {
-        let _ = remove_file_ignore_not_found(t.dest);
-        if try_restore_backup(t.backup_path, t.restore_dest) {
-            return Ok(());
+/// Later writes have already been unwound. Never remove a new occupant of an empty slot.
+fn restore_vacated(
+    target: &Path,
+    snapshot: &DiskSnapshot,
+    backup: Option<&Path>,
+    label: &str,
+) -> io::Result<()> {
+    if let Some(bak) = backup {
+        match replace_snapshot(bak, target, &DiskSnapshot::Absent, label, None) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {} // Fall back to the snapshot.
+            result => return result,
         }
     }
-    match t.snapshot {
-        DiskSnapshot::Symlink { target } => {
-            let _ = remove_file_ignore_not_found(t.dest);
-            create_file_symlink(target, t.restore_dest)?;
+    match snapshot {
+        DiskSnapshot::Symlink { target: link } => create_file_symlink(link, target),
+        DiskSnapshot::RegularFile { bytes, .. } => restore_regular_file_bytes(target, bytes, None),
+        DiskSnapshot::Absent | DiskSnapshot::VacatedInBatch => Ok(()),
+    }
+}
+
+fn rollback_written_target(
+    plan: &PlannedWrite,
+    restore_dest: &Path,
+    original: &DiskSnapshot,
+    backup: Option<&Path>,
+) -> io::Result<()> {
+    let dest = plan.effective_path();
+    let label = plan.effective_rel_path();
+    let link = plan.published_link();
+    if dest == restore_dest
+        && backup.is_none()
+        && link.is_none()
+        && let Some(bytes) = original.bytes()
+    {
+        // Ordinary overwrites must stay visible to readers throughout rollback.
+        return restore_regular_file_bytes(dest, bytes, Some(&plan.new_bytes));
+    }
+
+    // Move the published entry aside before unlinking it or restoring a different
+    // spelling/type. A new save at dest after this point belongs to another writer.
+    let hop = make_sibling_temp_path(dest, "agy-rb");
+    let check = |path| check_published(path, &plan.new_bytes, link);
+    rename_with_retry_checked(dest, &hop, false, None, |_| {
+        check_commit_snapshot(&hop, &DiskSnapshot::Absent, label, None)?;
+        check(dest)
+    })?;
+
+    let pure_case = matches!(plan.op, PlanOp::CaseOnlyRename { .. })
+        && plan.hunk_count == 0
+        && plan.restore_link.is_none();
+    // Recheck the moved entry too, in case a save raced the first check.
+    let restored = check(&hop).and_then(|()| {
+        if pure_case {
+            replace_snapshot(&hop, restore_dest, &DiskSnapshot::Absent, label, None)
+        } else {
+            restore_vacated(restore_dest, original, backup, label)
         }
-        DiskSnapshot::RegularFile { bytes, .. } => {
-            // Keep existing target intact on disk until sibling temp staging and atomic swap succeed.
-            restore_regular_file_bytes(t.restore_dest, bytes)?;
-            restore_casing_on_windows(t.restore_dest)?;
+    });
+    if let Err(err) = restored {
+        if let Err(undo) = replace_snapshot(&hop, dest, &DiskSnapshot::Absent, label, None) {
+            return Err(io::Error::new(
+                err.kind(),
+                format!(
+                    "{err} (could not return {} to {}: {undo})",
+                    hop.display(),
+                    dest.display()
+                ),
+            ));
         }
-        DiskSnapshot::Absent | DiskSnapshot::VacatedInBatch => {}
+        return Err(err);
+    }
+    if !pure_case {
+        remove_file_ignore_not_found(&hop)?;
     }
     Ok(())
 }
@@ -77,113 +111,43 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
             backup_path,
         } => {
             let plan = &plans[*plan_idx];
-            let target = &plan.write_target_path;
-            if let Some(bak) = backup_path {
-                // Later writes have already been unwound. An occupied slot here
-                // belongs to another writer. Preserve both it and our backup.
-                match replace_snapshot(bak, target, &DiskSnapshot::Absent, &plan.rel_path, None) {
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {} // Restore from the snapshot below.
-                    result => return result,
-                }
-            }
-            if let Some(sym) = plan.source.symlink_target() {
-                let _ = remove_file_ignore_not_found(target);
-                create_file_symlink(sym, target)?;
-            } else if let Some(orig_bytes) = plan.source.bytes() {
-                restore_regular_file_bytes(target, orig_bytes)?;
-                restore_casing_on_windows(target)?;
-            }
-            Ok(())
-        }
-        CommittedStep::CaseRenamed {
-            plan_idx,
-            backup_path,
-        } => {
-            let plan = &plans[*plan_idx];
-            let src = &plan.write_target_path;
-            let dest = plan.effective_path();
-            if let Some(bak) = backup_path.as_deref() {
-                let _ = remove_file_ignore_not_found(dest);
-                if try_restore_backup(Some(bak), src) {
-                    return Ok(());
-                }
-                if fs::symlink_metadata(to_windows_io_path(bak).as_ref()).is_ok() {
-                    return Err(io::Error::other(format!(
-                        "failed to restore backup {} -> {} (target {} could not be cleared)",
-                        bak.display(),
-                        src.display(),
-                        dest.display()
-                    )));
-                }
-            }
-            let hop = make_sibling_temp_path(src, "agy-rb");
-            let moved_to_hop = match rename_with_retry(dest, &hop) {
-                Ok(()) => true,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-                Err(err) => return Err(err),
-            };
-            if moved_to_hop
-                && plan.hunk_count == 0
-                && plan.restore_link.is_none()
-                && rename_with_retry(&hop, src).is_ok()
-            {
-                return Ok(());
-            }
-            if let Some(sym) = plan.source.symlink_target() {
-                if moved_to_hop {
-                    let _ = remove_file_ignore_not_found(&hop);
-                }
-                let _ = remove_file_ignore_not_found(dest);
-                create_file_symlink(sym, src)?;
-            } else if let Some(orig_bytes) = plan.source.bytes() {
-                if let Err(err) = restore_regular_file_bytes(src, orig_bytes) {
-                    if moved_to_hop && let Err(undo_err) = rename_with_retry(&hop, dest) {
-                        return Err(io::Error::new(
-                            err.kind(),
-                            format!(
-                                "{err} (also failed to restore {} -> {}: {undo_err})",
-                                hop.display(),
-                                dest.display()
-                            ),
-                        ));
-                    }
-                    return Err(err);
-                }
-                if moved_to_hop {
-                    let _ = remove_file_ignore_not_found(&hop);
-                }
-            } else if moved_to_hop {
-                rename_with_retry(&hop, src)?;
-            }
-            Ok(())
+            restore_vacated(
+                &plan.write_target_path,
+                &plan.source,
+                backup_path.as_deref(),
+                &plan.rel_path,
+            )
         }
         CommittedStep::RenameWritten {
             plan_idx,
             backup_path,
         } => {
-            let p = &plans[*plan_idx];
-            let PlanOp::MoveRename(dest) = &p.op else {
-                debug_assert!(false, "RenameWritten step must reference a MoveRename plan");
-                return Ok(());
+            let plan = &plans[*plan_idx];
+            let PlanOp::MoveRename(dest) = &plan.op else {
+                unreachable!("RenameWritten must reference a MoveRename plan");
             };
-            rollback_written_target(RollbackTarget {
-                dest: &dest.target_path,
-                restore_dest: dest.restore_path(),
-                backup_path: backup_path.as_deref(),
-                snapshot: &dest.snapshot,
-            })
+            rollback_written_target(
+                plan,
+                dest.restore_path(),
+                &dest.snapshot,
+                backup_path.as_deref(),
+            )
         }
-        CommittedStep::Written {
+        CommittedStep::CaseRenamed {
+            plan_idx,
+            backup_path,
+        }
+        | CommittedStep::Written {
             plan_idx,
             backup_path,
         } => {
-            let p = &plans[*plan_idx];
-            rollback_written_target(RollbackTarget {
-                dest: &p.write_target_path,
-                restore_dest: &p.write_target_path,
-                backup_path: backup_path.as_deref(),
-                snapshot: &p.source,
-            })
+            let plan = &plans[*plan_idx];
+            rollback_written_target(
+                plan,
+                &plan.write_target_path,
+                &plan.source,
+                backup_path.as_deref(),
+            )
         }
     }
 }
@@ -288,4 +252,113 @@ pub(super) fn rollback_committed_steps(
         Vec::new()
     };
     (failures, cleanup_warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::commit::transaction::commit_planned_writes_with_hook;
+    use crate::parse::validation::prepare_batch_entries;
+    use crate::plan::planner::plan_batch_entries;
+    use crate::tests::{TestDir, default_cfg};
+    use serde_json::json;
+    use std::{fs, io};
+
+    #[test]
+    fn rollback_preserves_external_case_changes_to_created_and_updated_files() {
+        let dir = TestDir::new("rollback-peer-case");
+        let root = dir.path();
+        fs::write(root.join("existing"), b"seed").unwrap();
+        let args = json!({"edits": [
+            {"path": "created", "create": "ours"},
+            {"path": "existing", "target": "seed", "replacement": "ours"},
+            {"path": "zzz", "create": "never"}
+        ]});
+        let batch = prepare_batch_entries(&args, root, default_cfg()).unwrap();
+        let (plans, errors) =
+            plan_batch_entries(&batch.all_entries, Default::default(), &Default::default());
+        assert!(errors.is_empty(), "{errors:?}");
+        let err = commit_planned_writes_with_hook(&plans, |path| {
+            if path.ends_with("zzz") {
+                for name in ["created", "existing"] {
+                    fs::rename(root.join(name), root.join(name.to_uppercase()))?;
+                }
+                return Err(io::Error::other("failure after peer rename"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            err.primary_message.contains("failure after peer rename"),
+            "{err}"
+        );
+        assert_eq!(err.rollback_failures.len(), 2, "{err}");
+        for name in ["CREATED", "EXISTING"] {
+            let path = root.join(name);
+            assert_eq!(fs::read(&path).unwrap(), b"ours");
+            assert_eq!(
+                crate::commit::fs_ops::resolve_actual_disk_path(&path),
+                Some(path)
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_preserves_external_saves_after_publication() {
+        let dir = TestDir::new("rollback-external-save");
+        let root = dir.path();
+        for name in ["source", "existing", "lower", "unchanged"] {
+            fs::write(root.join(name), b"seed").unwrap();
+        }
+        let args = json!({"edits": [
+            {"path": "source", "rename_to": "moved"},
+            {"path": "lower", "rename_to": "Lower", "target": "seed", "replacement": "ours"},
+            {"path": "existing", "target": "seed", "replacement": "ours"},
+            {"path": "created", "create": "ours"},
+            {"path": "unchanged", "target": "seed", "replacement": "ours"},
+            {"path": "zzz", "create": "never"}
+        ]});
+        let batch = prepare_batch_entries(&args, root, default_cfg()).unwrap();
+        let (plans, errors) =
+            plan_batch_entries(&batch.all_entries, Default::default(), &Default::default());
+        assert!(errors.is_empty(), "{errors:?}");
+        let saved = ["moved", "Lower", "existing", "created"];
+        let err = commit_planned_writes_with_hook(&plans, |path| {
+            if path.ends_with("zzz") {
+                assert_eq!(fs::read(root.join("unchanged"))?, b"ours");
+                for name in saved {
+                    let file = root.join(name);
+                    let expected = if name == "moved" { b"seed" } else { b"ours" };
+                    assert_eq!(fs::read(&file)?, expected);
+                    fs::write(file, b"peer")?;
+                }
+                return Err(io::Error::other("injected failure after external saves"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.primary_message.contains("injected failure"), "{err}");
+        for name in saved {
+            assert_eq!(
+                fs::read(root.join(name)).ok().as_deref(),
+                Some(&b"peer"[..]),
+                "{name}"
+            );
+        }
+        assert_eq!(fs::read(root.join("source")).unwrap(), b"seed");
+        assert_eq!(fs::read(root.join("unchanged")).unwrap(), b"seed");
+        assert_eq!(err.rollback_failures.len(), saved.len(), "{err}");
+        for name in ["existing", "lower"] {
+            let backup = fs::read_dir(root)
+                .unwrap()
+                .flatten()
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!(".{name}.agy-bak-"))
+                })
+                .expect("original available for manual recovery");
+            assert_eq!(fs::read(backup.path()).unwrap(), b"seed");
+        }
+    }
 }

@@ -4,7 +4,7 @@ use crate::commit::fs_ops::{DirCaseCache, normalize_path_key, read_overwrite_ori
 use crate::commit::identity::reject_if_hardlinked;
 use crate::lock_diagnostics::LockConflicts;
 use crate::plan::hunk_plan::count_lines;
-use crate::plan::planner::check_whole_file_rev;
+use crate::plan::planner::{check_max_edit_file_size, check_whole_file_rev};
 use crate::types::{DiskSnapshot, MergedEditEntry, PlanOp, PlannedWrite};
 use agyrs_core::encoding::{
     DetectedEncoding, RequestedEncoding, Utf16BomKind, decode_text_buffer_with_gb_fallback,
@@ -322,6 +322,10 @@ pub(crate) fn plan_create_entry(
         None => encode_text_buffer(create_body, DetectedEncoding::Utf8, false),
     };
 
+    if let Err(error) = check_max_edit_file_size(&item.rel_path, new_bytes.len() as u64) {
+        errors.push(error);
+        return;
+    }
     plan.new_bytes = new_bytes;
     plan.hunk_count = 1;
     plan.replace_symlink_entry = true;

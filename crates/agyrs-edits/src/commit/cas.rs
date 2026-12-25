@@ -3,7 +3,8 @@
 use crate::commit::fs_ops::{
     CappedReadError, canonicalize_target_path, check_cancelled, find_matching_read_only_dir,
     is_git_internal_path, is_path_within_dir, normalize_path_key, read_file_bytes_capped_once,
-    rename_with_retry_checked, resolve_windows_short_alias_path, retry_windows_sharing_cancellable,
+    rename_with_retry_checked, resolve_actual_disk_path, resolve_windows_short_alias_path,
+    retry_windows_sharing_cancellable,
 };
 use crate::commit::identity::reject_if_hardlinked;
 use crate::lock_diagnostics::{LockConflicts, is_lock_conflict};
@@ -133,6 +134,33 @@ pub(super) fn check_commit_snapshot(
         // At publication the earlier vacating step has already run.
         DiskSnapshot::Absent | DiskSnapshot::VacatedInBatch => verify_path_absent(path),
     };
+    require_unchanged(unchanged, label)
+}
+
+/// Rollback compares against the published bytes or link, never the planning metadata.
+pub(super) fn check_published(path: &Path, bytes: &[u8], link: Option<&Path>) -> io::Result<()> {
+    let exact_name = || resolve_actual_disk_path(path).as_deref() == Some(path);
+    let unchanged = match link {
+        Some(target) => verify_symlink_unchanged(path, target).map(|same| same && exact_name()),
+        None => stable_regular_file(path, || {
+            Ok(verify_regular_file_unchanged(path, bytes, None, None)? && exact_name())
+        }),
+    };
+    require_unchanged(unchanged, &path.display().to_string())
+}
+
+// An editor can replace the path while the byte comparison still reads the old handle.
+fn stable_regular_file(
+    path: &Path,
+    compare: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    let io_path = to_windows_io_path(path);
+    let probe = || FileChangeStamp::probe_regular_file(io_path.as_ref());
+    let before = probe();
+    Ok(compare()? && before == probe())
+}
+
+fn require_unchanged(unchanged: io::Result<bool>, label: &str) -> io::Result<()> {
     match unchanged {
         Ok(true) => Ok(()),
         Err(err)
@@ -154,7 +182,7 @@ pub(super) fn vacate_snapshot(
     label: &str,
     cancel: Option<&CancellationToken>,
 ) -> io::Result<()> {
-    let result = rename_with_retry_checked(path, backup, cancel, |retrying| {
+    let result = rename_with_retry_checked(path, backup, false, cancel, |retrying| {
         if !verify_path_absent(backup)? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -181,13 +209,20 @@ pub(super) fn replace_snapshot(
     label: &str,
     cancel: Option<&CancellationToken>,
 ) -> io::Result<()> {
-    rename_with_retry_checked(staged, target, cancel, |retrying| {
+    rename_with_retry_checked(staged, target, snapshot.existed(), cancel, |retrying| {
         // The locked batch CAS covers the initial occupied target. A vacated path
         // must be empty even on the first attempt, including during recovery.
         if retrying || !snapshot.existed() {
             check_commit_snapshot(target, snapshot, label, cancel)?;
         }
         Ok(())
+    })
+    .map_err(|err| {
+        if !snapshot.existed() && err.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::other(format_cas_conflict(label))
+        } else {
+            err
+        }
     })
 }
 
@@ -593,6 +628,29 @@ mod tests {
     use super::plan_boundary_check_flags;
     use crate::types::{DiskSnapshot, MoveDestination, PlannedWrite};
     use std::path::PathBuf;
+
+    #[test]
+    fn rollback_rejects_a_replacement_while_comparing_published_bytes() {
+        use std::fs;
+        use std::io::Read;
+
+        let dir = crate::tests::TestDir::new("rollback-replace-open");
+        let path = dir.path().join("current");
+        let saved = dir.path().join("save");
+        fs::write(&path, b"ours").unwrap();
+        fs::write(&saved, b"peer").unwrap();
+        let matches = super::stable_regular_file(&path, || {
+            let mut open = fs::File::open(&path)?;
+            agyrs_win32::win32::replace_file_posix(&saved, &path)?;
+            let mut bytes = Vec::new();
+            open.read_to_end(&mut bytes)?;
+            assert_eq!(bytes, b"ours");
+            Ok(true)
+        })
+        .unwrap();
+        assert!(!matches);
+        assert_eq!(fs::read(path).unwrap(), b"peer");
+    }
 
     #[test]
     fn boundary_check_flags_do_not_check_real_target_when_replacing_symlink_entry() {

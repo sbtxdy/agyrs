@@ -778,6 +778,15 @@ impl PlannedWrite {
         self.rename_target_path().unwrap_or(&self.write_target_path)
     }
 
+    /// A pure rename carries the link entry itself unless we are replacing it.
+    pub(crate) fn published_link(&self) -> Option<&Path> {
+        self.restore_link.as_deref().or_else(|| {
+            (self.is_rename() && !self.replace_symlink_entry && self.hunk_count == 0)
+                .then_some(self.source.symlink_target())
+                .flatten()
+        })
+    }
+
     pub(crate) fn effective_rel_path(&self) -> &str {
         self.rename_rel_path().unwrap_or(&self.rel_path)
     }

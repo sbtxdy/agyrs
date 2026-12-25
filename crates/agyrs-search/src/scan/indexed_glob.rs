@@ -5,7 +5,7 @@ use super::glob_filter::{
     ParsedGlobFilter, parse_glob_filter, parse_glob_filter_for_kind, resolve_unignored_dirs,
 };
 use super::matcher::FileTypeMatcher;
-use super::walk::{WalkResult, explicit_path_penetrates_ignored};
+use super::walk::{WalkResult, explicit_path_penetrates_ignored, is_plain_real_dir};
 use crate::parse::types::{
     GlobKind, OutputMode, QueryBudget, SearchQuery, SearchQueryType, SortBy,
     relative_prefix_with_index,
@@ -19,17 +19,6 @@ use agyrs_core::workspace::{RepoHandle, RepoState, WorkspaceEngine, cmp_dfs_posi
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-
-fn is_plain_real_dir(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    let Ok(meta) = std::fs::symlink_metadata(to_windows_io_path(path)) else {
-        return false;
-    };
-    meta.is_dir()
-        && !meta.file_type().is_symlink()
-        && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-}
 
 /// Computes the repo-relative POSIX prefix of `search_root` inside `repo_root` (`""` if identical).
 /// Returns `None` if `search_root` lies outside `repo_root` or traverses any hidden (`.foo`) or
@@ -299,22 +288,40 @@ fn junction_requires_disk_only_in_the_affected_subtree() {
 
 #[tokio::test]
 async fn in_repo_junction_search_uses_lexical_ignore_rules_cold_and_warm() {
+    check_junction_search_ignore_rules(false).await;
+}
+
+#[tokio::test]
+async fn in_repo_junction_search_respects_git_root_ignore_rules_cold_and_warm() {
+    check_junction_search_ignore_rules(true).await;
+}
+
+#[cfg(test)]
+fn make_junction(root: &Path, name: &str) {
+    let status = std::process::Command::new("cmd.exe")
+        .current_dir(root)
+        .args(["/d", "/c", "mklink", "/J", name, "real"])
+        .status()
+        .expect("create internal junction");
+    assert!(status.success());
+}
+
+#[cfg(test)]
+async fn check_junction_search_ignore_rules(in_git_repo: bool) {
     use crate::tests::TempWorkspace;
     use agyrs_core::{NoopAstAnalyzer, ToolRuntimeConfig};
     use serde_json::json;
     use std::sync::OnceLock;
 
     let ws = TempWorkspace::new("junction-ignore");
-    ws.write_file(".ignore", "/alias/skip.rs\n");
+    if in_git_repo {
+        std::fs::create_dir(ws.root.join(".git")).expect("create .git marker");
+    }
+    // The same files have opposite visibility through the junction and its target.
+    ws.write_file(".ignore", "/alias/skip.rs\n/real/keep.rs\n");
     ws.write_file("real/skip.rs", "fn alias_hidden() {}\n");
     ws.write_file("real/keep.rs", "fn alias_visible() {}\n");
-    let status = std::process::Command::new("cmd.exe")
-        .args(["/d", "/c", "mklink", "/J"])
-        .arg(ws.root.join("alias"))
-        .arg(ws.root.join("real"))
-        .status()
-        .expect("create internal junction");
-    assert!(status.success());
+    make_junction(&ws.root, "alias");
     static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
     let query = json!({"queries": [{"type":"text", "path":"alias", "pattern":"alias_"}]});
@@ -328,7 +335,112 @@ async fn in_repo_junction_search_uses_lexical_ignore_rules_cold_and_warm() {
         assert!(!out.is_error, "{}", out.text);
         assert!(out.text.contains("alias_visible"), "{}", out.text);
         assert!(!out.text.contains("alias_hidden"), "{}", out.text);
+
+        // Check the Git index and explicit bypass against the same target.
+        if !in_git_repo {
+            continue;
+        }
+        let files = crate::run_batch_search(
+            json!({"queries": [
+                {"type":"glob", "path":"real", "pattern":"*.rs"},
+                {"type":"glob", "path":"alias", "pattern":"*.rs", "include_ignored":true}
+            ]}),
+            &ws.root,
+            config,
+            Arc::new(NoopAstAnalyzer),
+        )
+        .await;
+        assert!(!files.is_error, "{}", files.text);
+        assert!(files.text.contains("real/skip.rs"), "{}", files.text);
+        assert!(!files.text.contains("real/keep.rs"), "{}", files.text);
+        assert!(files.text.contains("alias/keep.rs"), "{}", files.text);
+        assert!(files.text.contains("alias/skip.rs"), "{}", files.text);
     }
+}
+
+#[tokio::test]
+async fn git_junction_search_preserves_rule_precedence_below_the_link() {
+    use crate::tests::TempWorkspace;
+    use agyrs_core::{NoopAstAnalyzer, ToolRuntimeConfig};
+    use serde_json::json;
+
+    let ws = TempWorkspace::new("junction-descendant");
+    ws.write_file(".git/info/exclude", "/Ülink/pkg/excluded.rs\n");
+    ws.write_file(".ignore", "/Ülink/pkg/blocked.rs\n/Ülink/pkg/restored.rs\n");
+    ws.write_file("real/pkg/.ignore", "!restored.rs\n");
+    ws.write_file("real/pkg/.gitignore", "!blocked.rs\n");
+    for name in ["excluded", "blocked", "restored"] {
+        ws.write_file(&format!("real/pkg/{name}.rs"), "fn marker() {}\n");
+    }
+    make_junction(&ws.root, "Ülink");
+
+    // A closer .ignore can restore a file, but a lower-priority .gitignore cannot.
+    for (cwd, path) in [("", "Ülink/pkg"), ("", "üLINK/PKG"), ("Ülink", "pkg")] {
+        let out = crate::run_batch_search(
+            json!({"queries":[{"type":"glob","path":path,"pattern":"*.rs"}]}),
+            &ws.root.join(cwd),
+            ToolRuntimeConfig::default(),
+            Arc::new(NoopAstAnalyzer),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.contains("restored.rs"), "{}", out.text);
+        assert!(!out.text.contains("blocked.rs"), "{}", out.text);
+        assert!(!out.text.contains("excluded.rs"), "{}", out.text);
+    }
+}
+
+#[tokio::test]
+async fn git_junction_search_inside_ignored_cwd_honors_local_rules() {
+    use crate::tests::TempWorkspace;
+    use agyrs_core::{NoopAstAnalyzer, ToolRuntimeConfig};
+    use serde_json::json;
+
+    let ws = TempWorkspace::new("junction-ignored-cwd");
+    ws.write_file(".git/info/exclude", "");
+    ws.write_file(".gitignore", "/ignored/\n");
+    ws.write_file("ignored/project/.ignore", "/alias/skip.rs\n");
+    ws.write_file("ignored/project/.gitignore", "/alias/local.rs\n");
+    ws.write_file("ignored/project/real/local.rs", "fn git_hidden() {}\n");
+    ws.write_file("ignored/project/real/skip.rs", "fn hidden() {}\n");
+    ws.write_file("ignored/project/real/keep.rs", "fn visible() {}\n");
+    let cwd = ws.root.join("ignored").join("project");
+    make_junction(&cwd, "alias");
+    let out = crate::run_batch_search(
+        json!({"queries":[{"type":"text","path":"alias","pattern":"fn "}]}),
+        &cwd,
+        ToolRuntimeConfig::default(),
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("visible()"), "{}", out.text);
+    assert!(!out.text.contains("hidden()"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn git_junction_search_explicitly_enters_excluded_link_without_target_rules() {
+    use crate::tests::TempWorkspace;
+    use agyrs_core::{NoopAstAnalyzer, ToolRuntimeConfig};
+    use serde_json::json;
+
+    let ws = TempWorkspace::new("junction-excluded-link");
+    ws.write_file(".git/info/exclude", "/alias/\n");
+    ws.write_file(".ignore", "/real/keep.rs\n");
+    ws.write_file("real/.ignore", "/skip.rs\n");
+    ws.write_file("real/keep.rs", "fn keep() {}\n");
+    ws.write_file("real/skip.rs", "fn skip() {}\n");
+    make_junction(&ws.root, "alias");
+    let out = crate::run_batch_search(
+        json!({"queries":[{"type":"glob","path":"alias","pattern":"*.rs"}]}),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("alias/keep.rs"), "{}", out.text);
+    assert!(!out.text.contains("skip.rs"), "{}", out.text);
 }
 
 /// Strips `sub_prefix` from a repo-relative POSIX path, returning `None` if outside `search_root`.

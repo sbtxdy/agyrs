@@ -320,13 +320,15 @@ fn should_abort_readonly_rename_err(err: &io::Error, to: &Path) -> bool {
     err.raw_os_error() == Some(5) && is_readonly_target_file(to)
 }
 
+#[cfg(test)]
 pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
-    rename_with_retry_checked(from, to, None, |_| Ok(()))
+    rename_with_retry_checked(from, to, true, None, |_| Ok(()))
 }
 
 pub(super) fn rename_with_retry_checked(
     from: &Path,
     to: &Path,
+    replace_existing: bool,
     cancel: Option<&CancellationToken>,
     check: impl Fn(bool) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -344,7 +346,7 @@ pub(super) fn rename_with_retry_checked(
             if retrying {
                 check_cancelled(cancel)?;
             }
-            win32::replace_file_posix(from_io.as_ref(), to_io.as_ref())
+            win32::rename_file_posix(from_io.as_ref(), to_io.as_ref(), replace_existing)
         },
         |err| should_abort_readonly_rename_err(err, to_io.as_ref()),
     )

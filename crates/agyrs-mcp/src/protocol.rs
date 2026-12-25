@@ -35,6 +35,9 @@ use tokio_util::sync::CancellationToken;
 pub const SERVER_NAME: &str = "agyrs";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+// Detached rollback cleanup must retain the original call's broker eligibility.
+tokio::task_local! { pub(crate) static RESIDENT: (); }
+
 pub fn is_file_write_tool(name: &str) -> bool {
     file_write_tools().contains(&name)
 }
@@ -390,8 +393,7 @@ impl CodeTools {
         default_root: Option<PathBuf>,
         overrides: ToolCallOverrides,
     ) -> ToolOutput {
-        // Give mutating `apply_edits` a small grace window beyond the production call budget so
-        // post-timeout process-tree cleanup and `rollback_on_verify_fail` cannot be dropped mid-flight.
+        // Let a mutating request report what reached disk during cancellation.
         const MUTATING_ROLLBACK_GRACE: Duration = Duration::from_secs(5);
         let base_budget = overrides
             .call_timeout_secs
@@ -400,26 +402,41 @@ impl CodeTools {
         let elapsed = overrides
             .entered_at
             .map_or(Duration::ZERO, |start| start.elapsed());
-        if is_file_write_tool(tool.name.as_str()) {
+        let rollback = tool.name == "checkpoint"
+            && args.get("action").and_then(Value::as_str) == Some("rollback")
+            && args.get("dry_run").and_then(Value::as_bool) != Some(true);
+        if is_file_write_tool(tool.name.as_str()) || rollback {
             let mut call = overrides;
             let cancel = call.cancel.get_or_insert_default().clone();
-            let future = (tool.handler)(args, default_root, call);
-            tokio::pin!(future);
+            if rollback && elapsed >= base_budget {
+                // A zero-duration sleep can yield after the worker starts.
+                cancel.cancel();
+            }
+            let mut future = (tool.handler)(args, default_root, call);
             return tokio::select! {
                 biased;
                 output = &mut future => output,
                 () = tokio::time::sleep(base_budget.saturating_sub(elapsed)) => {
                     cancel.cancel();
-                    match timeout(MUTATING_ROLLBACK_GRACE, &mut future).await {
-                        Ok(output) => output,
-                        Err(_) => ToolOutput {
-                            text: format!("Error: tool '{}' timed out after {} call budget (cleanup grace exceeded). [effects: unknown — inspect disk state before retrying]", tool.name, format_budget_label(base_budget)),
-                            structured_content: Some(json!({
-                                "effects":"unknown", "verify_status":"unknown", "write":"unknown",
-                                "syntax":"unknown", "verify":"unknown", "rollback":"unknown", "tests":"unknown"
-                            })),
-                            is_error: true,
-                        },
+                    if let Ok(output) = timeout(MUTATING_ROLLBACK_GRACE, &mut future).await {
+                        return output;
+                    }
+                    // A blocking rollback already writing disk must still deliver
+                    // its mutation set to LSP and peer caches after the response.
+                    if rollback {
+                        if RESIDENT.try_with(|_| ()).is_ok() {
+                            tokio::spawn(RESIDENT.scope((), future));
+                        } else {
+                            tokio::spawn(future);
+                        }
+                    }
+                    ToolOutput {
+                        text: format!("Error: tool '{}' timed out after {} call budget (cleanup grace exceeded). [effects: unknown — inspect disk state before retrying]", tool.name, format_budget_label(base_budget)),
+                        structured_content: Some(json!({
+                            "effects":"unknown", "verify_status":"unknown", "write":"unknown",
+                            "syntax":"unknown", "verify":"unknown", "rollback":"unknown", "tests":"unknown"
+                        })),
+                        is_error: true,
                     }
                 }
             };
@@ -1234,6 +1251,52 @@ mod tests {
             "unexpected timeout output: {}",
             output.text
         );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_rollback_timeout_waits_for_mutation_receipt_only_on_real_writes() {
+        let mut tools = CodeTools::new(
+            vec![RegisteredTool {
+                name: "checkpoint".into(),
+                definition: json!({"name":"checkpoint"}),
+                handler: Arc::new(|_, _, call| {
+                    Box::pin(async move {
+                        let cancel = call.cancel.expect("cancellation token");
+                        if call.call_timeout_secs == Some(0) {
+                            assert!(cancel.is_cancelled(), "expired before first poll");
+                        }
+                        cancel.cancelled().await;
+                        ToolOutput::ok("rollback finished")
+                    })
+                }),
+            }],
+            true,
+        );
+        tools.call_budget = Duration::from_millis(5);
+        for (dry_run, call_timeout_secs) in [(false, Some(0)), (false, None), (true, None)] {
+            let args = json!({"action":"rollback", "dry_run":dry_run});
+            let out = tools
+                .call(
+                    "checkpoint",
+                    args.as_object().unwrap().clone(),
+                    None,
+                    ToolCallOverrides {
+                        call_timeout_secs,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("registered checkpoint");
+            if dry_run {
+                assert!(
+                    out.is_error && out.text.contains("timed out"),
+                    "{}",
+                    out.text
+                );
+            } else {
+                assert_eq!(out.text, "rollback finished");
+            }
+        }
     }
 
     #[tokio::test]

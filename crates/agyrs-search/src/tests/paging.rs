@@ -423,6 +423,25 @@ async fn symbol_and_content_cursors_reject_changed_source_and_different_query() 
 }
 
 #[tokio::test]
+async fn incomplete_page_arguments_do_not_echo_the_query() {
+    let workspace = TempWorkspace::new("incomplete-page");
+    let queries = json!([{"type":"text","pattern":"PRIVATE_PATTERN","path":"PRIVATE_PATH"}]);
+    for args in [
+        json!({"queries":queries,"result_offset":1}),
+        json!({"queries":queries.to_string(),"expected_rev":"0123456789ab"}),
+    ] {
+        let out = search(&workspace, args, false).await;
+        assert!(out.is_error, "{}", out.text);
+        assert!(out.text.contains("## Query 1 (queries[0])"), "{}", out.text);
+        assert!(out.text.contains("result_offset") && out.text.contains("expected_rev"));
+        assert!(!out.text.contains("PRIVATE_"), "{}", out.text);
+        if let Some(data) = out.structured_content {
+            assert!(!data.to_string().contains("PRIVATE_"), "{data}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn rejects_unbound_or_unsupported_offsets_and_stops_at_scan_cap() {
     let workspace = TempWorkspace::new("page-cap");
     workspace.write_file("target.txt", &"hit\n".repeat(205));

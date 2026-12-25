@@ -1711,7 +1711,7 @@ fn transient_locked_unreadable_file_self_heals_under_active_watcher_and_caps_per
     fs::write(&file_c, "pub fn permanent_lock_timed() -> u32 { 77 }\n").unwrap();
     repo.apply_write_through_pre_normalized(vec![canonicalize_best_effort(&file_c)]);
     repo.sync_if_needed(true);
-    let _perm_lock_c = fs::OpenOptions::new()
+    let perm_lock_c = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .share_mode(0)
@@ -1730,7 +1730,8 @@ fn transient_locked_unreadable_file_self_heals_under_active_watcher_and_caps_per
         "permanently unreadable file must hit retry cap instead of polling forever"
     );
 
-    let _ = fs::remove_dir_all(&root);
+    drop(perm_lock_c);
+    fs::remove_dir_all(&root).expect("remove unreadable-file test directory");
 }
 
 #[test]

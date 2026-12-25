@@ -1,12 +1,13 @@
 //! Phase 2 atomic backup-swap commit under the commit guard and file locks.
 
-use super::cas::{check_commit_snapshot, format_cas_conflict, replace_snapshot, vacate_snapshot};
+use super::cas::{
+    check_commit_snapshot, check_published, format_cas_conflict, replace_snapshot, vacate_snapshot,
+};
 use super::rollback::{clean_backup_files_collect_warnings, rollback_committed_steps};
 use super::{CommitWriteError, RollbackFailure};
 use crate::commit::fs_ops::{
-    CreatedDirSpellings, check_cancelled, create_file_symlink, read_file_bytes_capped,
-    remove_file_ignore_not_found, rename_with_retry, resolve_actual_disk_path,
-    retry_windows_sharing_cancellable,
+    CreatedDirSpellings, check_cancelled, create_file_symlink, remove_file_ignore_not_found,
+    rename_with_retry_checked, retry_windows_sharing_cancellable,
 };
 use crate::lock_diagnostics::{LockConflicts, format_io_error, is_lock_conflict};
 use crate::types::{DiskSnapshot, PlanOp, PlannedWrite};
@@ -168,89 +169,35 @@ pub(super) fn preserve_recovery_backup(target: &Path, bytes: &[u8]) -> Option<Pa
     write_exclusive_sibling_file(target, "agy-bak", bytes, None).ok()
 }
 
-pub(crate) fn restore_regular_file_bytes(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    let target_io = to_windows_io_path(target);
-    let (target_exists, target_is_symlink) = match fs::symlink_metadata(target_io.as_ref()) {
-        Ok(disk_meta) => {
-            if disk_meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::IsADirectory,
-                    format!(
-                        "cannot restore regular file over directory: {}",
-                        target.display()
-                    ),
-                ));
-            }
-            (true, disk_meta.file_type().is_symlink())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => (false, false),
-        Err(err) => return Err(err),
-    };
-    let already_matches = || {
-        target_exists
-            && !target_is_symlink
-            && read_file_bytes_capped(target, bytes.len() as u64).is_ok_and(|(cur, _)| cur == bytes)
-    };
+/// Restore at an empty path or atomically replace the regular file we published.
+pub(crate) fn restore_regular_file_bytes(
+    target: &Path,
+    bytes: &[u8],
+    published: Option<&[u8]>,
+) -> io::Result<()> {
+    let already_matches = || published.is_some() && check_published(target, bytes, None).is_ok();
     let tmp = match stage_temp_file(target, bytes, None) {
         Ok(p) => p,
         Err(_) if already_matches() => return Ok(()),
         Err(err) => return Err(err),
     };
 
-    // Only replacing an existing Windows symlink needs a two-step swap; regular files use
-    // single-step atomic rename to avoid exposing a transient ENOENT window to concurrent readers.
-    if target_exists && target_is_symlink {
-        let old_bak = make_sibling_temp_path(target, "agy-rb-old");
-        if let Err(err) = rename_with_retry(target, &old_bak) {
-            let _ = remove_file_ignore_not_found(&tmp);
-            return if already_matches() { Ok(()) } else { Err(err) };
-        }
-        if let Err(err) = rename_with_retry(&tmp, target) {
-            let _ = remove_file_ignore_not_found(&tmp);
-            if let Err(undo_err) = rename_with_retry(&old_bak, target) {
-                return Err(io::Error::new(
-                    err.kind(),
-                    format!(
-                        "{err} (also failed to restore {} -> {}: {undo_err})",
-                        old_bak.display(),
-                        target.display()
-                    ),
-                ));
-            }
-            return Err(err);
-        }
-        let _ = remove_file_ignore_not_found(&old_bak);
-        return Ok(());
-    }
-
-    if let Err(err) = rename_with_retry(&tmp, target) {
+    // A sharing violation can give an external writer time to save between attempts.
+    let result = match published {
+        Some(expected) => rename_with_retry_checked(&tmp, target, true, None, |_| {
+            check_published(target, expected, None)
+        }),
+        None => replace_snapshot(
+            &tmp,
+            target,
+            &DiskSnapshot::Absent,
+            &target.display().to_string(),
+            None,
+        ),
+    };
+    if let Err(err) = result {
         let _ = remove_file_ignore_not_found(&tmp);
         return if already_matches() { Ok(()) } else { Err(err) };
-    }
-    Ok(())
-}
-
-pub(super) fn restore_casing_on_windows(original_path: &Path) -> io::Result<()> {
-    let Some(actual) = resolve_actual_disk_path(original_path) else {
-        return Ok(());
-    };
-    if actual == original_path {
-        return Ok(());
-    }
-    let hop = make_sibling_temp_path(original_path, "agy-rb");
-    rename_with_retry(&actual, &hop)?;
-    if let Err(err) = rename_with_retry(&hop, original_path) {
-        if let Err(undo_err) = rename_with_retry(&hop, &actual) {
-            return Err(io::Error::new(
-                err.kind(),
-                format!(
-                    "{err} (also failed to restore {} -> {}: {undo_err})",
-                    hop.display(),
-                    actual.display()
-                ),
-            ));
-        }
-        return Err(err);
     }
     Ok(())
 }
@@ -822,11 +769,7 @@ where
             let dest_occupied = dest_info.snapshot.existed();
             let dest_label = dest_info.rel_path.as_str();
             let restore_dest = dest_info.restore_path();
-            let dest_symlink = plan.restore_link.as_deref().or_else(|| {
-                (!plan.replace_symlink_entry && plan.hunk_count == 0)
-                    .then_some(plan.source.symlink_target())
-                    .flatten()
-            });
+            let dest_symlink = plan.published_link();
             let dest_bak = if let Some(sym) = dest_symlink {
                 if let Some(parent) = dest.parent() {
                     ensure_parent_dir_tracked(parent, &mut tx)?;

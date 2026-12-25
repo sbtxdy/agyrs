@@ -224,6 +224,17 @@ impl EditServices {
         inject_session_id(&mut args, call.session_id.as_deref());
         let writable_dirs =
             crate::protocol::sibling_workspace_roots(cwd, &call.client_workspace_roots);
+        if args.get("action").and_then(Value::as_str) == Some("rollback") {
+            return self
+                .bindings(
+                    call.entered_at.unwrap_or_else(Instant::now),
+                    self.read_only_dirs(),
+                    &writable_dirs,
+                    Some(&call),
+                )
+                .run_checkpoint_with_mutation(args, cwd, config)
+                .await;
+        }
         let lock_diagnostics = self
             .backend
             .as_ref()
@@ -539,6 +550,31 @@ mod tests {
         assert!(!target.exists());
         std::fs::remove_dir(&protected).unwrap();
         std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_checkpoint_rollback_reports_no_disk_effects() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let (out, changed) = EditServices::default()
+            .checkpoint_with_mutation(
+                serde_json::json!({"action":"rollback", "target":"initial"}),
+                &std::env::temp_dir().join("agyrs-cancelled-checkpoint"),
+                ToolRuntimeConfig::default()
+                    .with_workspace_engine(Some(agyrs_core::workspace::WorkspaceEngine::global())),
+                ToolCallOverrides {
+                    cancel: Some(cancel),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            out.is_error && out.text.contains("cancelled"),
+            "{}",
+            out.text
+        );
+        assert_eq!(out.structured_content.unwrap()["effects"], "none");
+        assert_eq!(changed, MutationSet::default());
     }
 
     #[tokio::test]

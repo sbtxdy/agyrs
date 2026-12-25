@@ -8,6 +8,7 @@ mod tests;
 mod wire;
 
 use super::{MAX_IPC_FRAME_BYTES, read_bounded_ndjson_line_buf, write_ndjson_value};
+use crate::protocol::RESIDENT;
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
 use agyrs_lsp::{LspError, LspFileDiagnostics, LspManager, LspStatusSnapshot};
 use agyrs_win32::win32::BrokerPipe;
@@ -32,8 +33,6 @@ const MAX_ROOTS: usize = 32;
 type Connection = Arc<Mutex<Option<BufReader<NamedPipeClient>>>>;
 static CLIENTS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Connection>>> =
     LazyLock::new(Default::default);
-
-tokio::task_local! { static RESIDENT: (); }
 
 pub async fn resident_call<T>(call: impl Future<Output = T>) -> T {
     RESIDENT.scope((), call).await

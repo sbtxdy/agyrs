@@ -817,6 +817,109 @@ async fn cancellation_removes_a_queued_exclusive_commit_while_readers_are_active
 }
 
 #[tokio::test]
+async fn dropping_queued_checkpoint_rollback_preserves_disk_and_plan() {
+    if !isolated_plugin_data::in_child() {
+        return;
+    }
+    let dir = TestDir::new("drop-checkpoint-rollback");
+    let root = dir.path();
+    let file = root.join("a.txt");
+    fs::write(&file, "seed").unwrap();
+    assert_tx(apply(root, [edit("a.txt", "edited")]).await, 1);
+    let preview = run_checkpoint(
+        json!({"action":"rollback", "target":"initial", "dry_run":true}),
+        root,
+        resident(),
+    )
+    .await;
+    let rev = &preview.structured_content.expect("preview")["plan_rev"];
+    assert!(rev.is_string());
+    let args = json!({"action":"rollback", "target":"initial", "plan_rev":rev});
+    let reader = COMMIT_GATE.read().await;
+    let mut queued = Box::pin(run_checkpoint(args.clone(), root, resident()));
+    tokio::select! {
+        out = &mut queued => panic!("rollback passed a shared guard: {}", out.text),
+        () = wait_for_exclusive_waiter() => {}
+    }
+    drop(queued);
+    drop(reader);
+    // FIFO acquisition drains the abandoned waiter before checking the file.
+    drop(timeout(WATCHDOG, COMMIT_GATE.write()).await.expect("drain"));
+    assert_eq!(fs::read(&file).unwrap(), b"edited");
+    assert_tx(run_checkpoint(args, root, resident()).await, 2);
+    assert_eq!(fs::read(file).unwrap(), b"seed");
+}
+
+#[tokio::test]
+async fn checkpoint_rollback_cancels_while_waiting_for_an_external_lock() {
+    if !isolated_plugin_data::in_child() {
+        return;
+    }
+    let dir = TestDir::new("cancel-checkpoint-lock");
+    let root = canonicalize_target_path(dir.path());
+    let mut files = [root.join("a.txt"), root.join("b.txt")];
+    for path in &files {
+        fs::write(path, "seed").unwrap();
+    }
+    assert_tx(
+        apply(&root, [edit("a.txt", "edited"), edit("b.txt", "edited")]).await,
+        1,
+    );
+    files.sort_by_key(|path| slot_for_entry(path));
+    let [low, high] = &files;
+    assert_ne!(slot_for_entry(low), slot_for_entry(high));
+    let held = acquire_for_paths_with_timeout(&[high], WATCHDOG).unwrap();
+    let cancel = CancellationToken::new();
+    let mut pending = Box::pin(
+        EditServices {
+            cancel: Some(&cancel),
+            ..Default::default()
+        }
+        .run_checkpoint_with_mutation(
+            json!({"action":"rollback", "target":"initial"}),
+            &root,
+            resident(),
+        ),
+    );
+    // The second lock remains unavailable until the cancelled request returns.
+    let first_slot = shared_lock_dir(std::env::var_os("LOCALAPPDATA"))
+        .unwrap()
+        .join(format!("slot-{:02x}.lock", slot_for_entry(low)));
+    let probe = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(first_slot)
+        .unwrap();
+    tokio::select! {
+        out = &mut pending => panic!("rollback passed occupied lock: {}", out.0.text),
+        res = timeout(WATCHDOG, async {
+            loop {
+                match probe.try_lock() {
+                    Err(TryLockError::WouldBlock) => break,
+                    Ok(()) => probe.unlock().unwrap(),
+                    Err(err) => panic!("probe slot: {err}"),
+                }
+                tokio::task::yield_now().await;
+            }
+        }) => res.expect("low slot acquired"),
+    }
+    cancel.cancel();
+    let (out, changed) = timeout(WATCHDOG, pending).await.expect("cancel lock wait");
+    assert!(
+        out.is_error && out.text.contains("cancelled"),
+        "{}",
+        out.text
+    );
+    assert_eq!(out.structured_content.unwrap()["effects"], "none");
+    assert_eq!(changed, crate::MutationSet::default());
+    drop(held);
+    probe.try_lock().expect("low slot released");
+    for path in &files {
+        assert_eq!(fs::read(path).unwrap(), b"edited");
+    }
+}
+
+#[tokio::test]
 async fn dropping_mark_during_capture_still_publishes_the_checkpoint() {
     if !isolated_plugin_data::in_child() {
         return;

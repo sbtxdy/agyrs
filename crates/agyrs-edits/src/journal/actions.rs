@@ -1,7 +1,7 @@
 //! Checkpoint command request parsing and execution (`mark`, `list`, `diff`, `rollback`).
 
 use super::{CHECKPOINT_KEYS, Session, parse_id, registry, resolve_scope, restore};
-use crate::commit::file_lock::exclusive_commit;
+use crate::commit::file_lock::{CommitGuard, CommitReservation, dispatch_commit, exclusive_commit};
 use crate::lock_diagnostics::LockConflicts;
 use crate::services::LockDiagnostics;
 use agyrs_core::budget::clamp_output_to_bytes;
@@ -10,8 +10,17 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use tokio_util::sync::CancellationToken;
 
 type MarkCapture = fn(&Path) -> Vec<u8>;
+
+fn cancelled_rollback() -> (ToolOutput, crate::MutationSet) {
+    let out = ToolOutput::err("Checkpoint rollback cancelled before commit. [effects: none]");
+    (
+        crate::without_edits(out, false),
+        crate::MutationSet::default(),
+    )
+}
 
 const FIRST_WRITE: &str = "first-write";
 
@@ -293,7 +302,7 @@ impl Request {
     fn finish_prepared(
         &self,
         scope: restore::RestoreScope<'_>,
-        max_bytes: usize,
+        cancel: Option<&CancellationToken>,
         config: ToolRuntimeConfig,
         locks: &LockConflicts,
         prepared: PreparedCheckpointWork,
@@ -309,7 +318,7 @@ impl Request {
             PreparedCheckpointWork::Snapshot(snap) => snap,
         };
         if self.action == Action::Diff {
-            restore::summarize_snapshot(&snapshot, max_bytes)
+            restore::summarize_snapshot(&snapshot, config.inline_max_bytes)
                 .map(|text| (ToolOutput::ok(text), crate::MutationSet::default()))
         } else {
             let mut changed_paths = Vec::new();
@@ -326,7 +335,9 @@ impl Request {
                 config,
                 locks,
                 &mut changed_paths,
+                cancel,
             ) {
+                Ok(restore::RollbackExecOutcome::Cancelled) => return Ok(cancelled_rollback()),
                 Ok(restore::RollbackExecOutcome::NoOp(msg)) => (
                     ToolOutput::ok(msg),
                     crate::types::EditEffects::None,
@@ -408,12 +419,25 @@ impl Request {
     fn execute_detached(
         mut self,
         scope: restore::RestoreScope<'_>,
-        max_bytes: usize,
+        cancel: Option<&CancellationToken>,
         config: ToolRuntimeConfig,
         locks: &LockConflicts,
         capture: Option<MarkCapture>,
     ) -> Result<(ToolOutput, crate::MutationSet), String> {
-        let mut commit = (self.action != Action::Mark).then(exclusive_commit);
+        let exclusive = || CommitGuard::Exclusive {
+            _gate: exclusive_commit(),
+        };
+        let mut commit = if let Some(cancel) = cancel {
+            let Some(guard) = CommitReservation::Exclusive.enter(cancel) else {
+                return Ok(cancelled_rollback());
+            };
+            if cancel.is_cancelled() {
+                return Ok(cancelled_rollback());
+            }
+            Some(guard)
+        } else {
+            (self.action != Action::Mark).then(exclusive)
+        };
         let mut inputs = self.prepare_inputs(scope)?;
         let canon_root = scope.canon_root;
         let session_id = registry::checked_session_id(canon_root, self.session_id.as_deref())?;
@@ -434,7 +458,7 @@ impl Request {
             }
             _ => None,
         };
-        commit.get_or_insert_with(exclusive_commit);
+        commit.get_or_insert_with(exclusive);
         let ckpt_scope = resolve_scope(canon_root, explicit_sid);
         // Extract the snapshot while briefly holding SESSIONS, then release locks before
         // waiting on cross-process file locks, reading disk files, or writing commits.
@@ -454,13 +478,8 @@ impl Request {
             }
             Ok(work)
         })?;
-        let (mut output, mutation) = self.finish_prepared(
-            scope,
-            max_bytes,
-            config,
-            locks,
-            prepared,
-            |dir, committed| {
+        let (mut output, mutation) =
+            self.finish_prepared(scope, cancel, config, locks, prepared, |dir, committed| {
                 registry::record_rollback_for_scope(
                     &ckpt_scope,
                     dir,
@@ -469,8 +488,7 @@ impl Request {
                     &committed.created_dirs,
                     &committed.remove_dirs,
                 )
-            },
-        )?;
+            })?;
         let receipt = registry::scope_receipt(canon_root, &session_id);
         let first_line = output.text.find('\n').unwrap_or(output.text.len());
         output.text.insert_str(first_line, &format!("\n{receipt}"));
@@ -492,8 +510,11 @@ impl Request {
             with_session_in(store, Some(canon_root), |s| inputs.into_work(s, canon_root))?;
         self.finish_prepared(
             scope,
-            max_bytes,
-            config,
+            None,
+            ToolRuntimeConfig {
+                inline_max_bytes: max_bytes,
+                ..config
+            },
             locks,
             prepared,
             |dir, committed| {
@@ -521,9 +542,17 @@ impl Request {
         let inputs = self.prepare_inputs(scope)?;
         let canon_root = scope.canon_root;
         let prepared = inputs.into_work(s, canon_root)?;
-        self.finish_prepared(scope, max_bytes, config, locks, prepared, |_, committed| {
-            format_record_suffix(s, canon_root, committed)
-        })
+        self.finish_prepared(
+            scope,
+            None,
+            ToolRuntimeConfig {
+                inline_max_bytes: max_bytes,
+                ..config
+            },
+            locks,
+            prepared,
+            |_, committed| format_record_suffix(s, canon_root, committed),
+        )
         .and_then(|(out, _)| checkpoint_text(out))
     }
 }
@@ -609,16 +638,32 @@ pub async fn run_checkpoint_with_evidence_and_mutation(
     lock_diagnostics: Option<&dyn LockDiagnostics>,
     capture: Option<MarkCapture>,
 ) -> (ToolOutput, crate::MutationSet) {
-    run_checkpoint_inner(
-        args,
-        base_cwd,
-        config,
-        crate::commit::fs_ops::is_outside_cwd_write_allowed(),
-        extra_writable_dirs.to_vec(),
+    crate::EditServices {
+        extra_writable_dirs,
         lock_diagnostics,
-        capture,
-    )
+        capture_inventory: capture,
+        ..Default::default()
+    }
+    .run_checkpoint_with_mutation(args, base_cwd, config)
     .await
+}
+
+impl crate::EditServices<'_> {
+    pub async fn run_checkpoint_with_mutation(
+        self,
+        args: Value,
+        base_cwd: &Path,
+        config: ToolRuntimeConfig,
+    ) -> (ToolOutput, crate::MutationSet) {
+        run_checkpoint_inner(
+            args,
+            base_cwd,
+            config,
+            crate::commit::fs_ops::is_outside_cwd_write_allowed(),
+            self,
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -633,9 +678,7 @@ pub(crate) async fn run_checkpoint_with_outside_cwd(
         base_cwd,
         config,
         allow_outside_cwd,
-        Vec::new(),
-        None,
-        None,
+        crate::EditServices::default(),
     )
     .await
     .0
@@ -646,9 +689,7 @@ async fn run_checkpoint_inner(
     base_cwd: &Path,
     config: ToolRuntimeConfig,
     allow_outside_cwd: bool,
-    extra_writable_dirs: Vec<PathBuf>,
-    lock_diagnostics: Option<&dyn LockDiagnostics>,
-    capture: Option<MarkCapture>,
+    services: crate::EditServices<'_>,
 ) -> (ToolOutput, crate::MutationSet) {
     if let Some(obj) = args.as_object_mut() {
         for key in agyrs_core::args::HOST_TOP_LEVEL_EXTRA_KEYS {
@@ -688,16 +729,28 @@ async fn run_checkpoint_inner(
     let bound_rollback = req.plan_rev.is_some();
     let conflicts = LockConflicts::default();
     let conflicts_bg = conflicts.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let extra_writable_dirs = services.extra_writable_dirs.to_vec();
+    let capture = services.capture_inventory;
+    let writes = req.action == Action::Rollback && !req.dry_run;
+    let execute = move |cancel: Option<CancellationToken>| {
         let scope = restore::RestoreScope {
             norm_root: &norm_cwd,
             canon_root: &canon_cwd,
             allow_outside_cwd,
             extra_writable_dirs: &extra_writable_dirs,
         };
-        req.execute_detached(scope, max_bytes, config, &conflicts_bg, capture)
-    })
-    .await;
+        req.execute_detached(scope, cancel.as_ref(), config, &conflicts_bg, capture)
+    };
+    let result = if writes {
+        let Some(result) =
+            dispatch_commit(services.cancel, move |token| execute(Some(token))).await
+        else {
+            return cancelled_rollback();
+        };
+        result
+    } else {
+        tokio::task::spawn_blocking(move || execute(None)).await
+    };
     let (mut out, mutation) = match result {
         Ok(Ok(result)) => result,
         Ok(Err(err)) => (ToolOutput::err(err), crate::MutationSet::default()),
@@ -713,7 +766,9 @@ async fn run_checkpoint_inner(
     }
     let out = clamp_output_to_bytes(out, max_bytes);
     (
-        conflicts.annotate(out, lock_diagnostics, max_bytes).await,
+        conflicts
+            .annotate(out, services.lock_diagnostics, max_bytes)
+            .await,
         mutation,
     )
 }

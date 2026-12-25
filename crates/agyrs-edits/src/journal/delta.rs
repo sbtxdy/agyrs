@@ -306,6 +306,29 @@ async fn blocking<T: Send + 'static>(
         .map_err(|err| err.to_string())?
 }
 
+/// Extra execution inputs affect the command fingerprint. Only native argv
+/// replaces shell tokenization when checking which tests were selected.
+#[derive(Default)]
+pub struct ExecInputs<'a> {
+    pub args: Option<&'a [String]>,
+    pub stdin: Option<&'a str>,
+    pub login: bool,
+}
+
+impl ExecInputs<'_> {
+    fn fingerprint(&self, command: &str, shell: &str, run_dir: &Path) -> String {
+        // Keep the existing exec identity format. NUL cannot occur in a plain command.
+        let encoded = (self.login || self.stdin.is_some() || self.args.is_some()).then(|| {
+            format!(
+                "\0{}",
+                serde_json::json!([command, self.args, self.stdin, self.login])
+            )
+        });
+        let identity = encoded.as_deref().unwrap_or(command);
+        sha256_hex(format!("{shell}\0{}\0{identity}", run_dir.display()).as_bytes())
+    }
+}
+
 pub struct Recording {
     scope: Scope,
     id: String,
@@ -323,12 +346,34 @@ impl Recording {
         shell: &str,
         run_dir: &Path,
     ) -> Result<Self, String> {
+        Self::begin_exec(
+            cwd,
+            session_id,
+            command,
+            shell,
+            run_dir,
+            ExecInputs::default(),
+        )
+        .await
+    }
+
+    pub async fn begin_exec(
+        cwd: &Path,
+        session_id: Option<&str>,
+        command: &str,
+        shell: &str,
+        run_dir: &Path,
+        inputs: ExecInputs<'_>,
+    ) -> Result<Self, String> {
         let scope = Scope::new(cwd, session_id);
         let run_dir = canonicalize_best_effort(run_dir);
         let covered = rel_posix_under(&scope.root, &run_dir)
             .is_some_and(|relative| !path_has_default_ignored_segment(&relative));
-        let partial_test_selector = has_partial_test_selector(command);
-        let command = sha256_hex(format!("{shell}\0{}\0{command}", run_dir.display()).as_bytes());
+        let partial_test_selector = match inputs.args {
+            Some(args) => selector::native_has_partial_test_selector(command, args),
+            None => has_partial_test_selector(command),
+        };
+        let command = inputs.fingerprint(command, shell, &run_dir);
         blocking(move || {
             let source = if covered { snapshot(&scope.root) } else { None };
             let id = scope.with_history(|session, mut history| {

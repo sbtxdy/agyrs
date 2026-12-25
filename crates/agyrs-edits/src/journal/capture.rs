@@ -86,12 +86,7 @@ impl<'a> Capture<'a> {
         // Populate in-memory `after` images after all `before` states are recorded (deleted sources stay `Image::Absent`).
         for p in plans.iter().filter(|p| !p.is_no_op && !p.is_delete()) {
             let dest = p.effective_path();
-            let link = p.restore_link.as_deref().or_else(|| {
-                (p.is_rename() && !p.replace_symlink_entry && p.hunk_count == 0)
-                    .then_some(p.source.symlink_target())
-                    .flatten()
-            });
-            let new = batch.image(Some(&p.new_bytes), link)?;
+            let new = batch.image(Some(&p.new_bytes), p.published_link())?;
             let change = paths
                 .get_mut(&entry_path_key(dest))
                 .expect("destination registered");

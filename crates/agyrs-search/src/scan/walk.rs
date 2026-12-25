@@ -11,7 +11,7 @@ use agyrs_core::ignore_rules::{
 };
 use agyrs_core::paths::{
     canonicalize_best_effort, default_ignored_dir, find_git_root, rel_posix_under,
-    strip_windows_verbatim, to_posix_path,
+    strip_windows_verbatim, to_posix_path, to_windows_io_path,
 };
 use agyrs_core::workspace::{cmp_dfs_posix, collect_walk_errors, is_agy_transient_file};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
+
+mod lexical;
 
 const MAX_WALK_DEPTH: usize = MAX_MAX_DEPTH;
 
@@ -51,6 +53,17 @@ pub struct WalkResult {
     pub unreachable_dir_samples: Vec<String>,
     pub skipped_errors: usize,
     pub skipped_samples: Vec<String>,
+}
+
+pub(super) fn is_plain_real_dir(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let Ok(meta) = std::fs::symlink_metadata(to_windows_io_path(path)) else {
+        return false;
+    };
+    meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
 }
 
 pub(crate) fn explicit_path_penetrates_ignored(search_root: &Path, base_cwd: &Path) -> bool {
@@ -151,15 +164,14 @@ where
     F: Fn(&str, bool) -> bool + Sync,
 {
     let mut result = WalkResult::default();
-    if opts.budget.is_cancelled() {
-        result.cancelled = true;
-        result.truncated = true;
-        return result;
-    }
     let walk_deadline = opts.budget.effective_walk_deadline();
-    if Instant::now() >= walk_deadline {
-        result.truncated = true;
-        result.timed_out = true;
+    let stopped = |result: &mut WalkResult| {
+        result.cancelled = opts.budget.is_cancelled();
+        result.timed_out = !result.cancelled && Instant::now() >= walk_deadline;
+        result.truncated = result.cancelled || result.timed_out;
+        result.truncated
+    };
+    if stopped(&mut result) {
         return result;
     }
 
@@ -169,8 +181,9 @@ where
         } else {
             path_ignored_by_ancestor_gitignore(opts.search_root, opts.base_cwd)
         };
-    let in_git_repo = find_git_root(opts.search_root).is_some();
+    let canon_root = canonicalize_best_effort(opts.search_root);
 
+    let mut lexical_rules = None;
     let mut ancestor_ignores: Vec<Gitignore> = Vec::new();
     let effective_depth = opts.max_depth.unwrap_or(MAX_WALK_DEPTH).min(MAX_WALK_DEPTH);
     let mut builder = WalkBuilder::new(opts.search_root);
@@ -187,16 +200,27 @@ where
             .git_ignore(false)
             .git_global(false)
             .git_exclude(false);
-    } else if in_git_repo {
-        builder
-            .hidden(!opts.include_hidden)
-            .parents(!penetrate_ignored)
-            .ignore(true)
-            .git_ignore(true)
-            .git_global(false)
-            .git_exclude(true)
-            .add_custom_ignore_filename(ANTIGRAVITY_IGNORE_FILENAME)
-            .require_git(true);
+    } else if let Some(git_root) = find_git_root(opts.search_root) {
+        if let Some(rules) = lexical::GitRules::for_search(
+            opts,
+            &git_root,
+            &canon_root,
+            penetrate_ignored,
+            walk_deadline,
+        ) {
+            builder.standard_filters(false);
+            lexical_rules = Some(Arc::new(Mutex::new(rules)));
+        } else {
+            builder
+                .hidden(!opts.include_hidden)
+                .parents(!penetrate_ignored)
+                .ignore(true)
+                .git_ignore(true)
+                .git_global(false)
+                .git_exclude(true)
+                .add_custom_ignore_filename(ANTIGRAVITY_IGNORE_FILENAME)
+                .require_git(true);
+        }
     } else {
         builder
             .hidden(!opts.include_hidden)
@@ -208,9 +232,8 @@ where
             .add_custom_ignore_filename(ANTIGRAVITY_IGNORE_FILENAME)
             .require_git(false);
         let canon_base = canonicalize_best_effort(opts.base_cwd);
-        let canon_search = canonicalize_best_effort(opts.search_root);
         if !penetrate_ignored
-            && rel_posix_under(&canon_base, &canon_search).is_some_and(|r| !r.is_empty())
+            && rel_posix_under(&canon_base, &canon_root).is_some_and(|r| !r.is_empty())
         {
             let mut seen_ig_errors: HashSet<String> = HashSet::new();
             let mut cur = opts.search_root.parent();
@@ -247,8 +270,11 @@ where
         }
     }
 
+    if stopped(&mut result) {
+        return result;
+    }
     let filter_ancestor_ignores = Arc::new(ancestor_ignores);
-    let canon_root = canonicalize_best_effort(opts.search_root);
+    let filter_git_rules = lexical_rules.clone();
     let visited_shards: Arc<[Mutex<HashSet<PathBuf>>; 16]> =
         Arc::new(std::array::from_fn(|_| Mutex::new(HashSet::new())));
     let shard_for = |p: &Path| -> usize {
@@ -314,6 +340,11 @@ where
             return false;
         }
         let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        if let Some(rules) = &filter_git_rules
+            && !rules.lock().allows(entry, is_dir, &filter_search_root)
+        {
+            return false;
+        }
         for gi in filter_ancestor_ignores.iter() {
             match gi.matched_path_or_any_parents(entry.path(), is_dir) {
                 ignore::Match::Ignore(_) => return false,
@@ -621,6 +652,12 @@ where
         }
     }
 
+    if let Some(rules) = lexical_rules {
+        let mut seen = HashSet::new();
+        for (is_dir, label) in rules.lock().errors.drain(..) {
+            record_walk_error(&mut result, &mut seen, is_dir, label);
+        }
+    }
     if cancelled_flag.load(Ordering::Relaxed) || opts.budget.is_cancelled() {
         result.cancelled = true;
         result.truncated = true;

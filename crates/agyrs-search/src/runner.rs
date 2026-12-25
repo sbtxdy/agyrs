@@ -33,7 +33,7 @@ use agyrs_core::args::{
     parse_clamped_usize, parse_strict_optional_usize, with_validation_example,
 };
 use agyrs_core::ignore_rules::path_ignored_by_ancestor_gitignore;
-use agyrs_core::paths::{resolve_checked_path, validate_existing_dir};
+use agyrs_core::paths::{expand_windows_short_names, resolve_checked_path, validate_existing_dir};
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::{RepoHandle, SearchContentScope, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
@@ -83,7 +83,8 @@ fn resolve_search_path(raw: &str, base_cwd: &Path) -> Result<PathBuf, String> {
     if resolved.as_os_str().is_empty() {
         Ok(PathBuf::from("."))
     } else {
-        Ok(resolved)
+        // Index scopes, ignore rules and cold-walk glob filters share one spelling.
+        Ok(expand_windows_short_names(resolved))
     }
 }
 
@@ -614,16 +615,6 @@ async fn run_prepared_queries(
                 ) {
                     header.push_str(" [lexical]");
                 }
-                let search_root = match query.path.as_deref() {
-                    Some(p) => match resolve_search_path(p, &validated_cwd) {
-                        Ok(path) => path,
-                        Err(msg) => {
-                            executed[idx] = Some(ExecutedQuerySection::err(header, &msg));
-                            continue;
-                        }
-                    },
-                    None => validated_cwd.clone(),
-                };
                 if total_slots == 1 && workspace_engine.is_none() {
                     single_tasks.push((
                         idx,
@@ -640,6 +631,16 @@ async fn run_prepared_queries(
                     continue;
                 }
 
+                let search_root = match query.path.as_deref() {
+                    Some(p) => match resolve_search_path(p, &validated_cwd) {
+                        Ok(path) => path,
+                        Err(msg) => {
+                            executed[idx] = Some(ExecutedQuerySection::err(header, &msg));
+                            continue;
+                        }
+                    },
+                    None => validated_cwd.clone(),
+                };
                 let meta_res = match meta_cache.get(&search_root) {
                     Some(Ok(m)) => Ok(m.clone()),
                     Some(Err((kind, detail))) => Err((*kind, detail.clone())),
@@ -1002,7 +1003,10 @@ pub async fn run_batch_search_with_cancel(
                 page_budget,
             ) {
                 Ok(()) => PreparedQuery::Ready { header, query },
-                Err(error) => PreparedQuery::Failed { header, error },
+                Err(error) => PreparedQuery::Failed {
+                    header: crate::parse::json::invalid_query_header(idx, None),
+                    error,
+                },
             }
         })
         .collect();

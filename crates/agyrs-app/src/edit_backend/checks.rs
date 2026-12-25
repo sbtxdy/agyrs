@@ -1,5 +1,5 @@
 use agyrs_core::paths::{canonicalize_best_effort, is_windows_unc_path, rel_posix_under};
-use agyrs_edits::verify_delta::Recording;
+use agyrs_edits::verify_delta::{ExecInputs, Recording};
 use agyrs_mcp::edit_services::{
     diagnostic_files, diagnostic_files_for_run, ensure_verify_delta_snapshot_provider,
 };
@@ -90,21 +90,17 @@ async fn begin_recording(
 ) -> Result<(String, Recording), String> {
     let session = sessions.resolve(root, None)?;
     ensure_verify_delta_snapshot_provider();
-    let identity = if request.login || request.stdin.is_some() || request.args.is_some() {
-        // NUL cannot occur in a plain command. The journal stores just the hash.
-        format!(
-            "\0{}",
-            json!([request.command, request.args, request.stdin, request.login])
-        )
-    } else {
-        request.command.to_owned()
-    };
-    let run = Recording::begin(
+    let run = Recording::begin_exec(
         root,
         Some(&session),
-        &identity,
+        request.command,
         request.runtime,
         request.cwd,
+        ExecInputs {
+            args: request.args,
+            stdin: request.stdin,
+            login: request.login,
+        },
     )
     .await?;
     Ok((session, run))
@@ -297,6 +293,78 @@ mod tests {
                 error: None,
             },
             truncated: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn recorded_exec_test_selector_cannot_resolve_a_replaced_failure() {
+        if !isolated_plugin_data::in_child() {
+            return;
+        }
+        let ws = LogWorkspace::new(env::temp_dir().join("workspace"));
+        let checks = AgyrsVerifyCompactor::default();
+        let args =
+            ["--test", "--test-reporter=tap", "--test-name-pattern=smoke"].map(str::to_owned);
+        for (command, args, login, filtered) in [
+            ("node.exe", Some(&args[..]), false, true),
+            ("node.exe", Some(&args[..2]), false, false),
+            ("node --test --test-name-pattern=smoke", None, true, true),
+            ("node --test", None, false, false),
+        ] {
+            let record = async |audit_id: &str, failed: bool| {
+                let pending = checks
+                    .start(CheckRequest {
+                        command,
+                        runtime: if args.is_some() { "native" } else { "bash" },
+                        args,
+                        login,
+                        stdin: (!filtered).then_some("unrelated --test-only input"),
+                        ..check_request(&ws.root, audit_id, true)
+                    })
+                    .await
+                    .expect("start recording");
+                let (item, pass, fail) = if failed {
+                    ("not ok 1 - smokeOld", 0, 1)
+                } else if filtered {
+                    ("ok 1 - smokeNew", 1, 0)
+                } else {
+                    ("ok 1 - smokeOld", 1, 0)
+                };
+                let capture = CheckCapture {
+                    output: ExecOutput {
+                        stdout: format!(
+                            "TAP version 13\n{item}\n1..1\n# tests 1\n# pass {pass}\n# fail {fail}\n# cancelled 0\n# skipped 0\n# todo 0\n"
+                        ),
+                        stderr: String::new(),
+                        exit_code: Some(fail),
+                        timed_out: false,
+                        error: None,
+                    },
+                    truncated: false,
+                };
+                let status = (pending.finish)(capture).await;
+                assert_eq!(status, if failed { "failed" } else { "passed" });
+                pending.id
+            };
+            let baseline = record("before", true).await;
+            let current = record("after", false).await;
+            let report = agyrs_edits::verify_delta::report_selected(
+                &ws.root,
+                Some("default"),
+                None,
+                Some(baseline),
+                Some(current),
+            )
+            .await
+            .expect("compare recorded checks");
+            assert_eq!(report.test_count, Some(1));
+            if filtered {
+                assert_eq!(report.state, "incomplete");
+                assert!(report.summary.is_none());
+            } else {
+                assert_eq!(report.state, "compared");
+                assert_eq!(report.summary.expect("complete comparison").resolved, 1);
+            }
         }
     }
 

@@ -8,7 +8,9 @@ use super::{Change, Image, digest};
 use crate::commit::cas::{
     LockBoundaryPolicy, verify_plans_boundaries_under_lock, verify_plans_unchanged_on_disk,
 };
-use crate::commit::file_lock::{DEFAULT_LOCK_TIMEOUT, acquire_for_paths_with_timeout};
+use crate::commit::file_lock::{
+    DEFAULT_LOCK_TIMEOUT, LockAcquireError, acquire_for_paths_with_timeout_cancellable,
+};
 use crate::commit::fs_ops::{
     DirCaseCache, canonicalize_link_path, collect_read_only_dir_boundaries, collect_writable_roots,
     format_capped_read_error, read_file_bytes_capped, resolve_actual_disk_path,
@@ -26,6 +28,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use tokio_util::sync::CancellationToken;
 
 struct Disk {
     bytes: Option<Vec<u8>>,
@@ -281,6 +284,7 @@ pub(super) struct RollbackCommitted {
 }
 
 pub(super) enum RollbackExecOutcome {
+    Cancelled,
     NoOp(String),
     DryRun(String, String),
     Committed(RollbackCommitted),
@@ -442,6 +446,7 @@ pub(super) fn execute_rollback_snapshot(
     cfg: ToolRuntimeConfig,
     locks: &LockConflicts,
     changed_paths: &mut Vec<PathBuf>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<RollbackExecOutcome, String> {
     let RollbackOptions {
         force,
@@ -462,7 +467,12 @@ pub(super) fn execute_rollback_snapshot(
     for c in changes {
         refs.extend([c.before_path.as_path(), c.after_path.as_path()]);
     }
-    let file_locks = acquire_for_paths_with_timeout(&refs, DEFAULT_LOCK_TIMEOUT)?;
+    let file_locks =
+        match acquire_for_paths_with_timeout_cancellable(&refs, DEFAULT_LOCK_TIMEOUT, cancel) {
+            Ok(held) => held,
+            Err(LockAcquireError::Cancelled) => return Ok(RollbackExecOutcome::Cancelled),
+            Err(LockAcquireError::Failed(message)) => return Err(message),
+        };
     let readonly = collect_read_only_dir_boundaries(norm_root, &[]);
     let writable_roots = (!allow_outside_cwd)
         .then(|| collect_writable_roots((norm_root, canon_root), extra_writable_dirs))
@@ -766,8 +776,19 @@ pub(super) fn execute_rollback_snapshot(
         .map(Path::to_path_buf)
         .collect();
     let affected: Vec<_> = affected.into_iter().collect();
-    let commit =
-        || commit_with_directory_changes(plans, &mut remove_dirs, &mut restore_dirs, locks);
+    // Check after any wait for the journal lock. Once disk changes start, finish
+    // the entire transaction and publish its receipt even if the caller cancels.
+    let commit = || {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        Some(commit_with_directory_changes(
+            plans,
+            &mut remove_dirs,
+            &mut restore_dirs,
+            locks,
+        ))
+    };
     let result = if expected.is_some() {
         // A hook in another process can append while we wait for file locks. Recheck
         // the journal under its transaction lock only after all file locks were taken.
@@ -780,6 +801,9 @@ pub(super) fn execute_rollback_snapshot(
         })?
     } else {
         commit()
+    };
+    let Some(result) = result else {
+        return Ok(RollbackExecOutcome::Cancelled);
     };
     let (plans, created_dirs, warnings) = match result {
         Ok(res) => res,
@@ -818,7 +842,8 @@ pub(super) fn rollback(
     locks: &LockConflicts,
 ) -> Result<String, String> {
     let snapshot = snapshot_from_session(s, changes.to_vec(), opts.range);
-    match execute_rollback_snapshot(&snapshot, scope, opts, cfg, locks, &mut Vec::new())? {
+    match execute_rollback_snapshot(&snapshot, scope, opts, cfg, locks, &mut Vec::new(), None)? {
+        RollbackExecOutcome::Cancelled => unreachable!("test rollback has no cancellation token"),
         RollbackExecOutcome::NoOp(msg) | RollbackExecOutcome::DryRun(msg, _) => Ok(msg),
         RollbackExecOutcome::Committed(committed) => {
             let suffix = match s.record(

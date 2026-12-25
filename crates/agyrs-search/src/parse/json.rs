@@ -212,21 +212,20 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
     parse_query(raw).map_err(|error| error.message)
 }
 
+/// Invalid requests must not echo the pattern or path in their query headers.
+pub(crate) fn invalid_query_header(index: usize, field: Option<&str>) -> String {
+    let location = match field {
+        Some(key) => format!("queries[{index}].{key}"),
+        None => format!("queries[{index}]"),
+    };
+    format!("## Query {} ({location})", index + 1)
+}
+
 pub(crate) fn parse_indexed_query(
     index: usize,
     raw: &Map<String, Value>,
 ) -> Result<SearchQuery, (String, String)> {
-    parse_query(raw).map_err(|error| {
-        // Invalid requests must not echo the pattern or path in their query headers.
-        let location = match error.field {
-            Some(key) => format!("queries[{index}].{key}"),
-            None => format!("queries[{index}]"),
-        };
-        (
-            format!("## Query {} ({location})", index + 1),
-            error.message,
-        )
-    })
+    parse_query(raw).map_err(|error| (invalid_query_header(index, error.field), error.message))
 }
 
 fn parse_query(raw: &Map<String, Value>) -> Result<SearchQuery, QueryError> {

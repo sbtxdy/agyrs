@@ -885,6 +885,13 @@ fn format_single_plan(
         }
     };
 
+    // UTF-16, BOM and CRLF can expand stdout past the rollback read limit.
+    if encoded.len() as u64 > MAX_EDIT_FILE_BYTES {
+        plan.match_notes.push(format!(
+            "format: skipped ({tool_label} output exceeds size limit after re-encoding)"
+        ));
+        return false;
+    }
     let changed = plan.new_bytes != encoded;
     plan.new_bytes = encoded;
     let old_lines = plan

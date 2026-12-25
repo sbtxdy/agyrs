@@ -1804,6 +1804,111 @@ async fn filtered_cold_batch_loads_only_its_subtrees_and_types_then_extends_cove
     );
 }
 
+fn short_leaf(root: &Path, name: &str) -> Option<String> {
+    let out = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", &format!("for %I in ({name}) do @echo %~snxI")])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let alias = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    (alias.contains('~') && !alias.eq_ignore_ascii_case(name) && root.join(&alias).is_dir())
+        .then_some(alias)
+}
+
+#[tokio::test]
+async fn windows_short_search_root_keeps_long_glob_includes_and_excludes() {
+    let ws = TempWorkspace::new("win-short-search");
+    ws.write_file(
+        "agyrs-search/Cargo.toml",
+        "[package]\nname = \"agyrs-search\"\n",
+    );
+    // Some volumes have stopped creating short names but existing checkouts
+    // still have them. Use the crate's own manifest as a read-only fallback.
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let Some((root, short)) = [ws.root.as_path(), crates]
+        .into_iter()
+        .find_map(|root| short_leaf(root, "agyrs-search").map(|alias| (root, alias)))
+    else {
+        eprintln!("[SKIP] no Windows 8.3 alias for the fixture or checkout");
+        return;
+    };
+    let file = "agyrs-search/Cargo.toml";
+    let pattern = "name = \"agyrs-search\"";
+    for cfg in [ToolRuntimeConfig::default(), hot_config()] {
+        let result = run_batch_search(
+            json!({"queries":[
+                {"type":"text","path":short,"pattern":pattern,"glob":file,"output_mode":"count"},
+                {"type":"text","path":short,"pattern":pattern,"glob":format!("!{file}"),"output_mode":"count"},
+                {"type":"glob","path":short,"pattern":file},
+                {"type":"text","path":format!("{short}/Cargo.toml"),"pattern":pattern,"glob":file,"output_mode":"count"},
+            ]}),
+            root,
+            cfg,
+            Arc::new(NoopAstAnalyzer),
+        ).await;
+        assert!(!result.is_error, "{}", result.text);
+        let sections = split_sections(&result.text, 4);
+        for i in [0, 3] {
+            assert!(
+                sections[i].contains("agyrs-search/Cargo.toml: 1 matching lines"),
+                "{}",
+                result.text
+            );
+        }
+        assert!(sections[1].contains("(no matches)"), "{}", result.text);
+        assert!(
+            sections[2].lines().skip(1).any(|line| line == file),
+            "{}",
+            result.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn tilde_junction_keeps_its_own_search_prefix_and_ignore_rules() {
+    let ws = TempWorkspace::new("tilde-junction");
+    ws.write_file("real/keep.rs", "fn reachable() {}\n");
+    ws.write_file("real/skip.rs", "fn hidden_by_alias() {}\n");
+    ws.write_file(".ignore", "/local~junction/skip.rs\n");
+    let name = "local~junction";
+    assert!(
+        std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(ws.root.join(name))
+            .arg(ws.root.join("real"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let alias = short_leaf(&ws.root, name);
+    for path in std::iter::once(name).chain(alias.as_deref()) {
+        for cfg in [ToolRuntimeConfig::default(), hot_config()] {
+            let result = run_batch_search(
+                json!({"queries":[
+                    {"type":"text","path":path,"pattern":"fn "},
+                    {"type":"text","path":path,"pattern":"reachable","glob":"local~junction/keep.rs"}
+                ]}),
+                &ws.root,
+                cfg,
+                Arc::new(NoopAstAnalyzer),
+            ).await;
+            assert!(!result.is_error, "{}", result.text);
+            for section in split_sections(&result.text, 2) {
+                assert!(
+                    section
+                        .lines()
+                        .skip(1)
+                        .any(|line| line.contains("local~junction/keep.rs")),
+                    "{}",
+                    result.text
+                );
+            }
+            assert!(!result.text.contains("skip.rs"), "{}", result.text);
+        }
+    }
+}
+
 #[tokio::test]
 async fn windows_hot_index_aligns_mismatched_sub_prefix_casing_and_keeps_search_scopes_consistent()
 {

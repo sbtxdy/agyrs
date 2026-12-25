@@ -263,16 +263,20 @@ fn collect(
     if result.status == "run_failed" {
         result.tests = "not_run";
     }
+    // A pipeline may return the last command's success even when the runner
+    // reports failures. Keep its diagnostics without certifying a comparison.
+    let masked_failure = result.status == "passed" && executed.prepared.tests.reported_failure;
     if result.status == "passed" {
         let tests = executed.prepared.tests;
-        if tests.ambiguous {
+        if tests.ambiguous || masked_failure {
             result.status = "incomplete";
         } else {
             result.test_count = tests.count;
         }
     }
-    let collect_errors =
-        result.status == "failed" || (samples.is_some() && result.status == "truncated");
+    let collect_errors = result.status == "failed"
+        || masked_failure
+        || (samples.is_some() && result.status == "truncated");
     let expected_skips = executed.prepared.tests.node.skipped;
     let check_skips = expected_skips > 0 || executed.prepared.tests.check_skips;
     let check_cancellations = executed.prepared.tests.node.cancelled > 0;
@@ -1001,6 +1005,86 @@ mod tests {
                 after.outcomes.skipped, tap_before.fingerprints,
                 "{skip_line}"
             );
+        }
+    }
+
+    #[test]
+    fn successful_pipeline_with_failed_node_tests_keeps_diagnostics_but_cannot_prove_a_fix() {
+        for log in [
+            "TAP version 13\nnot ok 1 - broken\nok 2 - fine\n1..2\n# tests 2\n# pass 1\n# fail 1\n",
+            "✖ broken (2ms)\n✔ fine (1ms)\nℹ tests 2\nℹ pass 1\nℹ fail 1\n",
+        ] {
+            let run = passed_run(log);
+            let (obs, errors) = observe_with_samples(&run, false);
+            assert_eq!(obs.status, "incomplete", "{log}");
+            assert_eq!(obs.tests, "ran");
+            assert_eq!(obs.test_count, None);
+            assert_eq!(obs.fingerprints, observe(&failed(log), false).fingerprints);
+            assert_eq!(errors.len(), 1);
+            assert_eq!(observe(&run, true).status, "truncated");
+            assert_eq!(run.output.exit_code, Some(0));
+            assert!(run.passed);
+            assert!(
+                crate::render_prepared_to_bytes(&run.prepared, 1000, 1000)
+                    .contains("despite exit code 0")
+            );
+        }
+    }
+
+    #[test]
+    fn failed_runner_summaries_cannot_be_masked_by_a_later_success() {
+        for failure in [
+            "# tests 1\n# pass 0\n# fail 1",
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored",
+            "Summary [ 0.01s] 2 tests run: 1 passed, 1 failed, 0 skipped",
+            "Summary [ 0.01s] 1/3 tests run: 0 passed, 1 failed, 0 skipped",
+            "Tests: 1 failed, 2 passed, 3 total",
+            "Tests  2 failed | 2 passed (4)",
+            "==== 2 failed, 3 passed in 0.64s ====",
+            "1 failed, 1 passed, 1 error in 0.07s",
+            "1 error in 0.07s",
+            "Tests Passed: 2, Failed: 1, Skipped: 0, Inconclusive: 0",
+            "Failed!  - Failed: 1, Passed: 2, Skipped: 0, Total: 3, Duration: 2 s",
+            "FAIL\texample.org/pkg\t0.212s",
+            "FAIL\texample.org/pkg [build failed]",
+            r#"{"Action":"fail","Package":"example.org/pkg","Test":"TestBroken"}"#,
+        ] {
+            let log = format!("{failure}\ntest result: ok. 2 passed; 0 failed\n");
+            let obs = observe(&passed_run(&log), false);
+            assert_eq!(obs.status, "incomplete", "{failure}");
+            assert_eq!(obs.test_count, None, "{failure}");
+        }
+    }
+
+    #[test]
+    fn successful_tests_ignore_failure_like_payloads_and_expected_failures() {
+        for log in [
+            "# fail 9\nnot ok 1 - sample text",
+            "# tests 1\n# fail 1\n✔ fine (1ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0",
+            "ok 1 - fine\n  ---\n  message: |\n    # tests 1\n    # fail 1\n  ...\n# tests 1\n# pass 1\n# fail 0",
+            "Tests: 1 passed, 1 expected failures, 2 total",
+            "3 passed, 1 xfailed in 0.64s",
+            "Summary [ 0.01s] 2 tests run: 2 passed (1 flaky), 0 skipped",
+        ] {
+            assert_eq!(observe(&passed_run(log), false).status, "passed", "{log}");
+        }
+        for line in ["1 failed in production", "FAIL\tphase\t2seconds"] {
+            let obs = observe(&passed_run(line), false);
+            assert_eq!(obs.status, "passed", "{line}");
+            assert_eq!(obs.test_count, None);
+        }
+    }
+
+    #[test]
+    fn tap_diagnostics_and_comments_cannot_supply_a_failing_footer() {
+        for payload in [
+            "# tests 1\n# fail 1\n# Subtest: fine\nok 1 - fine",
+            "ok 1 - fine\n  ---\n  message: |\n    ℹ tests 1\n    ℹ fail 1\n  ...",
+        ] {
+            let log = format!("TAP version 13\n{payload}\n1..1\n# tests 1\n# pass 1\n# fail 0\n");
+            let obs = observe(&passed_run(&log), false);
+            assert_eq!(obs.status, "passed", "{log}");
+            assert_eq!(obs.test_count, Some(1));
         }
     }
 

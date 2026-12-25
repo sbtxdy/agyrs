@@ -572,8 +572,12 @@ fn cleanup_backup_failure_surfaces_warning_and_capped_read_enforces_limit() {
     // and never truncates target on failure.
     let target = dir.path().join("atomic_rb.txt");
     fs::write(&target, "mutated-content-length-24").expect("seed mutated");
-    restore_regular_file_bytes(&target, b"original-short")
-        .expect("atomic rollback restore must succeed");
+    restore_regular_file_bytes(
+        &target,
+        b"original-short",
+        Some(b"mutated-content-length-24"),
+    )
+    .expect("atomic rollback restore must succeed");
     assert_eq!(fs::read(&target).expect("read restored"), b"original-short");
     {
         // Hold FILE_SHARE_READ without FILE_SHARE_DELETE on target: atomic rollback rename fails,
@@ -583,7 +587,7 @@ fn cleanup_backup_failure_surfaces_warning_and_capped_read_enforces_limit() {
             .share_mode(1)
             .open(&target)
             .expect("lock target");
-        let err = restore_regular_file_bytes(&target, b"different-bytes");
+        let err = restore_regular_file_bytes(&target, b"different-bytes", Some(b"original-short"));
         drop(lock);
         assert!(err.is_err(), "locked target rollback must fail cleanly");
         assert_eq!(
@@ -600,7 +604,7 @@ fn cleanup_backup_failure_surfaces_warning_and_capped_read_enforces_limit() {
             .share_mode(1 | 4) // FILE_SHARE_READ | FILE_SHARE_DELETE
             .open(&target)
             .expect("open share-delete reader");
-        restore_regular_file_bytes(&target, b"swapped-under-reader")
+        restore_regular_file_bytes(&target, b"swapped-under-reader", Some(b"original-short"))
             .expect("atomic rollback swap must succeed under FILE_SHARE_READ|DELETE");
         drop(share_delete_reader);
         assert_eq!(

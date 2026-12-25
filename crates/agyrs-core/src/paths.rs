@@ -455,6 +455,30 @@ pub fn to_display_rel_path(base_cwd: &Path, abs_path: &Path) -> String {
         })
 }
 
+/// Expand Windows 8.3 components without redirecting a lexical search scope
+/// through a junction or substituting a different hard link.
+pub fn expand_windows_short_names(path: PathBuf) -> PathBuf {
+    use agyrs_win32::win32::{file_identity_and_links, long_path_name};
+
+    if !path.as_os_str().as_encoded_bytes().contains(&b'~') {
+        return path;
+    }
+    let Ok(long) = long_path_name(&path) else {
+        return path;
+    };
+    let expanded = strip_windows_verbatim(long);
+    // Do not switch entries if a name changed between lookups.
+    if expanded != path
+        && let Ok(id) = file_identity_and_links(&path, false)
+        && id.file_index != 0
+        && file_identity_and_links(&expanded, false).ok() == Some(id)
+    {
+        expanded
+    } else {
+        path
+    }
+}
+
 pub fn validate_existing_dir(dir: &Path, label: &str) -> Result<PathBuf, String> {
     let io_dir = to_windows_io_path(dir);
     match std::fs::metadata(io_dir.as_ref()) {

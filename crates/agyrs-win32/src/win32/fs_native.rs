@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 use std::io;
 use std::mem::{offset_of, size_of};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
@@ -20,8 +21,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_RENAME_INFO_0,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileBasicInfo,
     FileDispositionInfo, FileRenameInfoEx, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFullPathNameW, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
-    OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFullPathNameW, GetLongPathNameW, MOVEFILE_REPLACE_EXISTING,
+    MoveFileExW, OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
 };
 
 // From WinBase.h (`FILE_RENAME_INFO::Flags` for `FileRenameInfoEx`).
@@ -320,6 +321,28 @@ pub(super) fn to_win32_path_wide_null(path: &Path) -> io::Result<Vec<u16>> {
     Ok(maybe_add_verbatim_prefix(wide))
 }
 
+/// Expand short components using their directory entry names, preserving junctions.
+pub fn long_path_name(path: &Path) -> io::Result<PathBuf> {
+    let wide = to_win32_path_wide_null(path)?;
+    // SAFETY: The input is NUL-terminated. A zero-sized output queries the required size.
+    let needed = unsafe { GetLongPathNameW(wide.as_ptr(), ptr::null_mut(), 0) };
+    if needed == 0 {
+        return Err(last_os_error());
+    }
+    let mut buf = vec![0u16; needed as usize];
+    // SAFETY: The buffer holds the requested number of UTF-16 units including the NUL.
+    let written = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if written == 0 {
+        return Err(last_os_error());
+    }
+    if written >= needed {
+        return Err(io::Error::other(
+            "GetLongPathNameW buffer size changed concurrently",
+        ));
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buf[..written as usize])))
+}
+
 fn fallback_full_path_wide_null(path: &Path, api_err: io::Error) -> io::Result<Vec<u16>> {
     let candidate = if path.is_absolute() {
         normalize_lexical(path)
@@ -432,6 +455,11 @@ pub fn file_identity_and_links(path: &Path, follow_symlinks: bool) -> io::Result
 /// Automatically falls back to `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` on filesystems
 /// (such as FAT32, exFAT, or older SMB shares) that do not support `FileRenameInfoEx`.
 pub fn replace_file_posix(src: &Path, dst: &Path) -> io::Result<()> {
+    rename_file_posix(src, dst, true)
+}
+
+/// With replacement disabled the OS checks destination absence as part of the rename.
+pub fn rename_file_posix(src: &Path, dst: &Path, replace_existing: bool) -> io::Result<()> {
     if dst.as_os_str().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -469,7 +497,11 @@ pub fn replace_file_posix(src: &Path, dst: &Path) -> io::Result<()> {
             info_ptr,
             FILE_RENAME_INFO {
                 Anonymous: FILE_RENAME_INFO_0 {
-                    Flags: FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS,
+                    Flags: if replace_existing {
+                        FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
+                    } else {
+                        0
+                    },
                 },
                 RootDirectory: ptr::null_mut(),
                 FileNameLength: file_name_bytes,
@@ -522,7 +554,11 @@ pub fn replace_file_posix(src: &Path, dst: &Path) -> io::Result<()> {
             MoveFileExW(
                 src_wide.as_ptr(),
                 dst_wide_null.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING,
+                if replace_existing {
+                    MOVEFILE_REPLACE_EXISTING
+                } else {
+                    0
+                },
             )
         };
         if ok != 0 {
@@ -546,6 +582,26 @@ mod tests {
         assert!(should_fallback_to_move_file_ex(ERROR_INVALID_FLAGS));
         assert!(!should_fallback_to_move_file_ex(ERROR_SHARING_VIOLATION));
         assert!(!should_fallback_to_move_file_ex(ERROR_ACCESS_DENIED));
+    }
+
+    #[test]
+    fn rename_to_vacant_slot_preserves_a_new_occupant() {
+        let dir =
+            std::env::temp_dir().join(format!("agyrs-rename-vacant-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let src = dir.join("staged");
+        let dst = dir.join("published");
+        fs::write(&src, b"ours").unwrap();
+        fs::write(&dst, b"peer").unwrap();
+        let err = rename_file_posix(&src, &dst, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dst).unwrap(), b"peer");
+        assert_eq!(fs::read(&src).unwrap(), b"ours");
+        fs::remove_file(&dst).unwrap();
+        rename_file_posix(&src, &dst, false).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"ours");
+        fs::remove_file(dst).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

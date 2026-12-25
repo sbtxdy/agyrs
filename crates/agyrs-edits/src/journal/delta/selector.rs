@@ -18,6 +18,10 @@ fn command_words(command: &str) -> Vec<String> {
     if !word.is_empty() {
         words.push(word);
     }
+    // A compound command can contain arguments belonging to a later invocation.
+    if !command.contains([';', '|', '&', '\n', '\r']) {
+        join_pwsh_command(&mut words);
+    }
     words
 }
 
@@ -368,8 +372,17 @@ fn dotnet_test_is_filtered(args: &[String], index: usize) -> bool {
 
 fn node_args_are_filtered(args: &[String]) -> bool {
     args.iter().enumerate().any(|(index, arg)| {
+        if !arg.starts_with("--test") {
+            return false;
+        }
+        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        let normalized = name
+            .contains('_')
+            .then(|| name.replace('_', "-") + &arg[name.len()..]);
+        let arg = normalized.as_deref().unwrap_or(arg);
         if arg == "--test-only"
-            || matches!(arg.as_str(), "--test-name-pattern" | "--test-skip-pattern")
+            || arg.starts_with("--test-only=")
+            || matches!(arg, "--test-name-pattern" | "--test-skip-pattern")
             || arg.starts_with("--test-name-pattern=")
             || arg.starts_with("--test-skip-pattern=")
         {
@@ -381,6 +394,30 @@ fn node_args_are_filtered(args: &[String]) -> bool {
         arg.strip_prefix("--test-shard=")
             .is_some_and(|value| partition_is_partial(Some(value)))
     })
+}
+
+// PowerShell -Command consumes the remaining argv as one script. Collapse
+// it once so the wrapper traversal cannot also recurse on each fragment.
+fn join_pwsh_command(words: &mut Vec<String>) {
+    let Some(exe) = words.first() else { return };
+    if !executable_is(exe, "pwsh") && !executable_is(exe, "powershell") {
+        return;
+    }
+    for index in 1..words.len().saturating_sub(2) {
+        let Some(option) = words[index].strip_prefix(['-', '/']) else {
+            continue;
+        };
+        match option.to_ascii_lowercase().as_str() {
+            "c" | "command" => {
+                let script = words[index + 1..].join(" ");
+                words.truncate(index + 1);
+                words.push(script);
+                return;
+            }
+            "cwa" | "commandwithargs" | "f" | "file" => return,
+            _ => {}
+        }
+    }
 }
 
 fn wrapped_shell_script(args: &[String], index: usize) -> Option<&str> {
@@ -483,4 +520,83 @@ fn args_have_partial_test_selector(
 
 pub(super) fn has_partial_test_selector(command: &str) -> bool {
     args_have_partial_test_selector(&command_words(command), 0, false)
+}
+
+pub(super) fn native_has_partial_test_selector(program: &str, args: &[String]) -> bool {
+    let mut words = Vec::with_capacity(1 + args.len());
+    words.push(program.to_owned());
+    words.extend_from_slice(args);
+    join_pwsh_command(&mut words);
+    args_have_partial_test_selector(&words, 0, false)
+}
+
+#[test]
+fn node_test_option_aliases_only_normalize_the_option_name() {
+    for option in [
+        "--test_name_pattern=smoke_test",
+        "--test-skip_pattern=ignore_this",
+        "--test_shard=1/2",
+        "--test_only",
+        "--test-only=true",
+        "--test-only=false",
+    ] {
+        assert!(
+            native_has_partial_test_selector("node.exe", &[option.into()]),
+            "{option}"
+        );
+    }
+    for option in [
+        "--test_shard=1/1",
+        "--test_only_extra",
+        "--title=--test_only",
+    ] {
+        assert!(
+            !native_has_partial_test_selector("node.exe", &[option.into()]),
+            "{option}"
+        );
+    }
+}
+
+#[test]
+fn pwsh_command_joins_script_fragments_but_not_other_commands_or_script_args() {
+    assert!(has_partial_test_selector(
+        "pwsh -NoProfile -Command 'go test' -run Smoke"
+    ));
+    assert!(native_has_partial_test_selector(
+        "pwsh.exe",
+        &["-NoProfile", "-Command", "go test", "-run", "Smoke"].map(str::to_owned)
+    ));
+    for command in [
+        "pwsh -CommandWithArgs 'go test' -run Smoke",
+        "bash -c 'go test' -run Smoke",
+        "pwsh -Command 'go test'; Write-Output -run Smoke",
+    ] {
+        assert!(!has_partial_test_selector(command), "{command}");
+    }
+}
+
+#[test]
+fn native_selectors_keep_literal_values_and_parse_wrapped_scripts() {
+    let filtered = |program, args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        native_has_partial_test_selector(program, &args)
+    };
+    assert!(filtered(
+        "C:/Program Files/Cargo/cargo.exe",
+        &["test", "smoke"]
+    ));
+    assert!(filtered(
+        "bash.exe",
+        &["-lc", "go test -run TestSmoke ./..."]
+    ));
+    assert!(filtered(
+        "pwsh.exe",
+        &["-Command", "Invoke-Pester -Tag Unit"]
+    ));
+    assert!(filtered("cmd.exe", &["/c", "node --test --test-only"]));
+    assert!(!filtered(
+        "cargo",
+        &["test", "--manifest-path", "my project/Cargo.toml"]
+    ));
+    assert!(!filtered("node", &["--test", "test --test-only file.mjs"]));
 }

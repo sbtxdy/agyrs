@@ -5,6 +5,7 @@ use crate::commit::cas::verify_plans_unchanged_on_disk;
 use crate::commit::transaction::commit_planned_writes_with_hook;
 use crate::parse::validation::prepare_batch_entries;
 use crate::plan::planner::plan_batch_entries;
+use crate::types::MAX_EDIT_FILE_BYTES;
 use crate::{run_apply_edits, run_apply_edits_with_services_and_mutation};
 use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
 use agyrs_core::process::find_windows_git_bash;
@@ -241,6 +242,135 @@ fn best_effort_preview_labels_packed_and_omitted_successes_as_validated() {
             "{text}"
         );
         assert!(text.len() <= 320);
+    }
+}
+
+#[tokio::test]
+async fn edit_size_limit_blocks_one_extra_byte_before_preview_or_commit() {
+    let dir = TestDir::new("edit-size");
+    let large = dir.path().join("large.txt");
+    let small = dir.path().join("small.txt");
+    let mut original = b"old\n".to_vec();
+    original.resize(MAX_EDIT_FILE_BYTES as usize - 1, b'x');
+    fs::write(&large, &original).unwrap();
+    fs::write(&small, "before").unwrap();
+    for dry_run in [true, false] {
+        let out = run_apply_edits(
+            json!({
+                "dry_run": dry_run,
+                "edits": [
+                    {"path": "small.txt", "target": "before", "replacement": "after"},
+                    {"path": "large.txt", "target": "old", "replacement": "new!!"}
+                ]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            out.is_error && out.text.contains("large.txt: File exceeds maximum size"),
+            "dry_run={dry_run}: {}",
+            out.text
+        );
+        assert_eq!(fs::read(&small).unwrap(), b"before");
+        assert!(fs::read(&large).unwrap() == original);
+    }
+
+    // A write exactly at the cap is still readable by the rollback verifier.
+    let out = run_apply_edits(
+        json!({
+            "rollback_on_verify_fail": true, "verify": "exit 1",
+            "edits": [{"path": "large.txt", "target": "old", "replacement": "new!"}]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(out.is_error, "{}", out.text);
+    assert_eq!(out.structured_content.unwrap()["rollback"], "completed");
+    assert!(fs::read(&large).unwrap() == original);
+}
+
+#[tokio::test]
+async fn edit_size_limit_counts_encoded_overwrites_and_renames_in_best_effort() {
+    let dir = TestDir::new("edit-size-encoded");
+    let utf16 = encode_text_buffer("old", DetectedEncoding::Utf16Le, true);
+    let input = "x".repeat(MAX_EDIT_FILE_BYTES as usize / 2);
+    for path in ["overwrite.txt", "rename.txt"] {
+        fs::write(dir.path().join(path), &utf16).unwrap();
+    }
+    let out = run_apply_edits(
+        json!({
+            "best_effort": true,
+            "edits": [
+                {"path": "overwrite.txt", "create": input, "overwrite": true},
+                {"path": "rename.txt", "rename_to": "moved.txt", "target": "old", "replacement": input},
+                {"path": "small.txt", "create": "ok"}
+            ]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        out.is_error && out.text.contains("Partial edit applied"),
+        "{}",
+        out.text
+    );
+    for path in ["overwrite.txt", "rename.txt"] {
+        assert!(
+            out.text
+                .contains(&format!("{path}: File exceeds maximum size")),
+            "{}",
+            out.text
+        );
+        assert_eq!(fs::read(dir.path().join(path)).unwrap(), utf16);
+    }
+    assert!(!dir.path().join("moved.txt").exists());
+    assert_eq!(fs::read(dir.path().join("small.txt")).unwrap(), b"ok");
+}
+
+#[tokio::test]
+async fn edit_size_limit_skips_formatter_output_that_expands_after_encoding() {
+    let dir = TestDir::new("edit-size-format");
+    let bin = dir.path().join("node_modules/.bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        bin.join("biome.cmd"),
+        "@echo off\r\ntype \"%~dp0output.txt\"\r\n",
+    )
+    .unwrap();
+    fs::write(
+        bin.join("output.txt"),
+        vec![b'x'; MAX_EDIT_FILE_BYTES as usize / 2],
+    )
+    .unwrap();
+    let file = dir.path().join("subject.ts");
+    let encode = |s| encode_text_buffer(s, DetectedEncoding::Utf16Le, true);
+    fs::write(&file, encode("const a=1;\n")).unwrap();
+    for dry_run in [true, false] {
+        let out = run_apply_edits(
+            json!({
+                "dry_run": dry_run, "preview_format": dry_run, "format": true,
+                "edits": [{"path": "subject.ts", "target": "a=1", "replacement": "a=2"}]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            !out.is_error
+                && out.text.contains("format: skipped")
+                && out.text.contains("exceeds size limit after re-encoding"),
+            "dry_run={dry_run}: {}",
+            out.text
+        );
+        let expected = if dry_run {
+            "const a=1;\n"
+        } else {
+            "const a=2;\n"
+        };
+        assert_eq!(fs::read(&file).unwrap(), encode(expected));
     }
 }
 

@@ -69,13 +69,29 @@ enum ProbeResult {
     Exited,
 }
 
+// A failed connection on one address must not erase a listener on the other.
+#[derive(Default)]
+struct ForeignOwners {
+    v4: Mutex<Option<PortOwnerInfo>>,
+    v6: Mutex<Option<PortOwnerInfo>>,
+}
+
+impl ForeignOwners {
+    fn current(&self) -> Option<PortOwnerInfo> {
+        (*self.v4.lock()).or_else(|| *self.v6.lock())
+    }
+}
+
 enum DualProbeStep {
     Listening {
         host: &'static str,
         owner: PortOwnerInfo,
     },
-    Foreign(PortOwnerInfo),
-    Unbound,
+    Pending {
+        v4: Option<PortOwnerInfo>,
+        v6: Option<PortOwnerInfo>,
+        backoff: bool,
+    },
     TableUnavailable,
 }
 
@@ -120,18 +136,19 @@ fn probe_dual_stack_once(
         }
     }
 
-    // The job owns a listener but its connection or confirmation was transiently unavailable.
-    if v4.owned_by_job == Some(true) || v6.owned_by_job == Some(true) {
-        return DualProbeStep::Unbound;
+    pending_probe(v4, v6)
+}
+
+fn pending_probe(v4: PortOwnerInfo, v6: PortOwnerInfo) -> DualProbeStep {
+    // Retry unconfirmed job listeners quickly, keeping the other family's diagnostics.
+    let unconfirmed = v4.owned_by_job == Some(true) || v6.owned_by_job == Some(true);
+    let v4 = (v4.owned_by_job == Some(false)).then_some(v4);
+    let v6 = (v6.owned_by_job == Some(false)).then_some(v6);
+    DualProbeStep::Pending {
+        v4,
+        v6,
+        backoff: !unconfirmed && (v4.is_some() || v6.is_some()),
     }
-    // Preserve foreign-listener diagnostics for timeout reporting.
-    if v4.owner_pid.is_some() {
-        return DualProbeStep::Foreign(v4);
-    }
-    if v6.owner_pid.is_some() {
-        return DualProbeStep::Foreign(v6);
-    }
-    DualProbeStep::Unbound
 }
 
 async fn probe_single_host_fallback(
@@ -139,7 +156,7 @@ async fn probe_single_host_fallback(
     host: &'static str,
     ip: IpAddr,
     port: u16,
-    last_owner: Arc<Mutex<Option<PortOwnerInfo>>>,
+    last_owner: &Mutex<Option<PortOwnerInfo>>,
     fallback_first: (Arc<AtomicUsize>, watch::Sender<bool>),
 ) -> ProbeResult {
     let addr = SocketAddr::new(ip, port);
@@ -164,12 +181,8 @@ async fn probe_single_host_fallback(
         .ok()
         .flatten();
 
+        *last_owner.lock() = probe_res.filter(|owner| owner.owned_by_job == Some(false));
         if let Some(owner) = probe_res {
-            {
-                let mut slot = last_owner.lock();
-                *slot = Some(owner);
-            }
-
             if !job.is_running() {
                 return ProbeResult::Exited;
             }
@@ -202,7 +215,7 @@ async fn probe_single_host_fallback(
 async fn probe_dual_stack(
     job: &JobRecord,
     port: u16,
-    last_owner: Arc<Mutex<Option<PortOwnerInfo>>>,
+    owners: &ForeignOwners,
     first_probe_tx: watch::Sender<bool>,
 ) -> ProbeResult {
     let mut poll_step = 0usize;
@@ -227,28 +240,25 @@ async fn probe_dual_stack(
 
         match step {
             DualProbeStep::Listening { host, owner } => {
-                let mut slot = last_owner.lock();
-                *slot = Some(owner);
                 return ProbeResult::Listening { host, owner };
             }
-            DualProbeStep::Foreign(owner) => {
-                {
-                    let mut slot = last_owner.lock();
-                    *slot = Some(owner);
-                }
+            DualProbeStep::Pending { v4, v6, backoff } => {
+                *owners.v4.lock() = v4;
+                *owners.v6.lock() = v6;
                 let _ = first_probe_tx.send(true);
-                poll_step = 0;
-                let wait = Duration::from_millis(foreign_backoff_ms);
-                foreign_backoff_ms =
-                    (foreign_backoff_ms.saturating_mul(2)).min(FOREIGN_BACKOFF_MAX_MS);
-                tokio::time::sleep(wait).await;
-            }
-            DualProbeStep::Unbound => {
-                let _ = first_probe_tx.send(true);
-                foreign_backoff_ms = FOREIGN_BACKOFF_MIN_MS;
-                let wait_ms =
-                    TABLE_POLL_SCHEDULE_MS[poll_step.min(TABLE_POLL_SCHEDULE_MS.len() - 1)];
-                poll_step = poll_step.saturating_add(1);
+                let wait_ms = if backoff {
+                    poll_step = 0;
+                    let wait_ms = foreign_backoff_ms;
+                    foreign_backoff_ms =
+                        (foreign_backoff_ms.saturating_mul(2)).min(FOREIGN_BACKOFF_MAX_MS);
+                    wait_ms
+                } else {
+                    foreign_backoff_ms = FOREIGN_BACKOFF_MIN_MS;
+                    let wait_ms =
+                        TABLE_POLL_SCHEDULE_MS[poll_step.min(TABLE_POLL_SCHEDULE_MS.len() - 1)];
+                    poll_step = poll_step.saturating_add(1);
+                    wait_ms
+                };
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             }
             DualProbeStep::TableUnavailable => {
@@ -258,7 +268,7 @@ async fn probe_dual_stack(
                     "127.0.0.1",
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
                     port,
-                    Arc::clone(&last_owner),
+                    &owners.v4,
                     (Arc::clone(&pending), first_probe_tx.clone()),
                 );
                 let probe_v6 = probe_single_host_fallback(
@@ -266,7 +276,7 @@ async fn probe_dual_stack(
                     "::1",
                     IpAddr::V6(Ipv6Addr::LOCALHOST),
                     port,
-                    Arc::clone(&last_owner),
+                    &owners.v6,
                     (pending, first_probe_tx),
                 );
                 return tokio::select! {
@@ -292,11 +302,11 @@ async fn wait_for_port_only(
         return PortWaitOutcome::status("exited", port);
     }
 
-    let last_owner: Arc<Mutex<Option<PortOwnerInfo>>> = Arc::new(Mutex::new(None));
+    let owners = ForeignOwners::default();
     let mut finished_rx = job.subscribe_finished();
     let start = tokio::time::Instant::now();
     let (first_probe_tx, mut first_probe_rx) = watch::channel(false);
-    let probe = probe_dual_stack(job, port, Arc::clone(&last_owner), first_probe_tx);
+    let probe = probe_dual_stack(job, port, &owners, first_probe_tx);
     let timeout = async {
         tokio::time::sleep_until(start + Duration::from_millis(wait_ms)).await;
         // Short waits still get one chance at owner diagnostics. Charge queueing
@@ -322,7 +332,7 @@ async fn wait_for_port_only(
         () = timeout => ("timeout", None, None),
     };
 
-    let owner_info = outcome.2.or_else(|| *last_owner.lock());
+    let owner_info = outcome.2.or_else(|| owners.current());
 
     PortWaitOutcome {
         host: outcome.1.map(str::to_string),

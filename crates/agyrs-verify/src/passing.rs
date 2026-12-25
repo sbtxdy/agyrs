@@ -265,7 +265,9 @@ pub(crate) fn prepare_passing_output(
     };
 
     let mut banner = String::new();
-    if tests.ran == Some(false) {
+    if tests.reported_failure {
+        banner.push_str("Warning: tests reported failures despite exit code 0. Verification evidence is incomplete.\n");
+    } else if tests.ran == Some(false) {
         banner.push_str("Warning: test summaries report zero tests run.\n");
     }
     if adjust_node {

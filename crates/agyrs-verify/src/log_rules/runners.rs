@@ -9,6 +9,7 @@ pub(crate) struct TestEvidence {
     pub ran: Option<bool>,
     pub count: Option<u64>,
     pub ambiguous: bool,
+    pub reported_failure: bool,
     pub empty_go_packages: usize,
     pub check_skips: bool,
     pub node: super::node::NodeTests,
@@ -79,31 +80,40 @@ pub(crate) fn go_test_event(line: &str) -> Option<GoTestEvent> {
     })
 }
 
-fn count(line: &str) -> Option<u64> {
+#[derive(Default)]
+struct Totals {
+    executed: u64,
+    failed: bool,
+}
+
+impl Totals {
+    fn from_counts(passed: u64, failed: u64) -> Option<Self> {
+        Some(Self {
+            executed: passed.checked_add(failed)?,
+            failed: failed > 0,
+        })
+    }
+}
+
+fn totals(line: &str) -> Option<Totals> {
     let line = line.trim();
     if let Some(result) = parse_cargo_test_result_line(line) {
-        return result.passed.checked_add(result.failed);
+        return Totals::from_counts(result.passed, result.failed);
     }
     if let Some(summary) = line.strip_prefix("Summary ") {
         let captures = static_re!(r"^\s*\[[^\]]+\]\s+(\d+)\s+tests?\s+run\b").captures(summary)?;
-        return captures[1].parse().ok();
+        return Totals::from_counts(captures[1].parse().ok()?, 0);
     }
     if line.starts_with("Tests Passed:") {
         let captures =
             static_re!(r"^Tests Passed:\s*(\d+)\s*,?\s*Failed:\s*(\d+)\b").captures(line)?;
-        return captures[1]
-            .parse::<u64>()
-            .ok()?
-            .checked_add(captures[2].parse().ok()?);
+        return Totals::from_counts(captures[1].parse().ok()?, captures[2].parse().ok()?);
     }
     if line.starts_with("Passed!") || line.starts_with("Failed!") {
         let captures = static_re!(r"^(?:Passed|Failed)!\s*-\s*Failed:\s*(\d+),\s*Passed:\s*(\d+),\s*Skipped:\s*(\d+),\s*Total:\s*(\d+)\b").captures(line)?;
-        let executed = captures[1]
-            .parse::<u64>()
-            .ok()?
-            .checked_add(captures[2].parse().ok()?)?;
-        let total = executed.checked_add(captures[3].parse().ok()?)?;
-        return (total == captures[4].parse::<u64>().ok()?).then_some(executed);
+        let result = Totals::from_counts(captures[2].parse().ok()?, captures[1].parse().ok()?)?;
+        let total = result.executed.checked_add(captures[3].parse().ok()?)?;
+        return (total == captures[4].parse::<u64>().ok()?).then_some(result);
     }
     if line.starts_with("Tests:") || line.starts_with("Tests ") {
         // Jest: Tests: 1 skipped, 2 passed, 3 total. Vitest: Tests 2 passed | 1 skipped (3).
@@ -115,65 +125,106 @@ fn count(line: &str) -> Option<u64> {
             .parse::<u64>()
             .ok()?;
         let mut seen = 0u64;
-        let mut executed = 0u64;
+        let mut result = Totals::default();
         for part in static_re!(r"(\d+)\s+([a-z]+)").captures_iter(&captures[1]) {
             let n = part[1].parse::<u64>().ok()?;
             seen = seen.checked_add(n)?;
             if matches!(&part[2], "passed" | "failed" | "flaky" | "expected") {
-                executed = executed.checked_add(n)?;
+                result.executed = result.executed.checked_add(n)?;
+                result.failed |= &part[2] == "failed" && n > 0;
             }
         }
-        return (seen == total).then_some(executed);
+        return (seen == total).then_some(result);
     }
     // Playwright prints skip counts separately, followed by the timed pass total.
     if let Some(captures) =
         static_re!(r"^(\d+) passed \(\d+(?:\.\d+)?(?:ms|s|m|h)\)$").captures(line)
     {
-        return captures[1].parse().ok();
+        return Totals::from_counts(captures[1].parse().ok()?, 0);
     }
-    pytest_count(line)
+    pytest_totals(line)
 }
 
 // pytest (including quiet output). Never count a collection line as execution.
-pub(super) fn pytest_count(line: &str) -> Option<u64> {
+fn pytest_totals(line: &str) -> Option<Totals> {
     let summary = line.trim_matches('=').trim();
     if !summary.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
-    let body = summary.split_once(" in ").map_or(summary, |(body, _)| body);
-    let mut executed = 0u64;
+    let body = match summary.split_once(" in ") {
+        Some((body, time))
+            if static_re!(r"^\d+(?:\.\d+)?s(?: \(\d+:\d+:\d+\))?$").is_match(time) =>
+        {
+            body
+        }
+        Some(_) => return None,
+        None => summary,
+    };
+    let mut result = Totals::default();
     let mut saw_cases = false;
     for part in body.split(',') {
         let (n, outcome) = part.trim().split_once(' ')?;
         let n = n.parse::<u64>().ok()?;
         match outcome {
             "passed" | "failed" | "xfailed" | "xpassed" => {
-                executed = executed.checked_add(n)?;
+                result.executed = result.executed.checked_add(n)?;
+                result.failed |= outcome == "failed" && n > 0;
                 saw_cases = true;
             }
             // A bare skip count can be one line of an unfinished runner summary.
             "skipped" => saw_cases |= body != line || body.contains(','),
             "deselected" => saw_cases = true,
+            "error" | "errors" if body != summary => {
+                result.failed |= n > 0;
+            }
             "warning" | "warnings" | "rerun" | "reruns" => {}
             _ => return None,
         }
     }
-    saw_cases.then_some(executed)
+    // A bare "1 failed" could be arbitrary command output.
+    result.failed &= body != summary;
+    (saw_cases || result.failed).then_some(result)
 }
 
-pub(crate) fn other_runner_test_count(line: &str) -> Option<u64> {
+pub(super) fn pytest_count(line: &str) -> Option<u64> {
+    pytest_totals(line).map(|result| result.executed)
+}
+
+fn other_runner_totals(line: &str) -> Option<Totals> {
     let trimmed = line.trim();
     if let Some(rest) = trimmed.strip_prefix("collected ") {
         let (count, rest) = rest.split_once(' ')?;
         if matches!(rest.split_whitespace().next(), Some("item" | "items")) {
-            return count.parse().ok();
+            return Totals::from_counts(count.parse().ok()?, 0);
         }
     }
-    count(trimmed).or_else(|| parse_go_test_summary_count(trimmed))
+    totals(trimmed).or_else(|| Totals::from_counts(parse_go_test_summary_count(trimmed)?, 0))
+}
+
+#[cfg(test)]
+pub(super) fn other_runner_test_count(line: &str) -> Option<u64> {
+    other_runner_totals(line).map(|result| result.executed)
 }
 
 fn is_go_listed_symbol(line: &str) -> bool {
     static_re!(r"^(?:Test|Benchmark|Fuzz|Example)\w*$").is_match(line)
+}
+
+// A failed Cargo target, a partial nextest run or a Go package failure can
+// disprove success without supplying a complete executed case count.
+fn failure_summary(line: &str) -> bool {
+    if line.starts_with("test result:") {
+        return line.contains("FAILED.")
+            && super::parse_cargo_target_result(line).is_some_and(|target| target.failed > 0);
+    }
+    if line.starts_with("Summary [") {
+        return static_re!(
+            r"^Summary \[[^\]]+\]\s+\d+(?:/\d+)? tests? run:(?:[^,]*,)*\s*[1-9]\d* failed\b"
+        )
+        .is_match(line);
+    }
+    line.starts_with("FAIL\t")
+        && static_re!(r"^FAIL\t\S+(?:\t\d+(?:\.\d+)?s|\s+\[build failed\])$").is_match(line)
 }
 
 fn is_go_listed_stream(lines: &[&str]) -> bool {
@@ -211,9 +262,19 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
     let mut go_empty = false;
     let mut go_ambiguous = false;
     let mut check_skips = false;
+    let mut reported_failure = node.failed;
+    let mut gate = super::node::TapGate::new(false);
     for (index, &line) in lines.iter().enumerate() {
+        gate.observe(line);
+        if gate.in_tap_yaml() {
+            continue;
+        }
         if let Some(event) = go_test_event(line) {
             other_runner = true;
+            reported_failure |= matches!(
+                event,
+                GoTestEvent::Fail { .. } | GoTestEvent::PackageFail { .. }
+            );
             match event {
                 GoTestEvent::Pass { .. } | GoTestEvent::Fail { .. } => {
                     ran = true;
@@ -284,7 +345,10 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
             check_skips |= line.contains(" ... ignored")
                 || super::parse_cargo_target_result(line).is_some_and(|target| target.ignored > 0);
         }
-        if let Some(n) = other_runner_test_count(line) {
+        reported_failure |= failure_summary(line);
+        if let Some(result) = other_runner_totals(line) {
+            reported_failure |= result.failed;
+            let n = result.executed;
             other_runner = true;
             if line.starts_with("collected ") {
                 collection = n != 0;
@@ -350,6 +414,7 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
         ran,
         count,
         ambiguous: (node.incomplete || go_ambiguous) && ran.is_none(),
+        reported_failure,
         node,
         empty_go_packages,
         check_skips,

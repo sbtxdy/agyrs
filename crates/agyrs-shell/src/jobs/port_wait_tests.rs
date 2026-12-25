@@ -38,12 +38,27 @@ fn register_spawned(reg: &JobRegistry, spec: SpawnSpec, runtime: Runtime) -> Arc
     .unwrap()
 }
 
-#[tokio::test]
-async fn ignores_foreign_listener_and_times_out_with_owner_diagnostics() {
-    let foreign_listener =
-        std::net::TcpListener::bind("127.0.0.1:0").expect("bind foreign listener");
-    let port = foreign_listener.local_addr().unwrap().port();
+#[test]
+fn unconfirmed_job_listener_keeps_the_other_foreign_owner() {
+    let ours = PortOwnerInfo {
+        owner_pid: Some(12),
+        owned_by_job: Some(true),
+    };
+    let foreign = PortOwnerInfo {
+        owner_pid: Some(34),
+        owned_by_job: Some(false),
+    };
+    assert!(matches!(
+        pending_probe(foreign, ours),
+        DualProbeStep::Pending { v4: Some(info), v6: None, backoff: false } if info == foreign
+    ));
+    assert!(matches!(
+        pending_probe(ours, foreign),
+        DualProbeStep::Pending { v4: None, v6: Some(info), backoff: false } if info == foreign
+    ));
+}
 
+fn non_listening_job() -> (JobRegistry, Arc<JobRecord>) {
     let reg = JobRegistry::with_limits(RegistryLimits {
         audit_target: AuditTarget::Disabled,
         ..RegistryLimits::default()
@@ -61,6 +76,71 @@ async fn ignores_foreign_listener_and_times_out_with_owner_diagnostics() {
         },
         Runtime::Bash,
     );
+    (reg, job)
+}
+
+async fn check_listener_release(
+    reg: &JobRegistry,
+    listener: std::net::TcpListener,
+    owner: &Mutex<Option<PortOwnerInfo>>,
+    mut first_probe: watch::Receiver<bool>,
+    probe: impl Future<Output = ProbeResult>,
+) {
+    // The fallback reports its first probe only. Observe the state after release directly.
+    let observe = async {
+        first_probe.changed().await.unwrap();
+        let before = *owner.lock();
+        drop(listener);
+        while owner.lock().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        before
+    };
+    let result = tokio::select! {
+        _ = probe => panic!("job ended early"),
+        result = tokio::time::timeout(Duration::from_secs(5), observe) => result,
+    };
+    reg.kill_all_jobs().await;
+    let before = result.expect("probe still reports a disconnected listener");
+    assert_eq!(before.unwrap().owner_pid, Some(std::process::id()));
+}
+
+#[tokio::test]
+async fn released_foreign_listener_clears_owner_during_the_same_wait() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (reg, job) = non_listening_job();
+    let owners = ForeignOwners::default();
+    let (tx, rx) = watch::channel(false);
+    let probe = probe_dual_stack(&job, port, &owners, tx);
+    check_listener_release(&reg, listener, &owners.v4, rx, probe).await;
+}
+
+#[tokio::test]
+async fn fallback_forgets_disconnected_foreign_listener() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (reg, job) = non_listening_job();
+    let last_owner = Mutex::new(None);
+    let (tx, rx) = watch::channel(false);
+    let probe = probe_single_host_fallback(
+        &job,
+        "127.0.0.1",
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port,
+        &last_owner,
+        (Arc::new(AtomicUsize::new(1)), tx),
+    );
+    check_listener_release(&reg, listener, &last_owner, rx, probe).await;
+}
+
+#[tokio::test]
+async fn ignores_foreign_listener_and_times_out_with_owner_diagnostics() {
+    let foreign_listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("bind foreign listener");
+    let port = foreign_listener.local_addr().unwrap().port();
+
+    let (reg, job) = non_listening_job();
 
     let outcome = wait_for_port(
         &job,
@@ -91,23 +171,7 @@ async fn short_wait_ms_completes_first_probe_for_foreign_owner_diagnostics() {
         std::net::TcpListener::bind("127.0.0.1:0").expect("bind foreign listener");
     let port = foreign_listener.local_addr().unwrap().port();
 
-    let reg = JobRegistry::with_limits(RegistryLimits {
-        audit_target: AuditTarget::Disabled,
-        ..RegistryLimits::default()
-    });
-    let job = register_spawned(
-        &reg,
-        SpawnSpec {
-            executable: system_exe("ping.exe"),
-            args: vec!["-n".to_string(), "30".to_string(), "127.0.0.1".to_string()],
-            cwd: std::env::temp_dir(),
-            env: Vec::new(),
-            has_stdin: false,
-            merge_stderr: true,
-            use_job: true,
-        },
-        Runtime::Bash,
-    );
+    let (reg, job) = non_listening_job();
 
     let outcome = wait_for_port(
         &job,

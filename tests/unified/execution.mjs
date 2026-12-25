@@ -34,6 +34,63 @@ test('CLI records selected workspace checks only and compares an explicit curren
   assert.equal(report.test_count, 3)
 })
 
+test('a Bash pipeline keeps its exit code without certifying a failed test run', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
+  const run = async (pipefail, broken) => {
+    writeFileSync(join(dir, 'mode.sh'), pipefail ? 'set -o pipefail' : 'set +o pipefail')
+    writeFileSync(join(dir, 'suite.mjs'), [
+      "import test from 'node:test'",
+      "test('ok', () => {})",
+      `test('broken', () => { ${broken ? "throw Error('failure')" : ''} })`,
+    ].join('\n'))
+    return shell(client, 'exec', {
+      cwd: dir, shell: 'bash', verify_record: true, options: { verify_compact: 'always' },
+      command: 'source ./mode.sh; node --test --test-reporter=tap suite.mjs | cat',
+    })
+  }
+  const first = await run(true, true)
+  assert.equal(first.exit_code, 1)
+  assert.equal(first.verify_record.status, 'failed')
+  const masked = await run(false, true)
+  assert.equal(masked.exit_code, 0)
+  assert.equal(masked.verify_record.status, 'incomplete')
+  const log = await shell(client, 'log_read', { log_id: masked.log_id, failure_context: true })
+  assert.equal(log.failure_context.state, 'incomplete')
+  assert.ok(log.failure_context.distinct > 0)
+  const delta = async result => (await call(client, 'verify_delta', {
+    cwd: dir, current_id: result.verify_record.current_id,
+  })).structuredContent
+  const uncertain = await delta(masked)
+  assert.equal(uncertain.state, 'incomplete')
+  assert.equal(uncertain.summary, null)
+  const fixed = await delta(await run(false, false))
+  assert.equal(fixed.baseline, first.verify_record.current_id)
+  assert.equal(fixed.summary.resolved, 1)
+})
+
+test('native argv selectors cannot resolve a replaced Node test at equal counts', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
+  const run = async body => {
+    writeFileSync(join(dir, 'suite.mjs'), `import test from 'node:test'; ${body}`)
+    const result = await shell(client, 'exec', {
+      cwd: dir, program: process.execPath, verify_record: true,
+      args: ['--test', '--test-reporter=tap', '--test-name-pattern=^selected', 'suite.mjs'],
+    })
+    return (await call(client, 'verify_delta', {
+      cwd: dir, current_id: result.verify_record.current_id,
+    })).structuredContent
+  }
+  const first = await run("test('selected broken', () => { throw Error('failure') })")
+  assert.equal(first.verify, 'failed')
+  const other = await run("test('broken', () => { throw Error('failure') }); test('selected other', () => {})")
+  assert.equal(other.verify, 'passed')
+  assert.equal(other.test_count, first.test_count)
+  assert.equal(other.test_count, 1)
+  assert.equal(other.baseline, first.current)
+  assert.equal(other.state, 'incomplete')
+  assert.equal(other.summary, null)
+})
+
 test('exec records workspace checks from a junction subdirectory', options, async t => {
   const state = mkdtempSync(join(tmpdir(), 'agyrs-check-root-'))
   const dir = join(state, 'Workspace')

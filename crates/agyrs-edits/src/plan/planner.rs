@@ -503,10 +503,8 @@ pub(crate) fn read_and_plan_text_hunks(
             &item.rel_path,
         )
         .map_err(|err| vec![err])?;
-        if !item.ast_ops.is_empty() {
-            check_max_edit_file_size(&item.rel_path, encoded.len() as u64)
-                .map_err(|err| vec![err])?;
-        }
+        // Rollback must be able to read the committed bytes back under the same cap.
+        check_max_edit_file_size(&item.rel_path, encoded.len() as u64).map_err(|err| vec![err])?;
         let unchanged = encoded == raw_bytes;
         (encoded, unchanged)
     } else {

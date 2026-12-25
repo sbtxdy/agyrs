@@ -4,6 +4,7 @@ use super::{OnceLock, Regex};
 #[derive(Default, Debug, Clone, Copy)]
 pub(crate) struct NodeTests {
     pub ran: bool,
+    pub failed: bool,
     pub zero: bool,
     pub empty_spec_suites: u64,
     pub empty_tap_suites: u64,
@@ -195,9 +196,9 @@ impl TapGate {
                 return;
             }
         }
+        self.tap_item_pending = self.allows_tap()
+            && (tap_item(line, "ok ").is_some() || tap_item(line, "not ok ").is_some());
         if !self.has_spec_summary {
-            self.tap_item_pending =
-                tap_item(line, "ok ").is_some() || tap_item(line, "not ok ").is_some();
             return;
         }
         if is_tap_frame(line) {
@@ -276,10 +277,21 @@ pub(crate) fn node_tests(lines: &[&str]) -> NodeTests {
     let has_spec_summary = lines.iter().any(|line| spec_summary_count(line).is_some());
     let mut gate = TapGate::new(has_spec_summary);
     let mut recap = SpecRecap::default();
+    let mut before_plan = false;
     for (index, &line) in lines.iter().enumerate() {
         gate.observe(line);
-        if recap.is_duplicate_outcome(line) {
+        if gate.in_tap_yaml() || recap.is_duplicate_outcome(line) {
             continue;
+        }
+        // Before the TAP plan, "# tests" can be stdout from a passing test.
+        // Keep accepting standalone footer fragments without a version or plan.
+        if line.starts_with("TAP version ") {
+            before_plan = lines[index + 1..]
+                .iter()
+                .take_while(|l| !l.starts_with("TAP version "))
+                .any(|l| is_tap_plan(l));
+        } else if before_plan && is_tap_plan(line) {
+            before_plan = false;
         }
         // describe.skip emits a skipped suite even when the case footer says "skipped 0".
         if (line.starts_with("﹣ ") || line.starts_with("⚠ ") || line.contains(" # "))
@@ -294,7 +306,8 @@ pub(crate) fn node_tests(lines: &[&str]) -> NodeTests {
         }
         let (is_spec, total) = if let Some(("tests", total)) = spec_summary_count(line) {
             (true, total)
-        } else if gate.allows_tap()
+        } else if !before_plan
+            && gate.allows_tap()
             && let Some(("tests", total)) = tap_summary_count(line)
         {
             (false, total)
@@ -341,6 +354,7 @@ pub(crate) fn node_tests(lines: &[&str]) -> NodeTests {
                 && todo.is_some()
                 && excluded == total - placeholders);
         result.ran |= ran;
+        result.failed |= fail.is_some_and(|n| n > 0);
         if zero {
             result.zero = true;
             if is_spec {
