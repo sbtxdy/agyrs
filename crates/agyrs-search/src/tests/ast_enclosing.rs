@@ -278,17 +278,22 @@ async fn invalid_enclosing_role_returns_clear_error() {
     .await;
 
     assert!(out.is_error, "expected all queries to fail:\n{}", out.text);
-    assert!(
-        out.text.contains("Invalid enclosing_role 'invalid'"),
-        "{}",
-        out.text
-    );
-    assert!(
-        out.text
-            .contains("Invalid enclosing_role (supported: all, def, ref)"),
-        "{}",
-        out.text
-    );
+    for (index, actual) in [(0, "string"), (1, "number")] {
+        assert!(
+            out.text
+                .contains(&format!("queries[{index}].enclosing_role")),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains(&format!(
+                "Invalid enclosing_role (supported: all, def, ref). Got {actual}."
+            )),
+            "{}",
+            out.text
+        );
+    }
+    assert!(!out.text.contains("'invalid'"), "{}", out.text);
 }
 
 #[tokio::test]

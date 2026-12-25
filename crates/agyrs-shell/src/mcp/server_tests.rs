@@ -347,12 +347,12 @@ async fn strict_parameter_validation_rejects_invalid_inputs_with_is_error_and_32
                 (
                     "log_read",
                     json!({ "job_id": "j1", "options": { "encoding": "latin1" } }),
-                    "latin1",
+                    "options.encoding: expected one of",
                 ),
                 (
                     "job_wait",
                     json!({ "job_id": "j1", "ready": { "port": 8080, "wait_ms": 5 } }),
-                    "unknown field `wait_ms`",
+                    "unknown field `ready.wait_ms`",
                 ),
                 (
                     "job_wait",
@@ -388,6 +388,7 @@ async fn strict_parameter_validation_rejects_invalid_inputs_with_is_error_and_32
                 );
                 let text = res["content"][0]["text"].as_str().unwrap();
                 assert!(text.contains("-32602"), "{tool} missing -32602: {text}");
+                assert!(!text.contains("latin1"), "input encoding leaked: {text}");
                 assert!(
                     text.contains(expected_substr),
                     "{tool} error should mention {expected_substr}: {text}"

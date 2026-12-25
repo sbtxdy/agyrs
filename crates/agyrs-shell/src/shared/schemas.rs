@@ -32,15 +32,18 @@ pub fn tool_definitions_for(filter: &ToolFilter) -> Vec<Value> {
         .collect()
 }
 
+pub(crate) fn base_tool_definition(name: &str) -> Option<&'static Value> {
+    BASE_TOOL_DEFINITIONS
+        .iter()
+        .find(|tool| tool["name"] == name)
+}
+
 /// Build the same capability-specific schema for the shell server and the unified registry.
 pub fn tool_definition_for(name: &str, filter: &ToolFilter) -> Option<Value> {
     if !filter.is_enabled(name) {
         return None;
     }
-    let mut tool = BASE_TOOL_DEFINITIONS
-        .iter()
-        .find(|tool| tool["name"] == name)?
-        .clone();
+    let mut tool = base_tool_definition(name)?.clone();
     if filter.is_eager(name) {
         tool["_meta"] = json!({"anthropic/alwaysLoad": true});
     }

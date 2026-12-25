@@ -38,6 +38,60 @@ async fn edit_field_aliases_suggest_canonical_keys_without_applying_them() {
     }
 }
 
+#[tokio::test]
+async fn invalid_revision_type_reports_the_entry_without_writing_any_edit() {
+    let dir = TestDir::new("bad-rev-type");
+    let file = dir.path().join("first.txt");
+    fs::write(&file, "old").expect("seed");
+    let out = run_apply_edits(
+        json!({
+            "toolSummary": "PRIVATE_SUMMARY",
+            "edits": [
+                {"path":"first.txt", "target":"old", "replacement":"PRIVATE_TEXT", "expected_rev":null},
+                {"path":"second.txt", "create":"PRIVATE_TEXT", "expected_rev":{"token":"PRIVATE_REV"}}
+            ]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        out.is_error && out.text.contains("[effects: none]"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("second.txt: 'edits[1].expected_rev' must be a string (got object)"),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("PRIVATE_"), "{}", out.text);
+    assert_eq!(fs::read_to_string(file).unwrap(), "old");
+    assert!(!dir.path().join("second.txt").exists());
+}
+
+#[test]
+fn invalid_edit_fields_use_the_input_index_once_and_hide_values() {
+    let args = json!({"edits":[
+        {"rename_to":{"token":"PRIVATE_PATH"}},
+        {"path":"second.txt", "create":42, "overwrite":"PRIVATE_VALUE",
+         "delete":[], "allow_truncation":{}, "rename_to":false}
+    ]});
+    let err = parse_apply_edits_from_json(&args, 4096).expect_err("invalid field types");
+    for message in [
+        "edits[0] 'rename_to' must be a non-empty string path (got object)",
+        "second.txt: 'edits[1].create' must be a string (got number)",
+        "second.txt: 'edits[1].overwrite' must be a boolean (got string)",
+        "second.txt: 'edits[1].allow_truncation' must be a boolean (got object)",
+        "second.txt: 'edits[1].delete' must be a boolean (got array)",
+        "second.txt: 'edits[1].rename_to' must be a non-empty string path (got boolean)",
+    ] {
+        assert!(err.text.contains(message), "{}", err.text);
+    }
+    assert!(!err.text.contains("PRIVATE_"), "{}", err.text);
+}
+
 #[test]
 fn config_hunk_rejects_conflicting_fields_and_invalid_payloads() {
     for bad in [

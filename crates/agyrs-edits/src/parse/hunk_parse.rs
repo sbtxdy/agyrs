@@ -3,14 +3,16 @@
 use crate::parse::diagnostics::{
     collect_unknown_edit_entry_key_errors, collect_unknown_hunk_key_errors, is_flat_hunk_key,
 };
-use crate::parse::validation::{example_error_result, parse_bool_field, parse_positive_u64};
+use crate::parse::validation::{
+    bool_or_default, example_error_result, parse_bool_field, parse_positive_u64,
+};
 use crate::render::format::corrupted_edits_error;
 use crate::types::{
     AstEdit, EditHunk, InsertMode, MAX_EDITS_PER_CALL, SymbolEditKind, SymbolEditOp,
 };
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{
-    ArrayParseError, CorruptedItem, collect_unknown_key_errors, parse_maybe_json_array,
+    ArrayParseError, CorruptedItem, collect_unknown_key_errors, parse_maybe_json_array, value_kind,
 };
 use agyrs_core::lang::{FileLang, detect_file_lang};
 use serde_json::{Map, Value};
@@ -419,37 +421,45 @@ pub(crate) fn parse_and_normalize_input_edits(
             Some(Value::String(s)) if !s.trim().is_empty() && !s.contains('\0') => Some(s.clone()),
             _ => None,
         };
-        let create = match entry_obj.get("create") {
+        let type_error = |key: &str, expected: &str, value: &Value| {
+            // Validation already prefixes entries with edits[i] when the path is unusable.
+            let field = if path.is_some() {
+                format!("edits[{i}].{key}")
+            } else {
+                key.to_owned()
+            };
+            format!("'{field}' must be {expected} (got {})", value_kind(value))
+        };
+        let optional_string = |key: &str, errors: &mut Vec<String>| match entry_obj.get(key) {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.clone()),
-            Some(_) => {
-                entry_errors.push("'create' must be a string".to_string());
+            Some(value) => {
+                errors.push(type_error(key, "a string", value));
                 None
             }
         };
-        let overwrite = parse_bool_field(entry_obj, "overwrite", &mut entry_errors);
-        let allow_truncation = parse_bool_field(entry_obj, "allow_truncation", &mut entry_errors);
-        let delete = parse_bool_field(entry_obj, "delete", &mut entry_errors);
+        let create = optional_string("create", &mut entry_errors);
+        let mut flag = |key: &str| {
+            bool_or_default(entry_obj.get(key)).unwrap_or_else(|value| {
+                entry_errors.push(type_error(key, "a boolean", value));
+                false
+            })
+        };
+        let overwrite = flag("overwrite");
+        let allow_truncation = flag("allow_truncation");
+        let delete = flag("delete");
         let rename_to = match entry_obj.get("rename_to") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if !s.trim().is_empty() && !s.contains('\0') => Some(s.clone()),
-            Some(_) => {
-                entry_errors.push("'rename_to' must be a non-empty string path".to_string());
+            Some(value) => {
+                entry_errors.push(type_error("rename_to", "a non-empty string path", value));
                 None
             }
         };
 
-        let mut optional_string = |key: &str| match entry_obj.get(key) {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(_) => {
-                entry_errors.push(format!("'{key}' must be a string"));
-                None
-            }
-        };
-        let expected_rev = optional_string("expected_rev");
-        let patch = optional_string("patch");
-        let config_path = optional_string("config_path");
+        let expected_rev = optional_string("expected_rev", &mut entry_errors);
+        let patch = optional_string("patch", &mut entry_errors);
+        let config_path = optional_string("config_path", &mut entry_errors);
         let ast_value = entry_obj.get("ast").filter(|value| !value.is_null());
         let ast = match ast_value
             .map(|raw| parse_ast_edit(raw, path.as_deref()))

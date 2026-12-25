@@ -6,7 +6,7 @@ use crate::parse::types::{
 };
 use crate::parse::{
     EXAMPLE_BATCH_SEARCH, GlobKind, SearchQuery, SearchQueryType, format_query_header,
-    parse_batch_queries, parse_single_query,
+    parse_batch_queries, parse_indexed_query,
 };
 use crate::render::batch_budget::finalize_batch_search_output;
 use crate::scan::engine::{
@@ -989,19 +989,19 @@ pub async fn run_batch_search_with_cancel(
         .into_iter()
         .enumerate()
         .map(|(idx, raw)| {
+            let mut query = match parse_indexed_query(idx, &raw) {
+                Ok(query) => query,
+                Err((header, error)) => return PreparedQuery::Failed { header, error },
+            };
             let header = format_query_header(idx, &raw);
-            let parsed = parse_single_query(&raw).and_then(|mut query| {
-                crate::parse::paging::ResultPage::prepare(
-                    &mut query,
-                    raw,
-                    &args_obj,
-                    base_cwd,
-                    page_budget,
-                )?;
-                Ok(query)
-            });
-            match parsed {
-                Ok(query) => PreparedQuery::Ready { header, query },
+            match crate::parse::paging::ResultPage::prepare(
+                &mut query,
+                raw,
+                &args_obj,
+                base_cwd,
+                page_budget,
+            ) {
+                Ok(()) => PreparedQuery::Ready { header, query },
                 Err(error) => PreparedQuery::Failed { header, error },
             }
         })

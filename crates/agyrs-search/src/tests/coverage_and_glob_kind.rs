@@ -266,7 +266,12 @@ async fn glob_kind_directory_all_and_validation() {
         q5.contains("kind is only supported for type: \"glob\" queries"),
         "q5:\n{q5}"
     );
-    assert!(q6.contains("Invalid kind 'bogus'"), "q6:\n{q6}");
+    assert!(q6.contains("queries[5].kind"), "q6:\n{q6}");
+    assert!(
+        q6.contains("Invalid kind (supported: file, directory, all). Got string."),
+        "q6:\n{q6}"
+    );
+    assert!(!q6.contains("bogus"), "q6:\n{q6}");
 
     let mut bad_typed = SearchQuery::new(SearchQueryType::Text, "export");
     bad_typed.kind = GlobKind::All;

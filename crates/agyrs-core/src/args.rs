@@ -63,6 +63,18 @@ fn parse_clamped_u64(val: Option<&Value>, min: u64, max: u64, default: u64) -> u
     }
 }
 
+/// JSON type only, for diagnostics where even a scalar value may be sensitive.
+pub fn value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 pub fn describe_value_type(value: Option<&Value>) -> String {
     match value {
         None => "undefined".to_string(),

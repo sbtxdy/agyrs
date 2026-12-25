@@ -401,6 +401,61 @@ async fn typed_batch_search_request_validates_limits_and_errors() {
 }
 
 #[tokio::test]
+async fn invalid_query_number_preserves_valid_results_without_echoing_the_bad_query() {
+    let ws = TempWorkspace::new("bad-query-number");
+    ws.write_file("example.txt", "hello world\n");
+    let out = run_batch_search(
+        json!({
+            "toolSummary":"PRIVATE_SUMMARY",
+            "queries":[
+                {"type":"text", "pattern":"hello", "context_lines":null},
+                {"type":"text", "pattern":"PRIVATE_PATTERN", "context_lines":{"token":"PRIVATE_VALUE"}}
+            ]
+        }),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+
+    assert!(
+        !out.is_error && out.text.contains("hello world"),
+        "{}",
+        out.text
+    );
+    for expected in [
+        "[partial] 1/2 queries failed",
+        "## Query 2 (queries[1].context_lines)",
+        "'context_lines' must be a non-negative integer (got object)",
+    ] {
+        assert!(out.text.contains(expected), "{}", out.text);
+    }
+    assert!(!out.text.contains("PRIVATE_"), "{}", out.text);
+}
+
+#[test]
+fn invalid_query_fields_do_not_echo_payloads() {
+    for (key, value) in [
+        ("type", json!({"token":"PRIVATE_TYPE"})),
+        ("type", json!("PRIVATE_TYPE")),
+        ("path", json!({"token":"PRIVATE_PATH"})),
+        ("glob", json!(["PRIVATE_GLOB"])),
+        ("case_sensitive", json!("PRIVATE_BOOL")),
+        ("multiline", json!("PRIVATE_BOOL")),
+        ("output_mode", json!("PRIVATE_MODE")),
+        ("sort_by", json!("PRIVATE_ORDER")),
+        ("encoding", json!("PRIVATE_ENCODING")),
+    ] {
+        let mut raw = json!({"type":"text", "pattern":"PRIVATE_PATTERN"});
+        raw[key] = value;
+        let (header, error) =
+            crate::parse::parse_indexed_query(1, raw.as_object().unwrap()).unwrap_err();
+        assert_eq!(header, format!("## Query 2 (queries[1].{key})"));
+        assert!(!error.to_ascii_lowercase().contains("private_"), "{error}");
+    }
+}
+
+#[tokio::test]
 async fn context_lines_accepts_up_to_20_and_clamps_above() {
     let ws = TempWorkspace::new("context-lines-20");
     let mut body = String::new();

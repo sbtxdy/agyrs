@@ -52,19 +52,22 @@ fn validation_plain_err(detail: &str, max_bytes: usize) -> ToolOutput {
     )
 }
 
+pub(super) fn bool_or_default(value: Option<&Value>) -> Result<bool, &Value> {
+    match value {
+        None | Some(Value::Null) => Ok(false),
+        Some(value) => value.as_bool().ok_or(value),
+    }
+}
+
 pub(crate) fn parse_bool_field(
     obj: &Map<String, Value>,
     key: &str,
     errors: &mut Vec<String>,
 ) -> bool {
-    match obj.get(key) {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => {
-            errors.push(format!("'{key}' must be a boolean"));
-            false
-        }
-    }
+    bool_or_default(obj.get(key)).unwrap_or_else(|_| {
+        errors.push(format!("'{key}' must be a boolean"));
+        false
+    })
 }
 
 fn format_validation_errors_with_example(errors: &[String], max_bytes: usize) -> ToolOutput {

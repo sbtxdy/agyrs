@@ -1,6 +1,7 @@
 //! Strict inline MCP tool JSON schemas (re-exported from Tier 0 `shared::schemas`) and
 //! `#[serde(deny_unknown_fields)]` argument parsers + cross-field validators for shell tools.
 
+mod diagnostics;
 mod parse;
 
 #[cfg(test)]

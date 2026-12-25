@@ -141,10 +141,25 @@ test('2. Strict protocol validation rejects unknown/removed fields, oversized st
       assert.match(denied.text, /-32602/)
     }
 
+    const marker = join(tempRoot, 'batch-started')
+    const probe = { program: process.execPath, args: ['-e', 'require("node:fs").writeFileSync(process.argv[1], "started")', marker] }
+    const rejected = await session.call('exec_batch', {
+      cwd: repoRoot, commands: [
+        probe,
+        { command: 'echo PRIVATE_COMMAND', stdin: 'PRIVATE_STDIN' },
+        { command: 'true', options: { max_output_bytes: 'PRIVATE_VALUE' } },
+      ],
+    })
+    assert.equal(rejected.raw.isError, true)
+    assert.match(rejected.text, /-32602.*exec_batch.*commands\[2\]\.options\.max_output_bytes.*integer.*string/)
+    assert.doesNotMatch(JSON.stringify(rejected.raw), /PRIVATE_/)
+    assert.equal(existsSync(marker), false, 'invalid batch must not start its first command')
+
     const accepted = await session.call('exec_batch', {
-      cwd: repoRoot, commands: [{ command: 'echo first && echo last', options: { tail_lines: 1 } }],
+      cwd: repoRoot, commands: [{ command: 'echo first && echo last', options: { tail_lines: 1 } }, probe],
     })
     assert.equal(accepted.json.ok, true, accepted.text)
+    assert.ok(existsSync(marker), 'the same probe should run in a valid batch')
     assert.equal(accepted.json.results[0].exit_code, 0, accepted.text)
     assert.match(accepted.text, /last/)
     const validWaitCursor = await session.call('job_wait', { job_id: 'unused', offset_bytes: 0 })

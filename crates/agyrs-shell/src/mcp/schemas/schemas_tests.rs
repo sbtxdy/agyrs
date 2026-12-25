@@ -534,6 +534,165 @@ fn schema_parser_bidirectional_consistency_accepts_optional_nulls_and_rejects_un
 }
 
 #[test]
+fn execution_errors_locate_bad_values_without_echoing_payloads() {
+    let secret = "PRIVATE_PAYLOAD_642";
+    for (bad, path, detail) in [
+        (
+            json!({"options":{"max_output_bytes":secret}}),
+            "options.max_output_bytes",
+            "integer (got string)",
+        ),
+        (
+            json!({"options":{"strip_ansi":secret}}),
+            "options.strip_ansi",
+            "boolean (got string)",
+        ),
+        (
+            json!({"options":{"encoding":secret}}),
+            "options.encoding",
+            "utf-16le",
+        ),
+        (json!({"shell":secret}), "shell", "pwsh"),
+        (
+            json!({"args":["--version", {"token":secret}]}),
+            "args[1]",
+            "string (got object)",
+        ),
+    ] {
+        let err = parse_exec_batch_args(json!({
+            "toolSummary":secret,
+            "commands":[
+                {"command":secret, "stdin":secret, "options":{"verify_compact":true}},
+                {"program":"node", "args":[], "command":null},
+                bad
+            ]
+        }))
+        .unwrap_err();
+        assert_eq!(err.matches("commands[2]").count(), 1, "{err}");
+        assert!(err.contains(&format!("commands[2].{path}")), "{err}");
+        assert!(err.contains(detail), "{err}");
+        assert!(!err.contains(secret), "{err}");
+    }
+    let token = format!("ghp_{}", "a".repeat(36));
+    let err = parse_exec_batch_args(json!({"commands":[{(token.clone()):secret}]})).unwrap_err();
+    assert!(err.contains("commands[0].<invalid key>"), "{err}");
+    assert!(!err.contains(&token) && !err.contains(secret), "{err}");
+
+    for (error, field) in [
+        (
+            parse_exec_args(json!({"command":secret,"foreground_wait_ms":secret})).unwrap_err(),
+            "foreground_wait_ms",
+        ),
+        (
+            parse_job_start_args(json!({"command":secret,"ready":{"port":secret}})).unwrap_err(),
+            "ready.port",
+        ),
+    ] {
+        assert!(
+            error.contains(field) && error.contains("integer") && !error.contains(secret),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn execution_error_follows_the_decoder_past_accepted_values_and_stops_at_page_keys() {
+    let err = parse_exec_batch_args(json!({"commands":[
+        {"command":"echo ok", "shell":{"bash":null}},
+        {"command":"echo ok", "options":{"max_output_bytes":"PRIVATE"}}
+    ]}))
+    .unwrap_err();
+    assert!(
+        err.contains("commands[1].options.max_output_bytes"),
+        "{err}"
+    );
+    assert!(!err.contains("PRIVATE"), "{err}");
+
+    let err = parse_batch_page_args(json!({
+        "result_cursor":"a".repeat(32), "commands":[{"cmd":"PRIVATE"}]
+    }))
+    .unwrap_err();
+    assert!(err.contains("unknown field `commands`"), "{err}");
+    assert!(
+        !err.contains("did you mean") && !err.contains("PRIVATE"),
+        "{err}"
+    );
+}
+
+#[test]
+fn job_errors_report_the_failing_field_without_echoing_values() {
+    let marker = "PRIVATE_49271";
+    for (tool, args, field, detail) in [
+        (
+            "log_read",
+            json!({"log_id":"x", "options":{"tail_bytes":marker}}),
+            "options.tail_bytes",
+            "integer",
+        ),
+        (
+            "job_wait",
+            json!({"job_id":"x", "ready":{"port":marker}}),
+            "ready.port",
+            "integer",
+        ),
+        ("job_list", json!({"status":marker}), "status", "running"),
+        (
+            "job_kill",
+            json!({"job_id":"x", "graceful_ms":marker}),
+            "graceful_ms",
+            "integer",
+        ),
+    ] {
+        let err = parse_tool_canonical(tool, args).unwrap_err();
+        assert!(
+            err.contains(field) && err.contains(detail) && err.contains("got string"),
+            "{err}"
+        );
+        assert!(!err.contains(marker), "{err}");
+    }
+    for tool in ["job_wait", "job_kill"] {
+        let err =
+            parse_tool_canonical(tool, json!({"job_ids":[marker, {"key":marker}]})).unwrap_err();
+        assert!(
+            err.contains("job_ids[1]: expected string (got object)"),
+            "{err}"
+        );
+        assert!(!err.contains(marker), "{err}");
+    }
+}
+
+#[test]
+fn execution_key_hints_are_local_and_never_rename_arguments() {
+    for (tool, args, field, target) in [
+        ("exec", json!({"cmd":"true"}), "cmd", "command"),
+        ("job_start", json!({"cmd":"true"}), "cmd", "command"),
+        ("exec_batch", json!({"jobs":[]}), "jobs", "commands"),
+        (
+            "exec_batch",
+            json!({"commands":[{"cmd":"true"}]}),
+            "commands[0].cmd",
+            "command",
+        ),
+    ] {
+        let err = parse_tool_canonical(tool, args).unwrap_err();
+        assert!(
+            err.contains(field) && err.contains(&format!("did you mean '{target}'?")),
+            "{err}"
+        );
+    }
+    for args in [
+        json!({"commands":[{"command":null,"cmd":"true"}]}),
+        json!({"commands":[{"command":"true","options":{"cmd":false}}]}),
+        json!({"commands":[{"jobs":[]}]}),
+        json!({"commands":[],"jobs":[]}),
+        json!({"result_cursor":"a".repeat(32),"jobs":[]}),
+    ] {
+        let err = parse_tool_canonical("exec_batch", args).unwrap_err();
+        assert!(!err.contains("did you mean"), "{err}");
+    }
+}
+
+#[test]
 fn batch_string_item_reports_the_index_and_expected_shape() {
     let err = parse_exec_batch_args(json!({"commands": [
         {"command": "echo ok"},

@@ -10,22 +10,20 @@ use crate::session::{BatchRequest, ExecuteRequest, JobStartReady, OneShotExecInp
 use crate::shared::limits::{
     DEFAULT_JOB_WAIT_MS, MAX_BATCH_COMMANDS, MAX_GRACEFUL_MS, MAX_JOB_WAIT_MS,
 };
+use agyrs_core::args::{HOST_TOP_LEVEL_EXTRA_KEYS, value_kind};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
 
-/// Host-injected top-level metadata keys tolerated by strict MCP argument parsers
-/// (e.g. Antigravity's `toolSummary` UI label).
-const HOST_TOP_LEVEL_EXTRA_KEYS: &[&str] = &["toolSummary"];
-
-fn parse_strict<T: for<'de> Deserialize<'de>>(mut args: Value) -> Result<T, String> {
+fn parse_strict<T: for<'de> Deserialize<'de>>(tool: &str, mut args: Value) -> Result<T, String> {
     if let Some(obj) = args.as_object_mut() {
         for key in HOST_TOP_LEVEL_EXTRA_KEYS {
             obj.remove(*key);
         }
     }
     crate::shared::schemas::reject_v3_legacy_keys(&args)?;
-    serde_json::from_value::<T>(args).map_err(|err| err.to_string())
+    serde_path_to_error::deserialize(&args)
+        .map_err(|err| super::diagnostics::argument_error(tool, &args, err.path()))
 }
 
 fn require_non_empty_opt(val: Option<&str>, field: &str) -> Result<(), String> {
@@ -125,16 +123,21 @@ pub enum ParsedJobKill {
 pub fn parse_exec_args(mut args: Value) -> Result<ExecuteRequest, String> {
     let foreground_wait = args
         .as_object_mut()
-        .and_then(|obj| obj.remove("foreground_wait_ms"));
-    let mut req = parse_strict::<OneShotExecInput>(args)?.into_execute_request()?;
-    req.foreground_wait_ms = serde_json::from_value(foreground_wait.unwrap_or_default())
-        .map_err(|err| format!("foreground_wait_ms: {err}"))?;
+        .and_then(|obj| obj.remove("foreground_wait_ms"))
+        .unwrap_or_default();
+    let mut req = parse_strict::<OneShotExecInput>("exec", args)?.into_execute_request()?;
+    req.foreground_wait_ms = Option::<u64>::deserialize(&foreground_wait).map_err(|_| {
+        format!(
+            "foreground_wait_ms: expected a non-negative integer (got {}).",
+            value_kind(&foreground_wait)
+        )
+    })?;
     req.one_shot = false;
     Ok(req)
 }
 
 pub fn parse_job_start_args(args: Value) -> Result<ExecuteRequest, String> {
-    let parsed: JobStartArgs = parse_strict(args)?;
+    let parsed: JobStartArgs = parse_strict("job_start", args)?;
     let options = match parsed.options {
         Some(o) => ExecOptions {
             merge_stderr: o.merge_stderr,
@@ -191,7 +194,7 @@ pub(crate) fn parse_batch_page_args(mut args: Value) -> Result<String, String> {
             _ => true,
         });
     }
-    let page: Page = parse_strict(args)
+    let page: Page = parse_strict("exec_batch", args)
         .map_err(|err| format!("Pass result_cursor alone to read a batch page. {err}"))?;
     if page
         .options
@@ -219,11 +222,11 @@ pub fn parse_exec_batch_args(mut args: Value) -> Result<BatchRequest, String> {
             "commands[{index}] must be an object. Pass the command object directly without serializing it to a JSON string."
         ));
     }
-    parse_strict(args)
+    parse_strict("exec_batch", args)
 }
 
 pub fn parse_log_read_args(args: Value) -> Result<ReadJobRequest, String> {
-    let parsed: LogReadArgs = parse_strict(args)?;
+    let parsed: LogReadArgs = parse_strict("log_read", args)?;
     if parsed.job_id.is_some() == parsed.log_id.is_some() {
         return Err("Supply one job_id or log_id.".to_string());
     }
@@ -256,7 +259,7 @@ pub struct MultiWait {
 }
 
 pub fn parse_multi_wait(args: Value) -> Result<MultiWait, String> {
-    let parsed: JobWaitArgs = parse_strict(args)?;
+    let parsed: JobWaitArgs = parse_strict("job_wait", args)?;
     if parsed.job_id.is_some()
         || parsed.offset_bytes.is_some()
         || parsed.stderr_offset_bytes.is_some()
@@ -298,7 +301,7 @@ pub fn parse_multi_wait(args: Value) -> Result<MultiWait, String> {
 }
 
 pub fn parse_job_wait_args(args: Value) -> Result<ReadJobRequest, String> {
-    let parsed: JobWaitArgs = parse_strict(args)?;
+    let parsed: JobWaitArgs = parse_strict("job_wait", args)?;
     if parsed.job_ids.is_some() || parsed.mode.is_some() {
         return Err("Use job_ids with mode, or job_id on its own.".into());
     }
@@ -334,7 +337,7 @@ pub fn parse_job_wait_args(args: Value) -> Result<ReadJobRequest, String> {
 }
 
 pub fn parse_job_list_args(args: Value) -> Result<JobListRequest, String> {
-    let parsed: JobListArgs = parse_strict(args)?;
+    let parsed: JobListArgs = parse_strict("job_list", args)?;
     if let Some(token) = &parsed.result_cursor {
         if parsed.status.is_some() || parsed.cwd.is_some() || parsed.include_logs.is_some() {
             return Err("Pass result_cursor alone to read a job_list page.".into());
@@ -357,7 +360,7 @@ fn job_kill_target_err() -> String {
 }
 
 pub fn parse_job_kill_args(args: Value, include_command: bool) -> Result<ParsedJobKill, String> {
-    let parsed: JobKillArgs = parse_strict(args)?;
+    let parsed: JobKillArgs = parse_strict("job_kill", args)?;
     if parsed.job_id.is_some() == parsed.job_ids.is_some() {
         return Err(job_kill_target_err());
     }

@@ -7,7 +7,7 @@ use super::types::{
 use super::{EXAMPLE_BATCH_SEARCH, check_param_support, validate_and_normalize_query};
 use agyrs_core::args::{
     ArrayParseError, CorruptedItem, collect_unknown_key_errors, format_corrupted_array_error,
-    parse_maybe_json_array, parse_strict_optional_usize, with_validation_example,
+    parse_maybe_json_array, parse_strict_optional_usize, value_kind, with_validation_example,
 };
 use agyrs_core::encoding::{RequestedEncoding, normalize_requested_encoding};
 use serde_json::{Map, Value};
@@ -103,43 +103,77 @@ pub fn format_query_header(index: usize, raw: &Map<String, Value>) -> String {
     )
 }
 
-fn parse_opt_bool(raw: &Map<String, Value>, field: &str, default: bool) -> Result<bool, String> {
+struct QueryError {
+    field: Option<&'static str>,
+    message: String,
+}
+
+impl QueryError {
+    fn at(field: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            field: Some(field),
+            message: message.into(),
+        }
+    }
+
+    fn general(message: String) -> Self {
+        Self {
+            field: None,
+            message,
+        }
+    }
+}
+
+fn parse_opt_bool(
+    raw: &Map<String, Value>,
+    field: &'static str,
+    default: bool,
+) -> Result<bool, QueryError> {
     match raw.get(field) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(example_err(&format!("{field} must be a boolean"))),
+        Some(value) => Err(QueryError::at(
+            field,
+            example_err(&format!(
+                "{field} must be a boolean (got {})",
+                value_kind(value)
+            )),
+        )),
     }
 }
 
 fn parse_opt_string(
     raw: &Map<String, Value>,
-    field: &str,
+    field: &'static str,
     err_msg: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, QueryError> {
     match raw.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(err_msg.to_string()),
+        Some(value) => Err(QueryError::at(
+            field,
+            format!("{err_msg} (got {})", value_kind(value)),
+        )),
     }
 }
 
 fn parse_opt_enum<T: FromStr>(
     raw: &Map<String, Value>,
-    field: &str,
+    field: &'static str,
     default: T,
     supported: &str,
-) -> Result<T, String> {
+) -> Result<T, QueryError> {
     match raw.get(field) {
         None | Some(Value::Null) => Ok(default),
-        Some(Value::String(s)) => s.parse::<T>().map_err(|_| {
-            example_err(&format!(
-                "Invalid {field} '{}' (supported: {supported})",
-                s.trim().to_ascii_lowercase()
-            ))
+        Some(value) => value.as_str().and_then(|s| s.parse().ok()).ok_or_else(|| {
+            QueryError::at(
+                field,
+                example_err(&format!(
+                    "Invalid {field} (supported: {supported}). Got {}.",
+                    value_kind(value)
+                )),
+            )
         }),
-        Some(_) => Err(example_err(&format!(
-            "Invalid {field} (supported: {supported})"
-        ))),
     }
 }
 
@@ -173,41 +207,74 @@ pub const QUERY_KEYS: &[&str] = &[
 
 const QUERY_FOLDED_HINTS: &[(&str, &str)] = &[("caseinsensitive", "case_sensitive")];
 
+#[cfg(test)]
 pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, String> {
+    parse_query(raw).map_err(|error| error.message)
+}
+
+pub(crate) fn parse_indexed_query(
+    index: usize,
+    raw: &Map<String, Value>,
+) -> Result<SearchQuery, (String, String)> {
+    parse_query(raw).map_err(|error| {
+        // Invalid requests must not echo the pattern or path in their query headers.
+        let location = match error.field {
+            Some(key) => format!("queries[{index}].{key}"),
+            None => format!("queries[{index}]"),
+        };
+        (
+            format!("## Query {} ({location})", index + 1),
+            error.message,
+        )
+    })
+}
+
+fn parse_query(raw: &Map<String, Value>) -> Result<SearchQuery, QueryError> {
     if raw.contains_key("cwd") {
-        return Err("Move 'cwd' to the top-level batch_search arguments beside 'queries'.".into());
+        return Err(QueryError::at(
+            "cwd",
+            "Move 'cwd' to the top-level batch_search arguments beside 'queries'.",
+        ));
     }
     let unknown = collect_unknown_key_errors(raw, QUERY_KEYS, &[], QUERY_FOLDED_HINTS, "");
     if !unknown.is_empty() {
-        return Err(example_err(&unknown.join("; ")));
+        return Err(QueryError::general(example_err(&unknown.join("; "))));
     }
 
     let pattern = match raw.get("pattern") {
         Some(Value::String(s)) if !s.is_empty() => s.clone(),
-        _ => return Err(example_err("Query 'pattern' must be a non-empty string")),
+        _ => {
+            return Err(QueryError::at(
+                "pattern",
+                example_err("Query 'pattern' must be a non-empty string"),
+            ));
+        }
     };
 
+    let type_error = |message: &str| QueryError::at("type", example_err(message));
     let query_type = match raw.get("type") {
         Some(Value::String(s)) => match s.parse::<SearchQueryType>() {
             Ok(query_type) => query_type,
             Err(()) if s.parse::<OutputMode>().is_ok() => {
-                return Err(example_err(&format!(
-                    "The type field selects a search operation. Set output_mode to '{s}' and choose a search type such as 'text' or 'regex'."
+                return Err(type_error(&format!(
+                    "The type field selects a search operation. Set output_mode to '{}' and choose a search type such as 'text' or 'regex'.",
+                    s.trim().to_ascii_lowercase()
                 )));
             }
             Err(()) => {
-                return Err(example_err(&format!(
-                    "Unsupported query type '{s}'. Supported types are text, regex, glob, git, fuzzy, symbol and ast."
-                )));
+                return Err(type_error(
+                    "Unsupported query type. Supported types are text, regex, glob, git, fuzzy, symbol and ast.",
+                ));
             }
         },
         Some(other) => {
-            return Err(example_err(&format!(
-                "Unsupported query type {other}. Set type to a supported search operation."
+            return Err(type_error(&format!(
+                "Query 'type' must be a string (got {}). Set type to a supported search operation.",
+                value_kind(other)
             )));
         }
         None => {
-            return Err(example_err(
+            return Err(type_error(
                 "Set type to a search operation such as 'text', 'regex' or 'glob'. Use output_mode to select the result format.",
             ));
         }
@@ -219,10 +286,16 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
             .as_deref()
             .is_none_or(|name| name.trim().is_empty())
         {
-            return Err("ast requires an explicit language (for example, ts or rs). See the batch_search schema for available languages.".into());
+            return Err(QueryError::at(
+                "language",
+                "ast requires an explicit language (for example, ts or rs). See the batch_search schema for available languages.",
+            ));
         }
     } else if language.is_some() {
-        return Err("language is only supported for type: \"ast\"".into());
+        return Err(QueryError::at(
+            "language",
+            "language is only supported for type: \"ast\"",
+        ));
     }
     if matches!(
         query_type,
@@ -231,7 +304,8 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         // Ranked JSON queries reject explicit defaults before parsing field values.
         check_param_support(query_type, |(name, _)| {
             raw.get(name).is_some_and(|value| !value.is_null())
-        })?;
+        })
+        .map_err(QueryError::general)?;
     }
 
     let output_mode: OutputMode = parse_opt_enum(
@@ -257,29 +331,29 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         None => (RequestedEncoding::Auto, None),
         Some(s) => {
             let normalized = normalize_requested_encoding(&s).ok_or_else(|| {
-                format!(
-                    "Unsupported encoding '{s}' (supported: auto, utf-8, utf-16le, utf-16be, gb18030, gbk)"
-                )
+                QueryError::at("encoding", "Unsupported encoding (supported: auto, utf-8, utf-16le, utf-16be, gb18030, gbk)")
             })?;
             (normalized, Some(s.trim().to_ascii_lowercase()))
         }
     };
 
-    let max_depth = parse_strict_optional_usize(raw.get("max_depth"), "max_depth")?;
+    let number = |key: &'static str| {
+        parse_strict_optional_usize(raw.get(key), key)
+            .map_err(|message| QueryError::at(key, message))
+    };
+    let max_depth = number("max_depth")?;
 
     let default_case_sensitive = query_type != SearchQueryType::Glob;
     let case_sensitive_explicit = matches!(raw.get("case_sensitive"), Some(Value::Bool(_)));
 
-    let context_lines =
-        parse_strict_optional_usize(raw.get("context_lines"), "context_lines")?.unwrap_or(0);
-    let raw_max_results = parse_strict_optional_usize(raw.get("max_results"), "max_results")?;
+    let context_lines = number("context_lines")?.unwrap_or(0);
+    let raw_max_results = number("max_results")?;
     let max_results_explicit = raw_max_results.is_some();
     let max_results = raw_max_results.unwrap_or(match query_type {
         SearchQueryType::Fuzzy => DEFAULT_FUZZY_MAX_RESULTS,
         _ => DEFAULT_MAX_RESULTS,
     });
-    let max_line_chars = parse_strict_optional_usize(raw.get("max_line_chars"), "max_line_chars")?
-        .unwrap_or(DEFAULT_MAX_LINE_CHARS);
+    let max_line_chars = number("max_line_chars")?.unwrap_or(DEFAULT_MAX_LINE_CHARS);
 
     validate_and_normalize_query(SearchQuery {
         query_type,
@@ -312,6 +386,7 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         kind,
         max_depth,
     })
+    .map_err(QueryError::general)
 }
 
 #[cfg(test)]

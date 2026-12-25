@@ -4,7 +4,9 @@ pub mod json;
 pub(crate) mod paging;
 pub mod types;
 
-pub use json::{format_query_header, parse_batch_queries, parse_single_query};
+#[cfg(test)]
+pub use json::parse_single_query;
+pub(crate) use json::{format_query_header, parse_batch_queries, parse_indexed_query};
 #[cfg(test)]
 pub(crate) use types::BatchSearchRequest;
 pub use types::{

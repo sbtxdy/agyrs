@@ -2,7 +2,7 @@ use agyrs_core::ToolOutput;
 use agyrs_core::args::{
     ArrayParseError, CorruptedItem, HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors,
     format_corrupted_array_error, format_unknown_keys_error, parse_maybe_json_array,
-    parse_strict_optional_bool,
+    parse_strict_optional_bool, value_kind,
 };
 use agyrs_core::encoding::{RequestedEncoding, normalize_requested_encoding};
 use serde_json::{Map, Value, json};
@@ -104,7 +104,12 @@ fn number(obj: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> 
             .as_u64()
             .and_then(|n| usize::try_from(n).ok())
             .map(Some)
-            .ok_or_else(|| format!("{key} must be a non-negative integer")),
+            .ok_or_else(|| {
+                format!(
+                    "{key} must be a non-negative integer (got {})",
+                    value_kind(value)
+                )
+            }),
     }
 }
 
@@ -469,6 +474,28 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn invalid_slice_number_identifies_the_input_without_echoing_values() {
+        let err = parse_read_slices_from_json(&json!({
+            "toolSummary":"PRIVATE_SUMMARY",
+            "slices":[
+                {"path":"a.rs", "start_line":null},
+                {"path":"b.rs", "symbols":["f", "g"]},
+                {"path":"c.rs", "start_line":{"token":"PRIVATE_LINE"}}
+            ]
+        }))
+        .unwrap_err();
+        assert!(
+            err.is_error
+                && err
+                    .text
+                    .contains("slices[2]: start_line must be a non-negative integer (got object)"),
+            "{}",
+            err.text
+        );
+        assert!(!err.text.contains("PRIVATE_"), "{}", err.text);
+    }
 
     #[test]
     fn read_slices_encoding_error_echoes_value_and_lists_supported() {
