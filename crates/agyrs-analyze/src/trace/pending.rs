@@ -1,28 +1,63 @@
 //! Hand off cold caller and dependency parses to this impact scan only.
 use super::{MAX_BYTES, MAX_ENTRIES, MAX_FILE_BYTES, MAX_FILES, family, links};
 use agyrs_core::lang::FileLang;
+use agyrs_core::rev::sha256_hex;
+use agyrs_core::structural::StructuralPattern;
 use agyrs_core::workspace::WorkspaceEngine;
 use agyrs_core::{
-    AstAnalyzer, AstBundle, AstBundleRequest, CallGraphFile, ImportedModule, OutlineSymbol,
+    AstAnalyzer, AstBundle, AstBundleRequest, CallFunction, CallGraphFile, ImportedModule,
+    JsCallSite, JsModuleNames, JsPreview, NoiseSpan, OutlineSymbol, SkeletonMode, SymbolRangeKind,
+    SyntaxCheckReport,
 };
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
 struct Syntax {
-    source: Box<str>,
-    graph: CallGraphFile,
+    digest: String,
+    source_bytes: usize,
+    functions: Vec<CallFunction>,
+    partial: bool,
     imports: Vec<ImportedModule>,
 }
 
+// Cumulative per request, independent of trace's own admission order. Keep a
+// slot even for in-flight, discarded or consumed results. No refunds on take.
 #[derive(Default)]
 struct Pending {
-    files: HashMap<PathBuf, Syntax>,
-    reserved: usize,
-    bytes: usize,
+    files: HashMap<PathBuf, Option<Box<Syntax>>>,
+    source_bytes: usize,
     entries: usize,
+}
+
+impl Pending {
+    fn reserve(&mut self, path: PathBuf, bytes: usize) -> bool {
+        if self.files.len() >= MAX_FILES
+            || bytes > MAX_BYTES - self.source_bytes
+            || self.entries >= MAX_ENTRIES
+        {
+            return false;
+        }
+        let Entry::Vacant(slot) = self.files.entry(path) else {
+            return false;
+        };
+        slot.insert(None);
+        self.source_bytes += bytes;
+        true
+    }
+
+    // The tree must be walked before its size is known. Charge completed
+    // traversals under the same lock before copying any imports.
+    fn charge_entries(&mut self, count: usize) -> bool {
+        if count > MAX_ENTRIES - self.entries {
+            self.entries = MAX_ENTRIES;
+            return false;
+        }
+        self.entries += count;
+        true
+    }
 }
 
 pub(crate) struct ImpactAnalyzer<'a> {
@@ -32,7 +67,7 @@ pub(crate) struct ImpactAnalyzer<'a> {
     root: &'a Path,
     deadline: Instant,
     request: &'a tokio::sync::oneshot::Sender<()>,
-    pending: OnceLock<Option<Mutex<Pending>>>,
+    pending: OnceLock<Option<PendingCalls>>,
 }
 
 impl<'a> ImpactAnalyzer<'a> {
@@ -58,7 +93,7 @@ impl<'a> ImpactAnalyzer<'a> {
 
     // Text ranking only borrows an existing repo. Wait until a real bundle
     // miss, after the caller scan has registered the root, to probe once.
-    fn cold(&self) -> Option<Mutex<Pending>> {
+    fn cold(&self) -> Option<PendingCalls> {
         let repo = self.engine.get_tracked_repo(self.root)?;
         if repo.root() != self.root
             || repo
@@ -68,8 +103,48 @@ impl<'a> ImpactAnalyzer<'a> {
         {
             return None;
         }
-        Some(Mutex::default())
+        Some(PendingCalls::default())
     }
+
+    fn active(&self) -> bool {
+        !self.request.is_closed() && Instant::now() < self.deadline
+    }
+
+    pub(crate) fn pending(&self) -> Option<&PendingCalls> {
+        self.pending.get()?.as_ref()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PendingCalls {
+    state: Mutex<Pending>,
+}
+
+impl PendingCalls {
+    // Trace supplies its full digest after checking the live file and caches.
+    // A bundle may have seen normalized line endings or an older version.
+    pub(super) fn take(
+        &self,
+        path: &Path,
+        source_bytes: usize,
+        digest: &str,
+    ) -> Option<(Vec<CallFunction>, bool, Vec<ImportedModule>)> {
+        let syntax = self.state.lock().files.get_mut(path)?.take()?;
+        if syntax.source_bytes != source_bytes || syntax.digest != digest {
+            return None;
+        }
+        Some((syntax.functions, syntax.partial, syntax.imports))
+    }
+}
+
+// Only analyze_bundle is intercepted. Forward even methods with defaults:
+// providers can override them independently (including the two cache ABIs).
+macro_rules! forward {
+    ($(fn $name:ident $(<$lt:lifetime>)? ($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        $(fn $name $(<$lt>)? (&self, $($arg: $ty),*) -> $ret {
+            self.inner.$name($($arg),*)
+        })*
+    };
 }
 
 impl AstAnalyzer for ImpactAnalyzer<'_> {
@@ -77,103 +152,179 @@ impl AstAnalyzer for ImpactAnalyzer<'_> {
         if !req.imports
             || source.len() > MAX_FILE_BYTES as usize
             || family(path) != Some(self.language)
-            || self.request.is_closed()
-            || Instant::now() >= self.deadline
+            || !path.starts_with(self.root)
+            || !self.active()
         {
             return self.inner.analyze_bundle(path, source, req);
         }
         let Some(pending) = self.pending.get_or_init(|| self.cold()) else {
             return self.inner.analyze_bundle(path, source, req);
         };
-        // Reserve only when a tree exists, just before the optional traversal.
-        // The trace scan still admits files independently in its own order.
         let reserve = || {
-            let mut state = pending.lock();
-            if self.request.is_closed()
-                || Instant::now() >= self.deadline
-                || state.reserved >= MAX_FILES
-                || state.bytes + source.len() > MAX_BYTES
-                || state.entries >= MAX_ENTRIES
-                || state.files.contains_key(path)
-            {
-                return false;
-            }
-            state.reserved += 1;
-            state.bytes += source.len();
-            true
+            let key = path.to_owned();
+            let mut state = pending.state.lock();
+            self.active() && state.reserve(key, source.len())
         };
         let (bundle, graph) = self
             .inner
             .analyze_bundle_with_calls(path, source, req, &reserve);
-        if let Some(graph) = graph
-            && !self.request.is_closed()
-            && Instant::now() < self.deadline
+        let Some(graph) = graph else {
+            return bundle;
+        };
+        let entries = graph.module_calls.len()
+            + bundle.imports.len()
+            + graph
+                .functions
+                .iter()
+                .map(|f| 1 + f.calls.len())
+                .sum::<usize>();
+        if !self.active() || !pending.state.lock().charge_entries(entries) {
+            return bundle;
+        }
+        // Only named callers enter trace. Release unused allocation capacity
+        // while the graph waits for the rest of the workspace to be scanned.
+        drop(graph.module_calls);
+        let mut functions = graph.functions;
+        functions.shrink_to_fit();
+        for function in &mut functions {
+            function.calls.shrink_to_fit();
+        }
+        let syntax = Box::new(Syntax {
+            digest: sha256_hex(source.as_bytes()),
+            source_bytes: source.len(),
+            functions,
+            partial: graph.partial,
+            imports: bundle.imports.clone(),
+        });
+        if self.active()
+            && let Some(slot @ None) = pending.state.lock().files.get_mut(path)
         {
-            let entries = graph.module_calls.len()
-                + graph
-                    .functions
-                    .iter()
-                    .map(|f| 1 + f.calls.len())
-                    .sum::<usize>();
-            let syntax = Syntax {
-                source: source.into(),
-                graph,
-                imports: bundle.imports.clone(),
-            };
-            let mut state = pending.lock();
-            state.entries += entries;
-            if state.entries <= MAX_ENTRIES {
-                state.files.insert(path.to_owned(), syntax);
-            }
+            *slot = Some(syntax);
         }
         bundle
     }
 
-    fn extract_calls_and_imports(
-        &self,
-        path: &Path,
-        source: &str,
-    ) -> Option<(CallGraphFile, Vec<ImportedModule>)> {
-        // Trace has checked the live file and both of its own caches. The bundle
-        // may have used normalized line endings or an earlier file version.
-        let syntax = self
-            .pending
-            .get()
-            .and_then(Option::as_ref)
-            .and_then(|pending| pending.lock().files.remove(path));
-        if let Some(syntax) = syntax
-            && syntax.source.as_ref() == source
-        {
-            return Some((syntax.graph, syntax.imports));
+    forward! {
+        fn call_graph_abi() -> Option<&'static str>;
+        fn snapshot_abi() -> Option<&'static str>;
+        fn is_supported_path(path: &Path) -> bool;
+        fn extract_symbols(path: &Path, lines: &[&str]) -> Vec<OutlineSymbol>;
+        fn extract_call_graph(path: &Path, source: &str) -> Option<CallGraphFile>;
+        fn js_call_sites(path: &Path, source: &str) -> Option<Vec<JsCallSite>>;
+        fn js_module_names<'a>(path: &Path, source: &'a str) -> Option<JsModuleNames<'a>>;
+        fn js_preview<'a>(path: &Path, source: &'a str, with_calls: bool) -> Option<JsPreview<'a>>;
+        fn extract_calls_and_imports(path: &Path, source: &str)
+            -> Option<(CallGraphFile, Vec<ImportedModule>)>;
+        fn compile_ast(language: &str, pattern: &str) -> Result<Box<dyn StructuralPattern>, String>;
+        fn extract_symbols_from_str(path: &Path, source: &str) -> Vec<OutlineSymbol>;
+        fn extract_symbols_with_lines(path: &Path, source: &str, lines: &[&str]) -> Vec<OutlineSymbol>;
+        fn resolve_symbol_range(name: &str, symbols: &[OutlineSymbol], path: &Path, source: &str)
+            -> Result<(usize, usize), String>;
+        fn resolve_symbol_delete_range(name: &str, symbols: &[OutlineSymbol], path: &Path, source: &str)
+            -> Result<(usize, usize), String>;
+        fn resolve_symbol_edit_range(name: &str, symbols: &[OutlineSymbol], path: &Path, source: &str,
+            kind: SymbolRangeKind) -> Result<(usize, usize), String>;
+        fn js_module_call_exclusions(path: &Path, source: &str) -> Vec<(usize, usize)>;
+        fn has_js_test_entrypoint(path: &Path, source: &str) -> bool;
+        fn check_syntax(path: &Path, source: &str) -> SyntaxCheckReport;
+        fn extract_noise_spans(path: &Path, source: &str) -> Vec<NoiseSpan>;
+        fn extract_imports(path: &Path, source: &str) -> Vec<ImportedModule>;
+        fn analyze_bundle_with_calls(path: &Path, source: &str, req: AstBundleRequest,
+            reserve: &dyn Fn() -> bool) -> (AstBundle, Option<CallGraphFile>);
+        fn render_file_skeleton(path: &Path, source: &str, symbols: &[OutlineSymbol],
+            exported_only: bool, mode: SkeletonMode) -> Option<String>;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TempDirGuard;
+    use agyrs_outline::TreeSitterAstAnalyzer;
+    use std::time::Duration;
+
+    #[test]
+    fn impact_hands_off_only_identical_bundle_inputs_once() {
+        let ws = TempDirGuard::new("impact-bundle");
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(ws.path());
+        let root = repo.root();
+        let path = root.join("src/lib.rs");
+        let provider = TreeSitterAstAnalyzer;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let shared = ImpactAnalyzer::for_target(
+            &provider,
+            Some(&engine),
+            root,
+            &path,
+            Instant::now() + Duration::from_secs(5),
+            &tx,
+        )
+        .unwrap();
+        let source = "use crate::api::run;\nfn main() { run(); }\n";
+        let req = AstBundleRequest {
+            symbols: true,
+            noise_spans: true,
+            imports: true,
+        };
+        assert_eq!(shared.snapshot_abi(), provider.snapshot_abi());
+        assert_eq!(shared.call_graph_abi(), provider.call_graph_abi());
+        assert!(shared.check_syntax(&path, source).supported);
+        let outside = root.with_file_name("other.rs");
+        shared.analyze_bundle(&outside, source, req);
+        assert!(shared.pending().is_none());
+        let bundle = shared.analyze_bundle(&path, source, req);
+        let pending = shared.pending().unwrap();
+        let (expected, imports) = provider.extract_calls_and_imports(&path, source).unwrap();
+        let digest = sha256_hex(source.as_bytes());
+        let len = source.len();
+        assert!(pending.take(&outside, len, &digest).is_none());
+        let (functions, partial, saved) = pending.take(&path, len, &digest).unwrap();
+        assert_eq!(functions[0].calls, expected.functions[0].calls);
+        assert_eq!(partial, expected.partial);
+        assert_eq!(bundle.imports, imports);
+        assert_eq!(saved, imports);
+        assert!(pending.take(&path, len, &digest).is_none());
+
+        // Isolate both checks, including a matching 12-character revision.
+        let mut wrong = sha256_hex(b"other");
+        wrong.replace_range(..12, &digest[..12]);
+        let crlf = source.replace('\n', "\r\n");
+        for (name, bytes, hash) in [
+            ("length.rs", len + 1, digest.clone()),
+            ("hash.rs", len, wrong),
+            ("lines.rs", crlf.len(), sha256_hex(crlf.as_bytes())),
+        ] {
+            let file = root.join(name);
+            shared.analyze_bundle(&file, source, req);
+            assert!(pending.take(&file, bytes, &hash).is_none());
         }
-        self.inner.extract_calls_and_imports(path, source)
+        let file = root.join("changed.rs");
+        shared.analyze_bundle(&file, source, req);
+        let changed = source.replace("run", "new");
+        let (_, parsed) =
+            super::super::parse_file(&provider, None, &file, "", &changed, None, Some(pending))
+                .unwrap();
+        assert_eq!(parsed.functions[0].calls[0].name, "new");
+        assert!(pending.take(&file, len, &digest).is_none());
+        let bom = format!("\u{feff}{source}");
+        let (_, graph) = shared.analyze_bundle_with_calls(&path, &bom, req, &|| true);
+        assert!(graph.is_none());
+        drop(rx);
+        let file = root.join("cancelled.rs");
+        assert_eq!(shared.analyze_bundle(&file, source, req).imports, imports);
+        assert!(pending.take(&file, len, &digest).is_none());
     }
 
-    fn call_graph_abi(&self) -> Option<&'static str> {
-        self.inner.call_graph_abi()
-    }
-
-    fn is_supported_path(&self, path: &Path) -> bool {
-        self.inner.is_supported_path(path)
-    }
-
-    fn extract_symbols(&self, path: &Path, lines: &[&str]) -> Vec<OutlineSymbol> {
-        self.inner.extract_symbols(path, lines)
-    }
-
-    fn extract_imports(&self, path: &Path, source: &str) -> Vec<ImportedModule> {
-        self.inner.extract_imports(path, source)
-    }
-
-    fn extract_call_graph(&self, path: &Path, source: &str) -> Option<CallGraphFile> {
-        self.inner.extract_call_graph(path, source)
-    }
-
-    fn js_module_call_exclusions(&self, path: &Path, source: &str) -> Vec<(usize, usize)> {
-        self.inner.js_module_call_exclusions(path, source)
-    }
-
-    fn has_js_test_entrypoint(&self, path: &Path, source: &str) -> bool {
-        self.inner.has_js_test_entrypoint(path, source)
+    #[test]
+    fn reservations_are_cumulative_and_exclude_in_flight_duplicates() {
+        let mut pending = Pending::default();
+        assert!(pending.reserve("a.rs".into(), 1));
+        assert!(!pending.reserve("a.rs".into(), 1));
+        assert!(pending.reserve("b.rs".into(), MAX_BYTES - 1));
+        assert!(!pending.reserve("c.rs".into(), 1));
+        assert!(pending.charge_entries(MAX_ENTRIES - 1));
+        assert!(!pending.charge_entries(2));
+        assert!(!pending.reserve("d.rs".into(), 0));
     }
 }

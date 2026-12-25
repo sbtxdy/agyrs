@@ -24,6 +24,7 @@ pub(crate) enum Target<'a> {
         path: &'a str,
         name: &'a str,
         line: usize,
+        pending: Option<&'a crate::trace::PendingCalls>,
     },
     Paths(&'a [String]),
 }
@@ -37,10 +38,10 @@ pub(crate) fn candidates(
     cancelled: impl Fn() -> bool,
     coverage: &mut Coverage,
 ) -> Vec<String> {
-    let path = match target {
-        Target::Symbol { path, .. } => Some(path),
-        Target::Paths([path]) => Some(path.as_str()),
-        Target::Paths(_) => None,
+    let (path, pending) = match target {
+        Target::Symbol { path, pending, .. } => (Some(path), pending),
+        Target::Paths([path]) => (Some(path.as_str()), None),
+        Target::Paths(_) => (None, None),
     };
     let start = path.map(|rel| root.join(rel));
     let start_path = start.as_deref().filter(|path| family(path).is_some());
@@ -51,13 +52,14 @@ pub(crate) fn candidates(
         start_path,
         ..Default::default()
     };
-    let scan = Scan::prepare(
+    let scan = Scan::prepare_with_pending(
         &[root.to_owned()],
         analyzer,
         engine,
         options,
         deadline,
         &cancelled,
+        pending,
     );
     if scan.as_ref().is_ok_and(|scan| scan.no_call_data) {
         return Vec::new();
@@ -236,9 +238,9 @@ fn search(
         let def = &function.definition;
         let rel = graph.sources[function.file].display.as_str();
         let selected = match target {
-            Target::Symbol { path, name, line } => {
-                rel == path && def.line == line && def.name == name
-            }
+            Target::Symbol {
+                path, name, line, ..
+            } => rel == path && def.line == line && def.name == name,
             Target::Paths(paths) => paths.iter().any(|path| is_posix_path_in_dir(rel, path)),
         };
         if selected && !def.in_test && !test_files[function.file] {

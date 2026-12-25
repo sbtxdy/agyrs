@@ -3,7 +3,7 @@ mod links;
 mod pending;
 mod scan;
 
-pub(crate) use pending::ImpactAnalyzer;
+pub(crate) use pending::{ImpactAnalyzer, PendingCalls};
 
 pub use scan::{Forward, Scan, ScanOptions, Timings};
 
@@ -416,6 +416,7 @@ fn parse_file(
     key: &str,
     source: &str,
     indexed: Option<&Arc<str>>,
+    pending: Option<&PendingCalls>,
 ) -> Option<(String, Arc<ParsedFile>)> {
     let calls = cache.map(|cache| &cache.graph.calls);
     if let (Some(calls), Some(text)) = (calls, indexed)
@@ -433,7 +434,9 @@ fn parse_file(
         return Some((revision, hit));
     }
     let disk = cache.and_then(|cache| cache.disk.as_ref());
-    let saved = disk.and_then(|session| session.take(key, &digest));
+    let saved = disk
+        .and_then(|session| session.take(key, &digest))
+        .or_else(|| pending?.take(path, source.len(), &digest));
     let (functions, partial, imports) = match saved {
         Some(record) => record,
         None => {

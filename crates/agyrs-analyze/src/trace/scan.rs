@@ -231,7 +231,7 @@ impl Inputs<'_> {
         let cx = &self.contexts[input.root];
         let bound = input
             .read(cx, false)
-            .and_then(|data| input.parse(cx, self.analyzer, data, compact))
+            .and_then(|data| input.parse(cx, self.analyzer, data, compact, None))
             .filter(|bound| {
                 bound.revision == source.revision && bound.parsed.functions.len() == syntax.len()
             })
@@ -435,6 +435,7 @@ impl Input {
         analyzer: &dyn AstAnalyzer,
         loaded: Loaded,
         declarations_only: bool,
+        pending: Option<&super::PendingCalls>,
     ) -> Option<BoundFile> {
         let (source, indexed, version) = match loaded {
             Loaded::Ready(file, _) => return Some(file),
@@ -448,7 +449,7 @@ impl Input {
         let cache = cx.cache.as_ref();
         let indexed = indexed.then_some(&source);
         let (revision, parsed) =
-            super::parse_file(analyzer, cache, &self.path, &key, &source, indexed)?;
+            super::parse_file(analyzer, cache, &self.path, &key, &source, indexed, pending)?;
         let lines: Vec<_> = source.lines().collect();
         let mut bindings =
             Bindings::collect(&self.relative, &lines, &parsed.imports, Some(&cx.resolver));
@@ -533,6 +534,18 @@ impl<'a> Scan<'a> {
         options: ScanOptions<'_>,
         deadline: Instant,
         cancelled: &'a dyn Fn() -> bool,
+    ) -> Result<Self, String> {
+        Self::prepare_with_pending(roots, analyzer, engine, options, deadline, cancelled, None)
+    }
+
+    pub(crate) fn prepare_with_pending(
+        roots: &[PathBuf],
+        analyzer: &'a dyn AstAnalyzer,
+        engine: Option<&WorkspaceEngine>,
+        options: ScanOptions<'_>,
+        deadline: Instant,
+        cancelled: &'a dyn Fn() -> bool,
+        pending: Option<&super::PendingCalls>,
     ) -> Result<Self, String> {
         let check = || check_budget(deadline, cancelled);
         for path in options.start_path.into_iter().chain(options.target_path) {
@@ -695,7 +708,13 @@ impl<'a> Scan<'a> {
                 if Instant::now() >= deadline {
                     return None;
                 }
-                file.parse(&inputs.contexts[file.root], analyzer, item?, compact(file))
+                file.parse(
+                    &inputs.contexts[file.root],
+                    analyzer,
+                    item?,
+                    compact(file),
+                    pending,
+                )
             };
             let parsed: Vec<_> = if loaded.len() >= 8 {
                 loaded.into_par_iter().enumerate().map(parse).collect()
