@@ -31,7 +31,7 @@ const etaCheck = `
     ${etaFixture.oracle}
   }
   check(path => ({ './api': api, './view': view })[path])
-  for (const minutes of [0, 1.5, 7, 61]) {
+  for (const minutes of [0, 0.125, 1.5, 7, 61]) {
     assert.deepEqual(api(minutes), { etaSeconds: minutes * 60 })
     assert.equal(view({ etaSeconds: minutes * 60 }), minutes + ' min')
   }

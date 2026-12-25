@@ -264,6 +264,8 @@ pub(super) struct Owners {
     pub blocks: Vec<usize>,
     pub old: Vec<(LineRange, usize)>,
     pub new: Vec<(LineRange, usize)>,
+    /// A pure deletion occupies the gap before this one-based line in the proposed text.
+    pub deleted_before: Vec<(usize, usize)>,
 }
 
 fn update(
@@ -332,8 +334,12 @@ fn update(
             ));
         }
         previous = Some((pos, block));
+        let added = change.len() - removed;
+        let start = output.len() + (pos - cursor) + 1;
+        if added == 0 {
+            owners.deleted_before.push((start, block));
+        }
         if sections.len() > 1 {
-            let added = change.len() - removed;
             if removed > 0 {
                 owners.old.push((
                     LineRange {
@@ -344,7 +350,6 @@ fn update(
                 ));
             }
             if added > 0 {
-                let start = output.len() + pos - cursor + 1;
                 owners.new.push((
                     LineRange {
                         start,

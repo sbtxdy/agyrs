@@ -520,26 +520,26 @@ pub(crate) fn is_js_class_expr(node: Node<'_>) -> bool {
 }
 
 pub(super) fn collect_js_pattern_idents(node: Node<'_>, ctx: &TsCtx<'_>, out: &mut Vec<String>) {
+    visit_pattern(node, &mut |n| out.extend(ctx.clean_text(n)));
+}
+
+pub(super) fn visit_pattern(node: Node<'_>, visit: &mut impl FnMut(Node<'_>)) {
     match node.kind() {
-        "identifier" | "shorthand_property_identifier_pattern" => {
-            if let Some(name) = ctx.clean_text(node) {
-                out.push(name);
-            }
-        }
+        "identifier" | "shorthand_property_identifier_pattern" => visit(node),
         "pair_pattern" => {
             if let Some(val) = node.child_by_field_name("value") {
-                collect_js_pattern_idents(val, ctx, out);
+                visit_pattern(val, visit);
             }
         }
         "assignment_pattern" | "object_assignment_pattern" => {
             if let Some(left) = node.child_by_field_name("left") {
-                collect_js_pattern_idents(left, ctx, out);
+                visit_pattern(left, visit);
             }
         }
         "object_pattern" | "array_pattern" | "rest_pattern" => {
             let mut c = node.walk();
             for ch in node.named_children(&mut c) {
-                collect_js_pattern_idents(ch, ctx, out);
+                visit_pattern(ch, visit);
             }
         }
         _ => {}
@@ -759,24 +759,24 @@ fn simple_argument_count(node: Node<'_>) -> Option<usize> {
     Some(count)
 }
 
-pub(crate) fn call_sites(
-    path: &Path,
-    source: &str,
+pub(super) fn call_sites<'a>(
+    root: Node<'_>,
+    source: &'a str,
     limit: usize,
     extract: impl Fn(Node<'_>) -> Option<agyrs_core::CallSite>,
-) -> Option<Vec<agyrs_core::JsCallSite>> {
-    let tree = js_tree(path, source)?;
-    let root = tree.root_node();
-    if root.has_error() {
-        return None;
-    }
+) -> Option<Vec<agyrs_core::JsCallSpan<'a>>> {
     let ctx = TsCtx::new(source, root.end_position().row + 1);
     let mut sites = Vec::new();
     let bindings = module_bindings(root, &ctx, |node| {
         if matches!(node.kind(), "call_expression" | "new_expression")
             && let Some(site) = extract(node)
         {
-            sites.push((site, simple_argument_count(node)));
+            sites.push(agyrs_core::JsCallSpan {
+                site,
+                end_line: super::extract::node_line_span(node, usize::MAX).1,
+                arguments: simple_argument_count(node),
+                instance_binding: None,
+            });
             if sites.len() > limit {
                 return WalkControl::Stop;
             }
@@ -787,7 +787,8 @@ pub(crate) fn call_sites(
         return None;
     }
     let mut is_local = shadow_lookup(bindings.shadows);
-    sites.retain(|(site, _)| {
+    sites.retain(|call| {
+        let site = &call.site;
         // In a chained call such as other.group.greet(), greet isn't a binding.
         if site.dispatch == agyrs_core::CallDispatch::Dynamic && site.receiver.is_none() {
             return true;

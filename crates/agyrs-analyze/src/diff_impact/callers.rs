@@ -1,20 +1,20 @@
 //! Concurrent cross-file caller scan and AST noise filtering for `diff_impact`.
 
 mod ranking;
+mod special;
 
 pub(crate) use self::ranking::{CallerHit, CallerReport};
 use self::ranking::{Candidate, FileHits};
 use super::caller_locals::RustLocals;
 use super::callers_ctor::{
     SecondaryScanInput, file_may_have_secondary_ctor_caller, is_js_ts_lang,
-    is_target_lang_compatible, scan_secondary_ctor_callers, target_regex_pattern,
+    scan_secondary_ctor_callers, target_regex_pattern,
 };
 use super::callers_filter::{
     MethodDeclarations, Occurrence, PowerShellTargets, collect_rust_inline_test_ranges,
-    expand_one_hop_barrels, is_def_exclusion, is_python_class_def_at, is_resolver_manifest_path,
-    line_in_ranges,
+    expand_one_hop_barrels, is_def_exclusion, is_resolver_manifest_path, line_in_ranges,
 };
-use crate::dep_graph::bindings::origins::{ImportClue, Origins};
+use crate::dep_graph::bindings::origins::{self, ImportClue, Origins};
 use crate::dep_graph::resolve::ImportResolver;
 use crate::identity::{Bindings, SiteKind};
 pub(super) use crate::symbol_query::{is_ident_char, is_valid_ident_chars};
@@ -627,7 +627,9 @@ pub(super) fn scan(
                     )
                     .map(FileHits::powershell);
             }
-            let has_primary = combined_re.is_match(&raw_content);
+            let has_primary = combined_re.is_match(&raw_content)
+                || (!special_targets.is_empty()
+                    && special::may_use_alias(file_lang, &raw_content, targets));
             let has_secondary = !special_targets.is_empty()
                 && file_may_have_secondary_ctor_caller(
                     &raw_content,
@@ -683,6 +685,7 @@ pub(super) fn scan(
             }
 
             let lines: Vec<&str> = normalized.split('\n').collect();
+            let rebound = origins::rebound_python_names(file_lang, &lines, &imports_arc);
             let mut origins = evidence_for
                 .zip(fp)
                 .map(|(target, fp)| Origins::new(target, fp));
@@ -715,25 +718,7 @@ pub(super) fn scan(
             } else {
                 Vec::new()
             };
-            let aliases: Vec<_> = bindings
-                .aliases()
-                .filter(|(_, name)| bare_index.contains_key(*name))
-                .map(|(local, _)| {
-                    let escaped = regex::escape(local);
-                    if js && local.contains('$') {
-                        // A dollar-prefixed or suffixed alias may have no regex
-                        // word boundary. The token scan below checks the full name.
-                        escaped
-                    } else {
-                        format!(r"\b{escaped}\b")
-                    }
-                })
-                .collect();
-            let alias_re = if aliases.is_empty() {
-                None
-            } else {
-                Regex::new(&aliases.join("|")).ok()
-            };
+            let alias_re = special::alias_pattern(&bindings, &bare_index, js);
             // Only local closures need an extra call graph. The outline already
             // includes method name positions, even for signatures without bodies.
             let rust = file_lang == Some(FileLang::Rust);
@@ -792,7 +777,11 @@ pub(super) fn scan(
                     let key = (target_idx, line_num, other_module);
                     if let Some(&index) = seen_hits.get(&key) {
                         let previous: &mut Candidate = &mut file_hits[index];
-                        previous.prefer(kind, import);
+                        previous.prefer(
+                            kind,
+                            import,
+                            !rebound.is_empty() && bindings.lines.contains(&line_num),
+                        );
                         return;
                     }
                     seen_hits.insert(key, file_hits.len());
@@ -812,6 +801,20 @@ pub(super) fn scan(
             };
 
             if has_primary {
+                let class_aliases = special::constructor_aliases(
+                    file_lang,
+                    targets,
+                    &special_targets,
+                    &bindings,
+                    &effective_source_paths,
+                );
+                let constructors = special::ConstructorScan {
+                    language: file_lang,
+                    targets,
+                    patterns: &special_targets,
+                    aliases: &class_aliases,
+                    rebound: &rebound,
+                };
                 let expired = |index: usize| {
                     if index.is_multiple_of(256) && Instant::now() >= deadline {
                         incomplete.store(true, Ordering::Relaxed);
@@ -826,12 +829,18 @@ pub(super) fn scan(
                     let line_num = idx + 1;
                     if (exclude_inline_tests && line_in_ranges(line_num, &inline_test_ranges))
                         || !(combined_re.is_match(line)
+                            || (!class_aliases.is_empty() && line.contains('('))
                             || alias_re.as_ref().is_some_and(|re| re.is_match(line)))
                     {
                         continue;
                     }
                     let line_noise = noise_by_line.get(&line_num);
                     if let Some(ref re) = bare_re {
+                        let columns = if !rebound.is_empty() && bindings.lines.contains(&line_num) {
+                            origins::python_import_columns(line, line_num, &imports_arc)
+                        } else {
+                            Vec::new()
+                        };
                         // Regex word boundaries split JS names such as $link and
                         // #link. Scan complete tokens on these candidate lines only.
                         let (re, aliases) = if js && line.contains(['$', '#']) {
@@ -862,6 +871,9 @@ pub(super) fn scan(
                             let Some(indices) = bare_index.get(name) else {
                                 continue;
                             };
+                            let declaration = columns
+                                .get(columns.partition_point(|range| range.end <= m.start()))
+                                .is_some_and(|range| range.contains(&m.start()));
                             for &target_idx in indices {
                                 let target = &targets[target_idx];
                                 let occurrence = Occurrence {
@@ -878,11 +890,23 @@ pub(super) fn scan(
                                     line,
                                     number: line_num,
                                 };
-                                if let Some(kind) = occurrence.classify(
-                                    m,
-                                    target,
-                                    &effective_source_paths[target_idx],
-                                ) {
+                                let kind = if declaration {
+                                    Some(SiteKind::Reference)
+                                } else {
+                                    occurrence.classify(
+                                        m,
+                                        target,
+                                        &effective_source_paths[target_idx],
+                                    )
+                                };
+                                if let Some(mut kind) = kind {
+                                    if !declaration
+                                        && !rebound.is_empty()
+                                        && origins::call_binding(prefix, m.as_str())
+                                            .is_some_and(|(local, _)| rebound.contains(local))
+                                    {
+                                        kind = SiteKind::Unconfirmed;
+                                    }
                                     let import = origins
                                         .as_ref()
                                         .filter(|_| kind == SiteKind::Direct)
@@ -901,24 +925,10 @@ pub(super) fn scan(
                         }
                     }
 
-                    for &(target_idx, ref re) in &special_targets {
-                        let target = &targets[target_idx];
-                        if !is_target_lang_compatible(&target.match_kind, file_lang) {
-                            continue;
-                        }
-                        for (index, m) in re.find_iter(line).enumerate() {
-                            if index != 0 && expired(index) {
-                                break 'scan_lines;
-                            }
-                            if overlaps_noise(line_noise, m.start(), m.end())
-                                || (matches!(target.match_kind, CallerMatchKind::PythonInit { .. })
-                                    && is_python_class_def_at(line, m.start()))
-                            {
-                                continue;
-                            }
-                            push_hit(target_idx, line_num, line, SiteKind::Direct, None, None);
-                            break;
-                        }
+                    if !constructors.scan_line(line, line_noise, expired, |index, kind| {
+                        push_hit(index, line_num, line, kind, None, None);
+                    }) {
+                        break 'scan_lines;
                     }
                 }
             }
@@ -957,6 +967,10 @@ pub(super) fn scan(
             }
 
             for candidate in &mut file_hits {
+                // Keep the weak priority for rebound calls even when this file imports the target.
+                if !rebound.is_empty() && candidate.hit.kind == SiteKind::Unconfirmed {
+                    continue;
+                }
                 candidate.assign_priority(&bindings, &effective_source_paths[candidate.target]);
             }
 

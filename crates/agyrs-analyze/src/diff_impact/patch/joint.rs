@@ -1,44 +1,17 @@
 //! Attribute static candidates only to changed lines in the final overlay.
+mod js;
+use super::super::caller_targets::CollectedCallerTargets;
 use super::super::callers::{CallerHit, CallerTarget};
 use super::super::diff_parse::LineRange;
-use super::super::symbols::{FileImpactSummary, SymbolChangeKind};
+use super::super::symbols::{FileImpactSummary, SymbolChange, SymbolChangeKind};
 use super::parse::Owners;
 use super::{FileVersionPair, Report};
-use crate::dep_graph::bindings::Reexports;
 use crate::dep_graph::resolve::js_ts::is_ts_source;
-use crate::dep_graph::resolve::{ImportResolver, ResolvedImport};
-use crate::identity::{Bindings, SiteKind};
-use agyrs_core::{AstAnalyzer, CallDispatch};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::identity::SiteKind;
+use std::collections::BTreeSet;
 use std::fmt::Write;
-use std::path::Path;
 
-fn definition<'a>(
-    target: &CallerTarget,
-    summaries: &'a [FileImpactSummary],
-    owners: &[Owners],
-) -> Option<(usize, &'a FileImpactSummary, &'a SymbolChangeKind)> {
-    // A single move has two names. Several declarations with the same
-    // name are ambiguous, even if their caller scan was grouped.
-    let index = summaries.iter().position(|s| {
-        !target.source_paths.is_empty()
-            && target
-                .source_paths
-                .iter()
-                .all(|p| *p == s.old_path || *p == s.new_path)
-    })?;
-    let mut changes = summaries[index].changes.iter().filter(|s| {
-        s.qualified_name == target.display_name
-            && matches!(
-                s.change,
-                SymbolChangeKind::Removed | SymbolChangeKind::SignatureChanged { .. }
-            )
-    });
-    let symbol = changes.next()?;
-    if changes.next().is_some() {
-        return None;
-    }
-    let origin = &owners[index];
+fn definition_owner(symbol: &SymbolChange, origin: &Owners) -> Option<usize> {
     let block = if let [only] = origin.blocks.as_slice() {
         *only
     } else {
@@ -68,7 +41,7 @@ fn definition<'a>(
         }
         first
     };
-    Some((block, &summaries[index], &symbol.change))
+    Some(block)
 }
 
 const MAX_HINTS: usize = 12;
@@ -103,7 +76,8 @@ impl Hints {
 struct Definition<'a> {
     block: usize,
     file: &'a FileImpactSummary,
-    change: &'a SymbolChangeKind,
+    line: usize,
+    removed: bool,
     target: &'a CallerTarget,
     arity: Option<usize>,
 }
@@ -135,10 +109,10 @@ impl Definition<'_> {
             .unwrap_or_default();
         use Priority::{BreakingCall, Matching, Uncertain};
         let forwarded = matches!(link, Link::Forwarded);
-        let (rank, label, detail) = match (link, self.change) {
+        let (rank, label, detail) = match (link, self.removed) {
             (Link::Moved, _) => (BreakingCall, "check moved import", ""),
-            (Link::Direct, SymbolChangeKind::Removed) => (BreakingCall, "removed symbol", ""),
-            (_, SymbolChangeKind::Removed) => (Uncertain, "check removed symbol binding", ""),
+            (Link::Direct, true) => (BreakingCall, "removed symbol", ""),
+            (_, true) => (Uncertain, "check removed symbol binding", ""),
             (Link::Direct | Link::Forwarded, _) => match self.arity.zip(args) {
                 Some((a, b)) if a != b && forwarded => (
                     BreakingCall,
@@ -174,35 +148,6 @@ enum Link {
     Unknown,
 }
 
-// Signature fingerprints are for display. Accept only complete, fixed, typed parameters.
-fn parameter_count(change: &SymbolChangeKind, name: &str) -> Option<usize> {
-    let SymbolChangeKind::SignatureChanged { after, .. } = change else {
-        return None;
-    };
-    let list = after
-        .strip_prefix("export ")
-        .unwrap_or(after)
-        .strip_prefix("function ")?
-        .strip_prefix(name)?
-        .trim_start()
-        .strip_prefix('(')?
-        .strip_suffix(')')?;
-    if list.trim().is_empty() {
-        return Some(0);
-    }
-    let simple =
-        |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    let mut n = 0;
-    for item in list.split(',') {
-        let (name, ty) = item.split_once(':')?;
-        if name.trim() == "this" || !simple(name.trim()) || !simple(ty.trim()) {
-            return None;
-        }
-        n += 1;
-    }
-    Some(n)
-}
-
 struct Edited<'a> {
     pair: &'a FileVersionPair,
     owners: &'a Owners,
@@ -228,12 +173,41 @@ impl Edited<'_> {
         let (range, block) = attributed.get(i)?;
         (range.start <= line).then_some(*block)
     }
+
+    // Gaps from deleted arguments belong to a call only when both sides are inside it.
+    fn call_owners(&self, start: usize, end: usize) -> impl Iterator<Item = usize> + '_ {
+        let new = &self.owners.new;
+        let gaps = &self.owners.deleted_before;
+        let first = new.partition_point(|(r, _)| r.end < start);
+        let gap = gaps.partition_point(|(line, _)| *line <= start);
+        let single = self.owners.blocks.first().copied().filter(|_| {
+            let ranges = &self.pair.diff.new_ranges;
+            self.owners.blocks.len() == 1
+                && ranges
+                    .get(ranges.partition_point(|r| r.end < start))
+                    .is_some_and(|r| r.start <= end)
+        });
+        single
+            .into_iter()
+            .chain(
+                new[first..]
+                    .iter()
+                    .take_while(move |(r, _)| r.start <= end)
+                    .map(|(_, id)| *id),
+            )
+            .chain(
+                gaps[gap..]
+                    .iter()
+                    .take_while(move |(line, _)| *line <= end)
+                    .map(|(_, id)| *id),
+            )
+    }
 }
 
 pub(super) struct Analysis<'a> {
     blocks: usize,
     edits: Vec<Edited<'a>>,
-    definitions: Vec<Option<Definition<'a>>>,
+    definitions: Vec<Vec<Definition<'a>>>,
     hints: Hints,
 }
 
@@ -242,7 +216,7 @@ impl<'a> Analysis<'a> {
         pairs: &'a [FileVersionPair],
         owners: &'a [Owners],
         summaries: &'a [FileImpactSummary],
-        targets: &'a [CallerTarget],
+        collected: &'a CollectedCallerTargets,
     ) -> Self {
         let blocks = owners
             .iter()
@@ -264,8 +238,10 @@ impl<'a> Analysis<'a> {
                 .map(|((pair, owners), summary)| Edited {
                     pair,
                     owners,
-                    changed_reexport: summary.status == super::FileDiffStatus::Modified
-                        && is_ts_source(&summary.new_path)
+                    changed_reexport: matches!(
+                        summary.status,
+                        super::FileDiffStatus::Modified | super::FileDiffStatus::Renamed
+                    ) && is_ts_source(&summary.new_path)
                         && summary.changes.iter().any(|c| {
                             // A long list can keep the same abbreviated outline name
                             // after an alias changes. Compare full AST names in that case too.
@@ -273,22 +249,29 @@ impl<'a> Analysis<'a> {
                         }),
                 })
                 .collect();
-            result.definitions = targets
+            result.definitions = collected
+                .targets
                 .iter()
-                .map(|target| {
-                    let (block, file, change) = definition(target, summaries, owners)?;
-                    let arity = if file.new_path.ends_with(".ts") {
-                        parameter_count(change, &target.bare_name)
-                    } else {
-                        None
-                    };
-                    Some(Definition {
-                        block,
-                        file,
-                        change,
-                        target,
-                        arity,
-                    })
+                .zip(&collected.declarations)
+                .map(|(target, declarations)| {
+                    let mut defs = Vec::new();
+                    for declaration in declarations {
+                        let index = declaration.file;
+                        let file = &summaries[index];
+                        let symbol = &file.changes[declaration.change];
+                        let Some(block) = definition_owner(symbol, &owners[index]) else {
+                            continue;
+                        };
+                        defs.push(Definition {
+                            block,
+                            file,
+                            line: symbol.start_line,
+                            removed: matches!(symbol.change, SymbolChangeKind::Removed),
+                            target,
+                            arity: None,
+                        });
+                    }
+                    defs
                 })
                 .collect();
         }
@@ -323,7 +306,7 @@ impl<'a> Analysis<'a> {
         if hit.kind != SiteKind::Direct {
             return;
         }
-        let Some(def) = &self.definitions[index] else {
+        let [def] = self.definitions[index].as_slice() else {
             return;
         };
         if is_ts_source(def.path()) || is_ts_source(&hit.rel_path) {
@@ -375,313 +358,5 @@ impl<'a> Analysis<'a> {
             self.blocks
         );
         notes.text.insert_str(0, &text);
-    }
-}
-
-// Resolve against the proposed tree first. A removed file is evidence only
-// when no live path (including a directory index) satisfies the import.
-struct Modules<'a> {
-    live: ImportResolver,
-    gone: ImportResolver,
-    removed: HashMap<&'a str, (usize, &'static str)>,
-    sources: HashMap<&'a str, &'a str>,
-    exports: HashMap<String, Reexports>,
-    analyzer: &'a dyn AstAnalyzer,
-}
-
-impl Modules<'_> {
-    fn bindings(
-        &self,
-        path: &str,
-        source: &str,
-        mut stale: impl FnMut(&agyrs_core::ImportedModule, &str),
-    ) -> Bindings {
-        let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-        let imports = self.analyzer.extract_imports(Path::new(path), source);
-        Bindings::collect_resolved(
-            path,
-            &source.lines().collect::<Vec<_>>(),
-            &imports,
-            None,
-            // A default import's local spelling never proves a named export.
-            |_| "default",
-            |import| {
-                let resolved = self.live.resolve(path, import);
-                if !self.removed.is_empty()
-                    && matches!(resolved, ResolvedImport::External(_))
-                    && let ResolvedImport::Local(paths) = self.gone.resolve(path, import)
-                    && let [old] = paths.as_slice()
-                {
-                    stale(import, old);
-                    return Some(ResolvedImport::Local(paths));
-                }
-                Some(resolved)
-            },
-        )
-    }
-
-    fn forwarded<'a>(&'a mut self, module: &str, name: &'a str) -> Option<(&'a str, &'a str)> {
-        if !self.exports.contains_key(module) {
-            let source = *self.sources.get(module)?;
-            let mut exports = self.bindings(module, source, |_, _| {}).exports;
-            if exports.contains_key("*") {
-                // An explicit local export wins over export-star. The shared
-                // binding map also represents namespace exports with "*".
-                let mut star = false;
-                for symbol in self
-                    .analyzer
-                    .extract_symbols_from_str(Path::new(module), source)
-                {
-                    if symbol.kind == "reexport" {
-                        star |= symbol.name.starts_with("* from ");
-                    } else if symbol.exported {
-                        exports.entry(symbol.name).or_default();
-                    }
-                }
-                if !star {
-                    exports.remove("*");
-                }
-            }
-            self.exports.insert(module.to_owned(), exports);
-        }
-        let exports = self.exports.get(module)?;
-        let entries = match exports.get(name) {
-            Some(entries) => entries,
-            None if name != "default" => exports.get("*")?,
-            None => return None,
-        };
-        let [(original, path)] = entries.as_slice() else {
-            return None;
-        };
-        Some((path, if original == "*" { name } else { original }))
-    }
-}
-
-// Compare the public surface of explicit forwarding modules. An unchanged
-// alias or a possible replacement via another kind of export is not evidence
-// of a broken consumer. Only the block removing the old token owns the hint.
-fn lost_names<'a>(
-    edit: &Edited<'a>,
-    analyzer: &dyn AstAnalyzer,
-) -> Option<HashMap<&'a str, usize>> {
-    let path = Path::new(&edit.pair.diff.new_path);
-    let after = analyzer.js_module_names(path, edit.pair.new_text.as_deref()?)?;
-    if after.other_exports {
-        return Some(HashMap::new());
-    }
-    let retained: HashSet<_> = after.forwarded.into_iter().map(|(name, _)| name).collect();
-    let before = analyzer.js_module_names(path, edit.pair.old_text.as_deref()?)?;
-    Some(
-        before
-            .forwarded
-            .into_iter()
-            .filter(|(name, _)| !retained.contains(name))
-            .filter_map(|(name, line)| {
-                Some((
-                    name,
-                    edit.owner_in(line, &edit.pair.diff.old_ranges, &edit.owners.old)?,
-                ))
-            })
-            .collect(),
-    )
-}
-
-// An expired preview cannot validate its input versions.
-fn check_deadline(deadline: std::time::Instant) -> Result<(), String> {
-    if std::time::Instant::now() >= deadline {
-        return Err("preview deadline exceeded during joint analysis".to_owned());
-    }
-    Ok(())
-}
-
-fn missing_names(notes: &mut Report, path: &str) {
-    notes.coverage.scan_gap("joint_module_names");
-    let _ = writeln!(
-        notes.text,
-        "[partial] Joint module names unavailable: {path}"
-    );
-}
-
-impl Analysis<'_> {
-    fn inspect_reexports(
-        &mut self,
-        analyzer: &dyn AstAnalyzer,
-        live: &ImportResolver,
-        deadline: std::time::Instant,
-        notes: &mut Report,
-    ) -> Result<(), String> {
-        let mut lost = HashMap::new();
-        for edit in self.edits.iter().filter(|e| e.changed_reexport) {
-            check_deadline(deadline)?;
-            let path = edit.pair.diff.new_path.as_str();
-            match lost_names(edit, analyzer) {
-                Some(names) if !names.is_empty() => {
-                    lost.insert(path, names);
-                }
-                Some(_) => {}
-                None => missing_names(notes, path),
-            }
-        }
-        if lost.is_empty() {
-            return Ok(());
-        }
-        for edit in &self.edits {
-            let path = edit.pair.diff.new_path.as_str();
-            if !is_ts_source(path) || edit.pair.diff.new_ranges.is_empty() {
-                continue;
-            }
-            check_deadline(deadline)?;
-            let Some(source) = edit.pair.new_text.as_deref() else {
-                continue;
-            };
-            let Some(names) = analyzer.js_module_names(Path::new(path), source) else {
-                missing_names(notes, path);
-                continue;
-            };
-            for (specifier, requested) in names.imports {
-                check_deadline(deadline)?;
-                let ResolvedImport::Local(paths) = live.resolve_js_ts(path, specifier, None) else {
-                    continue;
-                };
-                let [module] = paths.as_slice() else { continue };
-                let Some(missing) = lost.get(module.as_str()) else {
-                    continue;
-                };
-                for (name, line) in requested {
-                    if let Some(&from) = missing.get(name)
-                        && let Some(to) = edit.owner(line)
-                        && to != from
-                    {
-                        let row = format!(
-                            "- P{from} -> P{to} removed re-export: {path}:{line} still requests {name} from {module}\n"
-                        );
-                        self.hints
-                            .push(Priority::StaleImport, path, (line, None), row);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn inspect_js(
-        &mut self,
-        snapshot: &mut super::overlay::Snapshot,
-        analyzer: &dyn AstAnalyzer,
-        deadline: std::time::Instant,
-        notes: &mut Report,
-    ) -> Result<(), String> {
-        let live = ImportResolver::files_only(std::mem::take(&mut snapshot.known));
-        if self.edits.iter().any(|e| e.changed_reexport) {
-            self.inspect_reexports(analyzer, &live, deadline, notes)?;
-        }
-        let removed: HashMap<_, _> = self
-            .edits
-            .iter()
-            .filter_map(|edit| {
-                let diff = &edit.pair.diff;
-                let label = match diff.status {
-                    super::FileDiffStatus::Deleted => "deleted",
-                    super::FileDiffStatus::Renamed => "moved",
-                    _ => return None,
-                };
-                Some((diff.old_path.as_str(), (edit.owners.blocks[0], label)))
-            })
-            .collect();
-        let mut defs = HashMap::new();
-        for def in self
-            .definitions
-            .iter()
-            .flatten()
-            .filter(|d| is_ts_source(d.path()) && d.target.qualified_owner.is_none())
-        {
-            let name = def.target.bare_name.as_str();
-            defs.insert((def.path(), name), (def, Link::Direct));
-            if def.file.status == super::FileDiffStatus::Renamed {
-                defs.insert((def.file.old_path.as_str(), name), (def, Link::Moved));
-            }
-        }
-        if removed.is_empty() && defs.is_empty() {
-            return Ok(());
-        }
-        let mut modules = Modules {
-            live,
-            gone: ImportResolver::files_only(removed.keys().map(|p| p.to_string()).collect()),
-            removed,
-            sources: snapshot
-                .files
-                .iter()
-                .map(|(p, s)| (p.as_str(), s.as_str()))
-                .collect(),
-            exports: HashMap::new(),
-            analyzer,
-        };
-        for edit in &self.edits {
-            let path = edit.pair.diff.new_path.as_str();
-            if !is_ts_source(path) || edit.pair.diff.new_ranges.is_empty() {
-                continue;
-            }
-            check_deadline(deadline)?;
-            let Some(&source) = modules.sources.get(path) else {
-                continue;
-            };
-            let bound = modules.bindings(path, source, |import, old| {
-                let (from, label) = modules.removed[old];
-                for line in import.line..=import.end_line_or_start() {
-                    if let Some(to) = edit.owner(line) && to != from {
-                        let row = format!(
-                            "- P{to} check {label} import: {old} at {path}:{line} ({label} by P{from})\n"
-                        );
-                        self.hints.push(Priority::StaleImport, path, (line, None), row);
-                        break;
-                    }
-                }
-            });
-            if defs.is_empty() {
-                continue;
-            }
-            let Some(calls) = analyzer.js_call_sites(Path::new(path), source) else {
-                notes.coverage.scan_gap("joint_call_sites");
-                let _ = writeln!(notes.text, "[partial] Joint call sites unavailable: {path}");
-                continue;
-            };
-            for (site, args) in calls {
-                let Some(to) = edit.owner(site.line) else {
-                    continue;
-                };
-                check_deadline(deadline)?;
-                let location = (site.line, Some(site.byte_column0));
-                let (module, name) = if let Some(receiver) = site.receiver.as_deref() {
-                    let Some(module) = bound.unique_import(receiver, true) else {
-                        continue;
-                    };
-                    (module, site.name.as_str())
-                } else if matches!(
-                    site.dispatch,
-                    CallDispatch::Direct | CallDispatch::Constructor
-                ) {
-                    (
-                        bound.unique_import(&site.name, false).unwrap_or(path),
-                        bound.original(&site.name),
-                    )
-                } else {
-                    continue;
-                };
-                if let Some((def, link)) = defs.get(&(module, name)) {
-                    def.record(&mut self.hints, to, path, location, *link, args);
-                } else if module != path
-                    && let Some(origin) = modules.forwarded(module, name)
-                    && let Some((def, link)) = defs.get(&origin)
-                {
-                    let link = if matches!(link, Link::Moved) {
-                        Link::Moved
-                    } else {
-                        Link::Forwarded
-                    };
-                    def.record(&mut self.hints, to, path, location, link, args);
-                }
-            }
-        }
-        Ok(())
     }
 }

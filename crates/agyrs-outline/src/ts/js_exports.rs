@@ -70,6 +70,73 @@ fn classify_cjs_export_lhs(left: Node<'_>, ctx: &TsCtx<'_>) -> Option<CjsExportT
     None
 }
 
+/// Borrow only static CommonJS names, using the same export targets as the outline.
+pub(super) fn visit_cjs_bindings<'a>(
+    stmt: Node<'_>,
+    source: &'a str,
+    mut emit: impl FnMut(&'a str, Option<&'a str>),
+) {
+    let Some(expr) = stmt
+        .named_child(0)
+        .filter(|n| n.kind() == "assignment_expression")
+    else {
+        return;
+    };
+    let (Some(left), Some(right)) = (
+        expr.child_by_field_name("left"),
+        expr.child_by_field_name("right"),
+    ) else {
+        return;
+    };
+    let ctx = TsCtx::new(source, stmt.end_position().row + 1);
+    let value = unwrap_parens(right);
+    let mut bind = |key: Node<'_>, val: Node<'_>| {
+        let name = strip_quotes(ctx.text(key));
+        let val = unwrap_parens(val);
+        // A property name alone cannot identify a local declaration. For instance,
+        // exports.greet = obj.other is unrelated to a private function greet().
+        let local = matches!(val.kind(), "identifier" | "shorthand_property_identifier")
+            .then(|| ctx.text(val));
+        emit(name, local);
+    };
+    match classify_cjs_export_lhs(left, &ctx) {
+        Some(CjsExportTarget::NamedProp(_)) => {
+            if let Some(key) = left
+                .child_by_field_name("property")
+                .or_else(|| left.child_by_field_name("index"))
+            {
+                bind(key, value);
+            }
+        }
+        Some(CjsExportTarget::ModuleExports) if value.kind() == "object" => {
+            for item in value.named_children(&mut value.walk()) {
+                match item.kind() {
+                    "shorthand_property_identifier" => bind(item, item),
+                    "method_definition" => {
+                        if let Some(name) = item.child_by_field_name("name") {
+                            bind(name, item);
+                        }
+                    }
+                    "pair" => {
+                        if let (Some(key), Some(val)) = (
+                            item.child_by_field_name("key"),
+                            item.child_by_field_name("value"),
+                        ) && js_property_key_name(key, &ctx).is_some()
+                        {
+                            bind(key, val);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(CjsExportTarget::ModuleExports) if value.kind() == "identifier" => {
+            emit("default", Some(ctx.text(value)))
+        }
+        _ => {}
+    }
+}
+
 fn record_declared_symbols(
     node: Node<'_>,
     ctx: &TsCtx<'_>,

@@ -191,7 +191,7 @@ fn preview(
         &[]
     });
     let need_callers = !targets.targets.is_empty();
-    let mut joint = joint::Analysis::new(&pairs, &owners, &summaries, &targets.targets);
+    let mut joint = joint::Analysis::new(&pairs, &owners, &summaries, &targets);
     let check_paths = request.with_callers && joint.needs_imports();
     let mut snapshot = if request.with_tests || need_callers || check_paths {
         overlay::snapshot(root, &pairs, analyzer, deadline)

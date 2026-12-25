@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -6,6 +7,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { NativeStdioMcpClient, toolText } from '../shell-blackbox/client.mjs'
 import { tasks } from './fixtures.mjs'
+import { score } from './trace.mjs'
 
 const server = fileURLToPath(new URL('server.mjs', import.meta.url))
 const exe = resolve(process.env.AGYRS_UNIFIED_BIN || join(dirname(server), '../../target/release/agyrs.exe'))
@@ -75,6 +77,27 @@ for (const host of ['codex', 'agy']) {
     assert.deepEqual(evidence().filter(event => event.hit), [{ kind: 'call', tool: 'read_slices', ok: true, hit: 'dedup' }])
   })
 }
+
+test('JSON-encoded slices earn dedup credit through the proxy and scorer', async t => {
+  const { call, evidence, cwd } = await connect(t, 'codex', 'full', ['dedup'])
+  const source = { 'policy.py': createHash('sha256').update(readFileSync(join(cwd, 'policy.py'))).digest('hex') }
+  const events = [{ type: 'thread.started', thread_id: 'trial' }]
+  for (const dedup of [false, true]) {
+    const args = { slices: JSON.stringify(slices), dedup }
+    const result = await call('read_slices', args)
+    assert.match(toolText(result), dedup ? /Unchanged/ : /2:def delay/)
+    events.push({ type: 'item.completed', item: {
+      type: 'mcp_tool_call', server: 'bench', tool: 'read_slices', arguments: args, result,
+    } })
+  }
+  events.push({ type: 'item.completed', item: {
+    type: 'agent_message', phase: 'final_answer', text: '{"changed":false,"delays":[0,3,9,27,81,120]}',
+  } }, { type: 'turn.completed' })
+  const row = score({ host: 'codex', group: 'full', task: 'dedup', cwd, round: 1, source, before: source },
+    { code: 0, inScope: true, timedOut: false }, events, evidence())
+  assert.equal(row.exposed, true)
+  assert.equal(row.ok, true, row.errors.join(', '))
+})
 
 test('comparison preserves path forms and native validation errors', async t => {
   const { call } = await connect(t, 'agy', 'compare', ['pack_context'])

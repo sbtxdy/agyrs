@@ -115,10 +115,14 @@ test('disabled LSP refuses semantic writes without touching source', options, as
   const path = join(dir, position.path)
   const source = 'export function sample() {}\n'
   writeFileSync(path, source)
-  for (const [name, args] of [['rename_symbol', { new_name: 'changed' }], ['code_actions', {}]]) {
+  for (const [name, args] of [
+    ['rename_symbol', { new_name: 'changed' }],
+    ['code_actions', {}],
+    ['code_actions', { action_id: '12345678' }],
+  ]) {
     const result = await call(client, name, { ...position, ...args })
     assert.equal(result.isError, true, toolText(result))
-    assert.match(toolText(result), /LSP|language server/i)
+    assert.match(toolText(result), /disabled via AGYRS_LSP_DISABLE/)
     assert.equal(readFileSync(path, 'utf8'), source)
   }
 })

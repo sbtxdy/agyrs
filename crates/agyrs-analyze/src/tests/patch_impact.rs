@@ -1,4 +1,6 @@
 //! End-to-end preview checks exercise the analyzer without Git, LSP or writes.
+mod regressions;
+
 use super::TempDirGuard;
 use crate::run_analyze;
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};

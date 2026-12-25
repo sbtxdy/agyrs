@@ -113,8 +113,14 @@ impl Bindings {
     ) -> Self {
         let mut bindings = Self::default();
         let mut requires = HashMap::new();
-        for import in imports {
-            if import.kind != "path" {
+        let python = source
+            .ends_with(".py")
+            .then(|| origins::python_forms(lines, imports));
+        let mut previous_span = None;
+        for (index, import) in imports.iter().enumerate() {
+            let span = (import.line, import.end_line_or_start());
+            if import.kind != "path" && previous_span != Some(span) {
+                previous_span = Some(span);
                 bindings
                     .lines
                     .extend(import.line..=import.end_line_or_start());
@@ -193,24 +199,11 @@ impl Bindings {
                 let original = import.specifier.rsplit("::").next().unwrap_or_default();
                 let local = import.alias.as_deref().unwrap_or(original);
                 bind(original, local, ImportForm::Rust);
-            } else if import.kind == "import" && source.ends_with(".py") {
-                // Each `from` item already has its own specifier and alias in the AST.
-                if statement
-                    .first()
-                    .is_some_and(|line| line.trim_start().starts_with("from "))
-                {
-                    let original = if import.alias.as_deref() == Some("*") {
-                        "*"
-                    } else {
-                        import.specifier.rsplit('.').next().unwrap_or_default()
-                    };
-                    let local = import.alias.as_deref().unwrap_or(original);
-                    bind(original, local, ImportForm::Named);
-                } else {
-                    let original = import.specifier.split('.').next().unwrap_or_default();
-                    let local = import.alias.as_deref().unwrap_or(original);
-                    bind(original, local, ImportForm::Namespace);
-                }
+            } else if import.kind == "import"
+                && let Some(forms) = &python
+            {
+                let (original, local, form) = origins::python_binding(import, forms[index]);
+                bind(original, local, form);
             } else if matches!(import.kind.as_str(), "import" | "reexport") {
                 let raw = statement.join(" ");
                 let raw = raw

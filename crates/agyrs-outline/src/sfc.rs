@@ -112,6 +112,7 @@ pub(crate) fn detect_sfc_script_lang(raw_attrs: &str) -> FileLang {
 
 pub(crate) struct SfcScriptBlock<'a> {
     pub lang: FileLang,
+    pub raw_attrs: &'a str,
     pub content: &'a str,
     pub byte_offset: usize,
     pub line_offset: usize,
@@ -265,6 +266,7 @@ pub(crate) fn extract_sfc_sections(source: &str) -> SfcSections<'_> {
                     .count();
                 scripts.push(SfcScriptBlock {
                     lang: detect_sfc_script_lang(tag.raw_attrs),
+                    raw_attrs: tag.raw_attrs,
                     content,
                     byte_offset: inner_start,
                     line_offset,

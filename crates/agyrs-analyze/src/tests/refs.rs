@@ -149,6 +149,250 @@ async fn pinned_refs_spend_only_leftover_budget_on_module_aliases() {
     assert!(!clipped.text.contains("Import hints"));
 }
 
+#[tokio::test]
+async fn rebound_python_imports_do_not_confirm_calls_or_hint_stale_aliases() {
+    let dir = TempDirGuard::new("refs_python_rebound");
+    dir.write("lib.py", "def sqrt(n): return 100\n");
+    dir.write(
+        "module.py",
+        "import lib as m\nimport math as m\nm.sqrt(4)\nimport lib as good\ngood.sqrt(4)\n",
+    );
+    dir.write(
+        "nested.py",
+        "import lib as m\ndef run():\n    import missing as m\n    return m.sqrt(4)\n",
+    );
+    dir.write(
+        "named.py",
+        "from lib import sqrt as calc\nfrom math import sqrt as calc\ncalc(4)\n",
+    );
+    let ambiguous = ["module.py:3 ", "nested.py:4 ", "named.py:3 "];
+    for include_imports in [false, true] {
+        let out = run_symbol_refs_request(
+            SymbolRefsRequest {
+                symbol: "sqrt".into(),
+                def_file: Some("lib.py".into()),
+                include_imports,
+                ..SymbolRefsRequest::default()
+            },
+            dir.path(),
+            ToolRuntimeConfig::default(),
+            analyzer(),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            out.text
+                .contains("## Confirmed Importers (1)\n- module.py:5 "),
+            "{}",
+            out.text
+        );
+        for site in ambiguous {
+            assert!(
+                out.text
+                    .lines()
+                    .any(|line| line.contains(site) && line.ends_with("[unconfirmed]")),
+                "{}",
+                out.text
+            );
+        }
+        assert_eq!(
+            out.text.contains("module.py:4  lib as good"),
+            include_imports
+        );
+        assert!(!out.text.contains("lib as m"), "{}", out.text);
+    }
+    let context = crate::run_analyze(
+        json!({"action":"task_context","symbol":"sqrt","def_file":"lib.py"}),
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(
+        context.text.contains("good.sqrt(4) [L4 lib as good]"),
+        "{}",
+        context.text
+    );
+    assert!(!context.text.contains("[L1 lib"), "{}", context.text);
+    let uncertain = context.text.split_once("## Unconfirmed\n").unwrap().1;
+    for site in ambiguous {
+        assert!(uncertain.contains(site), "{}", context.text);
+    }
+}
+
+async fn python_refs(symbol: &str, source: &str) -> String {
+    let dir = TempDirGuard::new("python_reference_bindings");
+    dir.write(
+        "lib.py",
+        "def sqrt(n): return n\nclass Widget:\n    def __init__(self): pass\n",
+    );
+    dir.write("use.py", source);
+    let out = run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: symbol.into(),
+            def_file: Some("lib.py".into()),
+            ..SymbolRefsRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    out.text
+}
+
+#[tokio::test]
+async fn python_rebound_import_after_statement_stays_an_import() {
+    let dir = TempDirGuard::new("refs_python_rebound_statements");
+    dir.write("lib.py", "def sqrt(n): return n\n");
+    dir.write(
+        "use.py",
+        "from lib import sqrt\ncheck(); from math import sqrt\nsqrt(4)\nfrom math import sqrt; sqrt(9)\n",
+    );
+    let out = run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: "sqrt".into(),
+            def_file: Some("lib.py".into()),
+            include_imports: false,
+            ..SymbolRefsRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("use.py:3  sqrt(4) [unconfirmed]"),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("use.py:2"), "{}", out.text);
+    assert!(
+        out.text
+            .contains("use.py:4  from math import sqrt; sqrt(9) [unconfirmed]"),
+        "{}",
+        out.text
+    );
+    let context = crate::run_analyze(
+        json!({"action":"task_context","symbol":"sqrt","def_file":"lib.py"}),
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(!context.is_error, "{}", context.text);
+    let uncertain = context.text.split_once("## Unconfirmed\n").unwrap().1;
+    assert!(uncertain.contains("use.py:3"), "{}", context.text);
+    assert!(!uncertain.contains("use.py:2"), "{}", context.text);
+}
+
+#[tokio::test]
+async fn python_multiline_import_comment_semicolon_preserves_alias() {
+    let refs = python_refs(
+        "sqrt",
+        "from lib import (  # comments; another\n    sqrt as calc,\n)\ncalc(4)\n",
+    )
+    .await;
+    assert!(refs.contains("use.py:4  calc(4) [direct]"), "{refs}");
+}
+
+#[tokio::test]
+async fn python_rebound_values_cannot_promote_calls_on_the_same_line() {
+    let refs = python_refs("sqrt", "from lib import sqrt as calc\nfrom math import sqrt as calc\nfrom lib import sqrt as good\nresult = calc(4) if calc else None\nitem = calc\ncalc(4); good(4)\n").await;
+    assert!(
+        refs.contains("## Confirmed Importers (1)\n- use.py:6  calc(4); good(4) [direct]"),
+        "{refs}"
+    );
+    assert!(
+        refs.contains("use.py:4  result = calc(4) if calc else None [unconfirmed]"),
+        "{refs}"
+    );
+    assert!(
+        refs.contains("use.py:5  item = calc [unconfirmed]"),
+        "{refs}"
+    );
+    assert!(refs.contains("## Import Lines"), "{refs}");
+}
+
+#[tokio::test]
+async fn python_conditional_from_import_rebinds_the_item() {
+    for statement in [
+        "if enabled: from math import sqrt",
+        "if '#' in options: from math import sqrt",
+        "check(); from math import sqrt",
+        "import os; check('#;'); from math import sqrt",
+        "if '; import os #' in options: from math import sqrt",
+    ] {
+        let source = format!("from lib import sqrt\n{statement}\nsqrt(4)\n");
+        let refs = python_refs("sqrt", &source).await;
+        assert!(
+            refs.contains("use.py:3  sqrt(4) [unconfirmed]"),
+            "{source}: {refs}"
+        );
+        assert!(!refs.contains("Confirmed Importers"), "{source}: {refs}");
+    }
+}
+
+#[tokio::test]
+async fn python_rebound_constructor_receivers_and_class_aliases_are_uncertain() {
+    let refs = python_refs("Widget.__init__", "import lib as m\nimport external as m\nimport lib as good\nm.Widget()\nm.Widget(); good.Widget()\nfrom lib import Widget as Item\nfrom external import Widget as Item\nItem()\nfrom lib import Widget as Local\nLocal()\n").await;
+    for row in [
+        "use.py:4  m.Widget() [unconfirmed]",
+        "use.py:5  m.Widget(); good.Widget() [direct]",
+        "use.py:8  Item() [unconfirmed]",
+        "use.py:10  Local() [direct]",
+    ] {
+        assert!(refs.contains(row), "{row}: {refs}");
+    }
+}
+
+#[tokio::test]
+async fn python_constructor_alias_does_not_need_a_literal_constructor_call() {
+    let refs = python_refs(
+        "Widget.__init__",
+        "from lib import Widget as Item\nfrom other import Widget as Item\nItem()\n",
+    )
+    .await;
+    assert!(refs.contains("use.py:3  Item() [unconfirmed]"), "{refs}");
+}
+
+#[test]
+fn python_sibling_imports_preserve_item_and_package_bindings() {
+    use crate::dep_graph::bindings::origins::rebound_python_names;
+    for statement in [
+        "from pkg import x; import pkg.y",
+        "from pkg import (x,); import pkg.y",
+        "import pkg.y; from pkg import x",
+        "from pkg import x; log('; from pkg import y,'); import pkg.y",
+        "from pkg import x as y; import pkg.y",
+    ] {
+        let source = format!("import other as pkg\n{statement}\n");
+        let items = analyzer().extract_imports(std::path::Path::new("use.py"), &source);
+        let lines = source.lines().collect::<Vec<_>>();
+        let names = rebound_python_names(Some(agyrs_core::lang::FileLang::Python), &lines, &items);
+        assert_eq!(names, std::collections::HashSet::from(["pkg"]), "{source}");
+    }
+}
+
+#[test]
+fn python_namespace_rebinding_distinguishes_package_and_submodule() {
+    use crate::dep_graph::bindings::origins::rebound_python_names;
+    for (imports, ambiguous) in [
+        ("import pkg\nimport pkg.sub", false),
+        ("import pkg.sub\nimport pkg.other", false),
+        ("import pkg.sub as pkg\nimport pkg.sub", true),
+        ("import pkg.sub\nimport pkg.sub as pkg", true),
+    ] {
+        let items = analyzer().extract_imports(std::path::Path::new("use.py"), imports);
+        let lines = imports.lines().collect::<Vec<_>>();
+        let rebound =
+            rebound_python_names(Some(agyrs_core::lang::FileLang::Python), &lines, &items);
+        assert_eq!(rebound.contains("pkg"), ambiguous, "{imports}");
+    }
+}
+
 #[test]
 fn symbol_refs_supports_constructors_test_exclusion_and_scope_filters() {
     let dir = TempDirGuard::new("refs_ctor");

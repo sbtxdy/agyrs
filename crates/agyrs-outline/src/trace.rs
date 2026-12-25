@@ -5,7 +5,7 @@ use agyrs_core::{CallDispatch, CallFunction, CallGraphFile, CallSite};
 use std::path::Path;
 use tree_sitter::Node;
 
-const MAX_ENTRIES: usize = 16_384;
+pub(crate) const MAX_ENTRIES: usize = 16_384;
 
 fn identifier(mut node: Node<'_>) -> Option<Node<'_>> {
     for _ in 0..16 {
@@ -124,11 +124,8 @@ fn call_site(node: Node<'_>, source: &str) -> Option<CallSite> {
     call_site_with_target(node, source, std::convert::identity)
 }
 
-pub(crate) fn js_call_sites(path: &Path, source: &str) -> Option<Vec<agyrs_core::JsCallSite>> {
-    let (source, _) = crate::ts::walk::strip_utf8_bom(source);
-    crate::ts::js::call_sites(path, source, MAX_ENTRIES, |node| {
-        call_site_with_target(node, source, crate::ts::walk::unwrap_parens)
-    })
+pub(crate) fn js_call_site(node: Node<'_>, source: &str) -> Option<CallSite> {
+    call_site_with_target(node, source, crate::ts::walk::unwrap_parens)
 }
 
 fn call_site_with_target<'tree>(

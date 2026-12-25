@@ -7,6 +7,7 @@ pub(crate) mod fields;
 pub(crate) mod imports;
 pub(crate) mod js;
 mod js_exports;
+pub(crate) mod js_preview;
 pub(crate) mod markup_config;
 pub(crate) mod noise;
 pub(crate) mod powershell;

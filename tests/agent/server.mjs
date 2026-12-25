@@ -98,17 +98,17 @@ function entries(value) {
 }
 
 let policyRev
-function hitFor(tool, args, text) {
+function hitFor(tool, args, text, slices) {
   if (tool === 'analyze') {
     if (args.action === 'semantic_refs') {
       return /^\[semantic\]\s+\[lsp\b[^\n]*: [1-9]\d* reference/.test(text) ? args.action : undefined
     }
     if (['task_context', 'pack_context'].includes(args.action)) return args.action
   }
-  if (tool !== 'read_slices' || args.slices?.length !== 1) return
-  const slice = args.slices[0]
-  if (relative(cwd, resolve(cwd, slice.path)) !== 'policy.py' ||
-      slice.start_line !== 2 || slice.end_line !== 13) return
+  if (tool !== 'read_slices' || slices.length !== 1) return
+  const [slice] = slices
+  if (slice?.start_line !== 2 || slice.end_line !== 13 || typeof slice.path !== 'string' ||
+      relative(cwd, resolve(cwd, slice.path)) !== 'policy.py') return
   const header = /^policy\.py L2-L13 \[rev:([a-f0-9]+), \d+L\]( Unchanged)?\r?$/m.exec(text)
   if (!header) return
   if (header[2]) {
@@ -135,7 +135,8 @@ async function call(params) {
         (typeof args.cwd !== 'string' || !isAbsolute(args.cwd) || relative(cwd, localPath(args.cwd)))) {
       throw new Error('Use the benchmark workspace as cwd')
     }
-    const nested = [...entries(args.queries), ...entries(args.slices)]
+    const slices = entries(args.slices)
+    const nested = [...entries(args.queries), ...slices]
     const paths = [args.path, args.file, args.def_file, ...entries(args.paths), ...nested.map(item => item?.path)]
     for (const path of paths) {
       if (typeof path !== 'string') continue
@@ -144,7 +145,7 @@ async function call(params) {
     }
     const result = await client.callTool({ name: tool, arguments: { ...args, cwd } })
     event.ok = !result.isError
-    if (event.ok) event.hit = hitFor(tool, args, toolText(result))
+    if (event.ok) event.hit = hitFor(tool, args, toolText(result), slices)
     return result
   } catch (error) {
     return { isError: true, content: [{ type: 'text', text: error.message }] }

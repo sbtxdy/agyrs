@@ -5,7 +5,7 @@ use agyrs_core::lang::{DepLangFamily, FileLang, detect_file_lang};
 use agyrs_core::paths::{join_posix, normalize_rel_posix, parent_posix};
 use agyrs_core::workspace::FileFingerprint;
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
@@ -15,6 +15,149 @@ pub(super) enum ImportForm {
     Namespace,
     Default,
     Rust,
+}
+
+// The extractor gives us statement lines but no columns. In simple suites
+// and compound lines skip delimiters in string literals and trailing comments.
+fn python_statements(mut line: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if line.is_empty() {
+            return None;
+        }
+        let mut quote = None;
+        let mut chars = line.char_indices();
+        while let Some((i, ch)) = chars.next() {
+            match (quote, ch) {
+                (Some(_), '\\') => {
+                    chars.next();
+                }
+                (Some(q), _) if q == ch => quote = None,
+                (None, '\'' | '"') => quote = Some(ch),
+                (None, ':' | ';' | '#') => {
+                    let part = &line[..i];
+                    line = if ch == '#' { "" } else { &line[i + 1..] };
+                    return Some(part);
+                }
+                _ => {}
+            }
+        }
+        Some(std::mem::take(&mut line))
+    })
+}
+
+// The AST emits items in source order with their statement's line range.
+// Share a single pass over the start line even for large grouped imports.
+pub(super) fn python_forms(lines: &[&str], imports: &[ImportedModule]) -> Vec<bool> {
+    let mut named = Vec::with_capacity(imports.len());
+    for group in imports.chunk_by(|a, b| a.line == b.line) {
+        let start = group[0].line;
+        let line = lines
+            .get(start.saturating_sub(1))
+            .copied()
+            .unwrap_or_default();
+        let mut statements = python_statements(line)
+            .filter_map(|part| match part.split_whitespace().next()? {
+                "from" => Some((true, part)),
+                "import" => Some((false, part)),
+                _ => None,
+            })
+            .peekable();
+        let mut remaining = group;
+        while let Some((from, part)) = statements.next() {
+            if remaining.is_empty() {
+                break;
+            }
+            // A multiline statement is the final one starting on this line.
+            let count = if remaining[0].end_line_or_start() > start || statements.peek().is_none() {
+                remaining.len()
+            } else if remaining[0].specifier == "__future__" {
+                1
+            } else {
+                let items = part
+                    .trim_end()
+                    .trim_end_matches(')')
+                    .trim_end()
+                    .trim_end_matches(',');
+                (1 + items.matches(',').count()).min(remaining.len())
+            };
+            named.extend(std::iter::repeat_n(from, count));
+            remaining = &remaining[count..];
+        }
+        named.extend(std::iter::repeat_n(false, remaining.len()));
+    }
+    named
+}
+
+// Caller tokens and aliases are scanned in separate passes. Index statement
+// boundaries once, then look up the token's byte column in either pass.
+pub(crate) fn python_import_columns(
+    line: &str,
+    number: usize,
+    imports: &[ImportedModule],
+) -> Vec<std::ops::Range<usize>> {
+    let i = imports.partition_point(|item| item.line < number);
+    let continued = i > 0 && imports[i - 1].end_line_or_start() >= number;
+    let mut start = 0;
+    let mut columns = Vec::new();
+    for part in python_statements(line) {
+        let end = start + part.len();
+        if (start == 0 && continued)
+            || matches!(part.split_whitespace().next(), Some("from" | "import"))
+        {
+            columns.push(start..end);
+        }
+        start = end + 1;
+    }
+    columns
+}
+
+// Each Python import item has its own AST specifier and optional alias.
+pub(super) fn python_binding(import: &ImportedModule, named: bool) -> (&str, &str, ImportForm) {
+    let (name, form) = if named {
+        let name = if import.alias.as_deref() == Some("*") {
+            "*"
+        } else {
+            import.specifier.rsplit('.').next().unwrap_or_default()
+        };
+        (name, ImportForm::Named)
+    } else {
+        (
+            import.specifier.split('.').next().unwrap_or_default(),
+            ImportForm::Namespace,
+        )
+    };
+    (name, import.alias.as_deref().unwrap_or(name), form)
+}
+
+/// Include external and unresolved imports. A file-level scan cannot choose
+/// between different declarations of the same local across Python scopes.
+pub(crate) fn rebound_python_names<'a>(
+    language: Option<FileLang>,
+    lines: &[&str],
+    imports: &'a [ImportedModule],
+) -> HashSet<&'a str> {
+    let mut rebound = HashSet::new();
+    if language != Some(FileLang::Python) || imports.len() < 2 {
+        return rebound;
+    }
+    let mut seen = HashMap::new();
+    for (import, named) in imports.iter().zip(python_forms(lines, imports)) {
+        let (name, local, form) = python_binding(import, named);
+        // A plain dotted import binds the root package. An explicit alias binds the leaf.
+        let origin = if form == ImportForm::Namespace && import.alias.is_none() {
+            (form, name)
+        } else {
+            (form, import.specifier.as_str())
+        };
+        if local != "*"
+            && seen
+                .insert(local, origin)
+                .is_some_and(|previous| previous != origin)
+        {
+            rebound.insert(local);
+        }
+    }
+    rebound
 }
 
 #[derive(Debug)]

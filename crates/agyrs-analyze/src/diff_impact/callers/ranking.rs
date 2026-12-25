@@ -38,8 +38,15 @@ pub(super) struct FileHits<'a> {
 
 impl<'a> Candidate<'a> {
     // Prefer calls to value references within one binding on one line.
-    pub(super) fn prefer(&mut self, kind: SiteKind, import: Option<Arc<ImportClue>>) {
-        if (kind, import.is_none()) < (self.hit.kind, self.hit.import.is_none()) {
+    pub(super) fn prefer(
+        &mut self,
+        kind: SiteKind,
+        import: Option<Arc<ImportClue>>,
+        python_import_line: bool,
+    ) {
+        // An import reference must not hide an ambiguous use in a sibling statement.
+        let rank = |kind| (python_import_line && kind == SiteKind::Reference, kind);
+        if (rank(kind), import.is_none()) < (rank(self.hit.kind), self.hit.import.is_none()) {
             self.hit.kind = kind;
             self.hit.import = import;
         }

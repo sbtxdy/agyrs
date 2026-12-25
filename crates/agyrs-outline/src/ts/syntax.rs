@@ -248,6 +248,29 @@ fn refine_error_node(
     issue(default_pos, "syntax_error")
 }
 
+// The bundled TypeScript grammar parses TS 5 type-only star exports with a
+// single ERROR on the 'type' modifier. Require the entire surrounding production.
+pub(super) fn is_type_star(stmt: Node<'_>, lang: FileLang, source: &str) -> bool {
+    if !matches!(lang, FileLang::TypeScript | FileLang::Tsx) || stmt.kind() != "export_statement" {
+        return false;
+    }
+    let mut cursor = stmt.walk();
+    let mut tokens = stmt.children(&mut cursor).filter(|n| n.kind() != "comment");
+    let valid = |node: Node<'_>| (!node.has_error()).then_some(node.kind());
+    tokens.next().and_then(valid) == Some("export")
+        && tokens
+            .next()
+            .is_some_and(|n| n.is_error() && &source[n.byte_range()] == "type")
+        && matches!(
+            tokens.next().and_then(valid),
+            Some("*" | "namespace_export")
+        )
+        && tokens.next().and_then(valid) == Some("from")
+        && tokens.next().and_then(valid) == Some("string")
+        && tokens.next().is_none_or(|n| valid(n) == Some(";"))
+        && tokens.next().is_none()
+}
+
 fn collect_syntax_issues(
     root: Node<'_>,
     lang: FileLang,
@@ -261,6 +284,12 @@ fn collect_syntax_issues(
             return WalkControl::Stop;
         }
         if node.is_error() {
+            if node
+                .parent()
+                .is_some_and(|stmt| is_type_star(stmt, lang, source))
+            {
+                return WalkControl::SkipChildren;
+            }
             if has_descendant_syntax_error(node) {
                 if node.child_count() > 0 {
                     let mut cursor = node.walk();

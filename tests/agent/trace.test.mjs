@@ -208,6 +208,29 @@ test('pack exposure requires the dependency chain, not three manually supplied p
   assert.equal(grade('src/order.ts [seed, src/fee.ts [dep hop:1, src/config.ts [dep hop:2,').exposed, true)
 })
 
+test('Carbon preserves measured totals when a step omits optional thinking tokens', () => {
+  const events = agy()
+  const first = { input_tokens: 8, cache_read_tokens: 40, output_tokens: 5 }
+  const second = { input_tokens: 12, cache_read_tokens: 40, output_tokens: 10, thinking_tokens: 8 }
+  for (const usage of [first, second]) {
+    events.splice(-1, 0, { step_update: { state: 'DONE', step_type: 'agent_response', usage } })
+  }
+  const measured = () => parseEvents(events, { host: 'agy', model, cwd, task: policy }).usage
+  assert.deepEqual(measured(), { input: 100, cached: 80, output: 15, reasoning: 10 })
+  const total = events.at(-1).result.usage
+  first.thinking_tokens = 1
+  assert.equal(measured(), null)
+  delete first.thinking_tokens
+  for (const impossible of [7, 14]) {
+    total.thinking_tokens = impossible
+    assert.equal(measured(), null)
+  }
+  delete total.thinking_tokens
+  assert.deepEqual(measured(), { input: 100, cached: 80, output: 15, reasoning: null })
+  delete first.cache_read_tokens
+  assert.equal(measured(), null)
+})
+
 test('inconsistent Carbon step totals do not produce a cost', () => {
   const events = agy()
   events.splice(1, 0, { step_update: {
@@ -296,6 +319,8 @@ test('ETA rejects fractional-minute rounding and extra fields in the actual file
   assert.equal(eta.check(dir), false)
   writeFileSync(view, 'module.exports = order => order.etaSeconds / 60 + " min"')
   assert.equal(eta.check(dir), true)
+  writeFileSync(join(dir, 'api.js'), 'module.exports = minutes => ({ etaSeconds: Math.round(minutes * 60) })')
+  assert.equal(eta.check(dir), false)
   writeFileSync(join(dir, 'api.js'), 'module.exports = minutes => ({ etaSeconds: minutes * 60, etaMinutes: minutes })')
   assert.equal(eta.check(dir), false)
 })

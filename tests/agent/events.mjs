@@ -49,6 +49,19 @@ function codex(events) {
   }
 }
 
+function consistentSteps(total, responses) {
+  const steps = responses.map(step => usage(step.usage, true))
+  if (steps.includes(null)) return false
+  for (const key of ['input', 'cached', 'output']) {
+    if (steps.reduce((sum, step) => sum + step[key], 0) !== total[key]) return false
+  }
+  if (total.reasoning == null) return true
+  // A step without a reasoning breakdown can account for up to its entire output.
+  const min = steps.reduce((sum, step) => sum + (step.reasoning ?? 0), 0)
+  const max = steps.reduce((sum, step) => sum + (step.reasoning ?? step.output), 0)
+  return min <= total.reasoning && total.reasoning <= max
+}
+
 function antigravity(events, model, cwd) {
   const calls = []
   const init = events.filter(e => e.event === 'init')
@@ -59,12 +72,7 @@ function antigravity(events, model, cwd) {
     ['DONE', 'ERROR', 'FAILED', 'CANCELLED', 'CANCELED'].includes(step?.state))
   const responses = steps.filter(step => step.step_type === 'agent_response' && step.state === 'DONE')
   let measured = results.length === 1 ? usage(result?.usage, true) : null
-  if (measured && responses.length) {
-    for (const key of ['input_tokens', 'cache_read_tokens', 'output_tokens', 'thinking_tokens']) {
-      const total = responses.reduce((sum, step) => sum + step.usage?.[key], 0)
-      if (result.usage[key] != null && total !== result.usage[key]) measured = null
-    }
-  }
+  if (measured && responses.length && !consistentSteps(measured, responses)) measured = null
   for (const step of steps) {
     if (step.step_type !== 'tool') continue
     const { parameters = {}, output, error } = step.tool_info ?? {}

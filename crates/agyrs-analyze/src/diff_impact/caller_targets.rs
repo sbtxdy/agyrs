@@ -33,8 +33,16 @@ const NOISE_SYMBOL_NAMES: &[&str] = &[
 
 pub(super) struct CollectedCallerTargets {
     pub targets: Vec<CallerTarget>,
+    /// Source identities in the same order as the ranked scan targets. A display label can
+    /// group several files, normalize a Go receiver, or describe constructor call syntax.
+    pub declarations: Vec<Vec<Declaration>>,
     pub skipped_symbols: Vec<String>,
     pub noise_skipped_symbols: Vec<String>,
+}
+
+pub(super) struct Declaration {
+    pub file: usize,
+    pub change: usize,
 }
 
 fn qualified_member(sym: &SymbolChange, lang: Option<FileLang>) -> (String, Option<String>) {
@@ -58,12 +66,12 @@ fn qualified_member(sym: &SymbolChange, lang: Option<FileLang>) -> (String, Opti
 }
 
 pub(super) fn collect_caller_targets(summaries: &[FileImpactSummary]) -> CollectedCallerTargets {
-    let mut by_key: HashMap<String, CallerTarget> = HashMap::new();
-    let mut order: Vec<String> = Vec::new();
+    let mut by_key = HashMap::new();
+    let mut groups: Vec<(CallerTarget, Vec<Declaration>)> = Vec::new();
     let mut noise_skipped_symbols: Vec<String> = Vec::new();
     let mut noise_skipped_seen: HashSet<String> = HashSet::new();
 
-    for summary in summaries {
+    for (file, summary) in summaries.iter().enumerate() {
         if !summary.caller_eligible {
             continue;
         }
@@ -74,7 +82,7 @@ pub(super) fn collect_caller_targets(summaries: &[FileImpactSummary]) -> Collect
         };
         let lang = detect_file_lang(Path::new(probe_rel));
 
-        for sym in &summary.changes {
+        for (change, sym) in summary.changes.iter().enumerate() {
             let is_breaking = matches!(
                 sym.change,
                 SymbolChangeKind::SignatureChanged { .. } | SymbolChangeKind::Removed
@@ -127,18 +135,24 @@ pub(super) fn collect_caller_targets(summaries: &[FileImpactSummary]) -> Collect
                 continue;
             };
 
-            let entry = by_key.entry(key.clone()).or_insert_with(|| {
-                order.push(key);
-                CallerTarget {
-                    display_name,
-                    bare_name: sym.bare_name.clone(),
-                    match_kind,
-                    exported: sym.exported,
-                    source_paths: Vec::new(),
-                    def_exclusions: Vec::new(),
-                    qualified_owner,
-                }
+            let index = *by_key.entry(key).or_insert_with(|| {
+                let index = groups.len();
+                groups.push((
+                    CallerTarget {
+                        display_name,
+                        bare_name: sym.bare_name.clone(),
+                        match_kind,
+                        exported: sym.exported,
+                        source_paths: Vec::new(),
+                        def_exclusions: Vec::new(),
+                        qualified_owner,
+                    },
+                    Vec::new(),
+                ));
+                index
             });
+            let (entry, declarations) = &mut groups[index];
+            declarations.push(Declaration { file, change });
             entry.exported |= sym.exported;
             push_unique_str(&mut entry.source_paths, summary.new_path.clone());
             push_unique_str(&mut entry.source_paths, summary.old_path.clone());
@@ -154,22 +168,20 @@ pub(super) fn collect_caller_targets(summaries: &[FileImpactSummary]) -> Collect
         }
     }
 
-    let mut targets: Vec<CallerTarget> = order
-        .into_iter()
-        .filter_map(|key| by_key.remove(&key))
-        .collect();
-    targets.sort_by_key(|t| !t.exported);
-    let skipped_symbols = if targets.len() > MAX_CALLER_SCAN_SYMBOLS {
-        targets
+    groups.sort_by_key(|(target, _)| !target.exported);
+    let skipped_symbols = if groups.len() > MAX_CALLER_SCAN_SYMBOLS {
+        groups
             .drain(MAX_CALLER_SCAN_SYMBOLS..)
-            .map(|t| t.display_name)
+            .map(|(target, _)| target.display_name)
             .collect()
     } else {
         Vec::new()
     };
 
+    let (targets, declarations) = groups.into_iter().unzip();
     CollectedCallerTargets {
         targets,
+        declarations,
         skipped_symbols,
         noise_skipped_symbols,
     }

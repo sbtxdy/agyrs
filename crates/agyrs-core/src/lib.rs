@@ -316,6 +316,42 @@ pub struct JsModuleNames<'a> {
 /// JS/TS call and argument count, unknown for complex arguments.
 pub type JsCallSite = (CallSite, Option<usize>);
 
+/// A value binding in a JS/TS module. Keep unresolved imports distinct from local names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsBinding<'a> {
+    Local(&'a str),
+    Named { module: &'a str, name: &'a str },
+    Namespace(&'a str),
+    Unknown,
+}
+
+/// One-based, inclusive extent in the host file, including multiline argument lists.
+pub struct JsCallSpan<'a> {
+    pub site: CallSite,
+    pub end_line: usize,
+    pub arguments: Option<usize>,
+    /// A component's instance or setup script can shadow a module binding.
+    pub instance_binding: Option<JsBinding<'a>>,
+}
+
+/// Request-local syntax facts for one overlay file. None of these enter the call graph cache.
+#[derive(Default)]
+pub struct JsPreview<'a> {
+    pub names: JsModuleNames<'a>,
+    pub imports: Vec<ImportedModule>,
+    pub bindings: std::collections::HashMap<&'a str, JsBinding<'a>>,
+    pub exports: std::collections::HashMap<&'a str, JsBinding<'a>>,
+    /// Explicit type names shadow star exports without supplying a callable value.
+    pub type_exports: std::collections::HashSet<&'a str>,
+    pub stars: Vec<&'a str>,
+    /// Only a single, fixed TypeScript signature has a known parameter count.
+    pub arities: std::collections::HashMap<&'a str, Option<usize>>,
+    /// One-based inclusive line spans of Vue `<script setup>` or Svelte instance `<script>` blocks.
+    pub instance_spans: Vec<(usize, usize)>,
+    /// Absent when unrequested or when call extraction exceeded its budget.
+    pub calls: Option<Vec<JsCallSpan<'a>>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CallDispatch {
     Direct,
@@ -365,12 +401,28 @@ pub trait AstAnalyzer: Send + Sync {
 
     /// Whole-file JS/TS calls excluding locally shadowed module references.
     /// Returns None for unavailable, invalid or over-budget input.
-    fn js_call_sites(&self, _path: &Path, _source: &str) -> Option<Vec<JsCallSite>> {
-        None
+    fn js_call_sites(&self, path: &Path, source: &str) -> Option<Vec<JsCallSite>> {
+        Some(
+            self.js_preview(path, source, true)?
+                .calls?
+                .into_iter()
+                .map(|call| (call.site, call.arguments))
+                .collect(),
+        )
     }
 
     /// Request-local ESM evidence for patch previews, independent of cached imports.
-    fn js_module_names<'a>(&self, _path: &Path, _source: &'a str) -> Option<JsModuleNames<'a>> {
+    fn js_module_names<'a>(&self, path: &Path, source: &'a str) -> Option<JsModuleNames<'a>> {
+        Some(self.js_preview(path, source, false)?.names)
+    }
+
+    /// Extract bindings and optional calls from the same parse of the proposed text.
+    fn js_preview<'a>(
+        &self,
+        _path: &Path,
+        _source: &'a str,
+        _with_calls: bool,
+    ) -> Option<JsPreview<'a>> {
         None
     }
 
