@@ -5,7 +5,7 @@ use agyrs_core::ImportedModule;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -158,13 +158,11 @@ impl Session {
                 .map(|f| (&f.outgoing, &f.issues))
                 .collect::<Vec<_>>(),
         };
-        let mut payload = BoundedPayload {
-            bytes: Vec::new(),
-            can_save: &can_save,
-        };
-        if serde_json::to_writer(&mut payload, &snapshot).is_ok() && can_save() {
-            repo.save_trace_cache(&payload.bytes);
-        }
+        repo.save_trace_cache_with(can_save, |file| {
+            let mut out = BufWriter::with_capacity(64 * 1024, file);
+            serde_json::to_writer(&mut out, &snapshot)?;
+            out.flush()
+        });
     }
 }
 
@@ -179,27 +177,4 @@ fn known_issue(issue: &str) -> Option<&'static str> {
     ]
     .into_iter()
     .find(|&known| known == issue)
-}
-
-struct BoundedPayload<'a> {
-    bytes: Vec<u8>,
-    can_save: &'a dyn Fn() -> bool,
-}
-
-impl Write for BoundedPayload<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let len = self.bytes.len();
-        if bytes.len() > RepoHandle::MAX_TRACE_CACHE_BYTES - len {
-            return Err(std::io::Error::other("trace snapshot too large"));
-        }
-        if len >> 16 != (len + bytes.len()) >> 16 && !(self.can_save)() {
-            return Err(std::io::Error::other("trace snapshot cancelled"));
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }

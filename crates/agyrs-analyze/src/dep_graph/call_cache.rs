@@ -50,6 +50,18 @@ pub(crate) fn function_bytes(functions: &[CallFunction]) -> usize {
     bytes
 }
 
+pub(crate) fn import_bytes(imports: &[ImportedModule]) -> usize {
+    size_of_val(imports)
+        + imports
+            .iter()
+            .map(|imp| {
+                imp.specifier.capacity()
+                    + imp.kind.capacity()
+                    + imp.alias.as_ref().map_or(0, String::capacity)
+            })
+            .sum::<usize>()
+}
+
 impl ParsedFile {
     pub(crate) fn call_count(&self, i: usize) -> usize {
         self.deferred_calls
@@ -63,16 +75,8 @@ impl ParsedFile {
             + function_bytes(&self.functions)
             + size_of_val(&*self.utf16_columns)
             + self.deferred_calls.as_deref().map_or(0, size_of_val)
-            + self.imports.capacity() * size_of::<ImportedModule>()
-            + self
-                .imports
-                .iter()
-                .map(|imp| {
-                    imp.specifier.capacity()
-                        + imp.kind.capacity()
-                        + imp.alias.as_ref().map_or(0, String::capacity)
-                })
-                .sum::<usize>()
+            + import_bytes(&self.imports)
+            + (self.imports.capacity() - self.imports.len()) * size_of::<ImportedModule>()
     }
 }
 

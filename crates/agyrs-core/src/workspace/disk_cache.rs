@@ -8,6 +8,7 @@ use crate::paths::{
     canonicalize_best_effort, is_safe_private_storage_dir, resolve_plugin_data_dir, short_path_hash,
 };
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
@@ -164,14 +165,20 @@ impl RepoHandle {
         if payload.len() > Self::MAX_TRACE_CACHE_BYTES {
             return false;
         }
+        self.save_trace_cache_with(|| true, |out| out.write_all(payload))
+    }
+
+    /// Stream the trace payload into private staging. The producer must propagate
+    /// serialization errors. The final cancellation check runs under the publish lock.
+    pub fn save_trace_cache_with(
+        &self,
+        can_save: impl Fn() -> bool,
+        write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+    ) -> bool {
         let Some(path) = self.trace_cache_path() else {
             return false;
         };
-        let checksum = crate::rev::sha256_bytes(payload);
-        matches!(
-            publish_cache_file(&path, &[payload, &checksum], || true),
-            SaveOutcome::Published
-        )
+        publish_trace_cache(&path, &can_save, write)
     }
 
     pub(super) fn disk_cache_dir(
@@ -777,14 +784,76 @@ fn save_repo_cache_with_gen(
         return SaveOutcome::Uncacheable;
     }
     let final_path = cache_file_path(cache_dir, workspace_root);
-    publish_cache_file(&final_path, &[&encoded], || {
-        is_latest_save_generation(workspace_root, save_gen)
-    })
+    publish_cache_file(
+        &final_path,
+        |file| file.write_all(&encoded),
+        || is_latest_save_generation(workspace_root, save_gen),
+    )
+}
+
+// A buffered producer can bypass its buffer for a large string. Limit each
+// physical write and cancellation interval even for a single write_all call.
+const TRACE_WRITE_CHUNK: usize = 64 * 1024;
+
+struct TraceWriter<'a> {
+    file: &'a mut fs::File,
+    digest: Sha256,
+    remaining: Option<usize>,
+    can_save: &'a dyn Fn() -> bool,
+}
+
+impl Write for TraceWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // Keep the stream failed if a producer ignores an earlier write error.
+        let remaining = self
+            .remaining
+            .take()
+            .ok_or_else(|| std::io::Error::other("failed trace stream"))?;
+        if bytes.len() > remaining {
+            return Err(std::io::Error::other("trace snapshot too large"));
+        }
+        if !(self.can_save)() {
+            return Err(std::io::Error::other("trace snapshot cancelled"));
+        }
+        let chunk = &bytes[..bytes.len().min(TRACE_WRITE_CHUNK)];
+        self.file.write_all(chunk)?;
+        self.digest.update(chunk);
+        self.remaining = Some(remaining - chunk.len());
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn publish_trace_cache(
+    path: &Path,
+    can_save: &dyn Fn() -> bool,
+    write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+) -> bool {
+    let stage = |file: &mut fs::File| {
+        let mut out = TraceWriter {
+            file,
+            digest: Sha256::new(),
+            remaining: Some(RepoHandle::MAX_TRACE_CACHE_BYTES),
+            can_save,
+        };
+        write(&mut out)?;
+        if out.remaining.is_none() {
+            return Err(std::io::Error::other("failed trace stream"));
+        }
+        out.file.write_all(&out.digest.finalize())
+    };
+    matches!(
+        publish_cache_file(path, stage, can_save),
+        SaveOutcome::Published
+    )
 }
 
 fn publish_cache_file(
     final_path: &Path,
-    parts: &[&[u8]],
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
     current: impl FnOnce() -> bool,
 ) -> SaveOutcome {
     let Some(cache_dir) = final_path.parent() else {
@@ -811,9 +880,7 @@ fn publish_cache_file(
         return SaveOutcome::Retry;
     };
     let write_res = (|| -> std::io::Result<(LegacyCacheStats, Vec<LegacyCacheCandidate>)> {
-        for part in parts {
-            staged.write_all(part)?;
-        }
+        write(&mut staged)?;
         staged.flush()?;
         // Keep the staged name pinned against stale-temp cleanup until we own
         // the directory. Contention leaves the newest snapshot dirty for retry.
@@ -965,6 +1032,51 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn trace_stream_preserves_checksum_and_discards_failed_staging() {
+        let dir = make_temp_dir("trace-stream");
+        let path = dir.join("0123456789abcdef.trace1.bin");
+        let data = vec![0x52; TRACE_WRITE_CHUNK * 3 + 5];
+        assert!(publish_trace_cache(&path, &|| true, |out| {
+            out.write_all(&data[..3])?;
+            out.write_all(&data[3..])
+        }));
+        let saved = fs::read(&path).unwrap();
+        assert_eq!(&saved[..data.len()], &data);
+        assert_eq!(saved[data.len()..], crate::rev::sha256_bytes(&data));
+
+        assert!(!publish_trace_cache(&path, &|| true, |out| {
+            out.write_all(b"prefix")?;
+            Err(std::io::Error::other("serialization failed"))
+        }));
+        let checks = std::cell::Cell::new(0);
+        let allow_first = || checks.replace(checks.get() + 1) == 0;
+        assert!(!publish_trace_cache(&path, &allow_first, |out| {
+            let result = out.write_all(&data);
+            assert!(result.is_err());
+            result
+        }));
+        checks.set(0);
+        assert!(!publish_trace_cache(&path, &allow_first, |out| out.write_all(b"late")));
+        assert!(!publish_trace_cache(&path, &|| true, |out| {
+            out.write_all(b"x")?;
+            assert!(
+                out.write_all(&vec![0; RepoHandle::MAX_TRACE_CACHE_BYTES])
+                    .is_err()
+            );
+            Ok(())
+        }));
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert!(fs::read_dir(&dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".tmp-")
+        }));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

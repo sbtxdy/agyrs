@@ -753,6 +753,9 @@ impl<'a> Scan<'a> {
             }
             offset = end;
         }
+        if let Some(pending) = pending {
+            pending.release_unused();
+        }
         // Undo promotions wholly inside the admitted prefix before assigning
         // function slots. If a promoted endpoint displaced a file at the cutoff,
         // keep that distinct order in both the graph and its exact key.

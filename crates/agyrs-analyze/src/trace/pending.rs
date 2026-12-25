@@ -1,6 +1,8 @@
 //! Hand off cold caller and dependency parses to this impact scan only.
 use super::{MAX_BYTES, MAX_ENTRIES, MAX_FILE_BYTES, MAX_FILES, family, links};
+use crate::dep_graph::call_cache::{function_bytes, import_bytes};
 use agyrs_core::lang::FileLang;
+use agyrs_core::paths::{strip_windows_verbatim, to_windows_io_path};
 use agyrs_core::rev::sha256_hex;
 use agyrs_core::structural::StructuralPattern;
 use agyrs_core::workspace::WorkspaceEngine;
@@ -30,6 +32,7 @@ struct Pending {
     files: HashMap<PathBuf, Option<Box<Syntax>>>,
     source_bytes: usize,
     entries: usize,
+    syntax_bytes: usize,
 }
 
 impl Pending {
@@ -50,12 +53,18 @@ impl Pending {
 
     // The tree must be walked before its size is known. Charge completed
     // traversals under the same lock before copying any imports.
-    fn charge_entries(&mut self, count: usize) -> bool {
+    fn charge(&mut self, count: usize, bytes: usize) -> bool {
         if count > MAX_ENTRIES - self.entries {
             self.entries = MAX_ENTRIES;
             return false;
         }
         self.entries += count;
+        // Grouped imports can expand a short source into very long paths.
+        // Bound the retained syntax separately from the input byte budget.
+        if bytes > MAX_BYTES - self.syntax_bytes {
+            return false;
+        }
+        self.syntax_bytes += bytes;
         true
     }
 }
@@ -121,6 +130,12 @@ pub(crate) struct PendingCalls {
 }
 
 impl PendingCalls {
+    pub(super) fn release_unused(&self) {
+        // Release speculative results outside the lock before linking and saving.
+        let unused = std::mem::take(&mut self.state.lock().files);
+        drop(unused);
+    }
+
     // Trace supplies its full digest after checking the live file and caches.
     // A bundle may have seen normalized line endings or an older version.
     pub(super) fn take(
@@ -152,16 +167,19 @@ impl AstAnalyzer for ImpactAnalyzer<'_> {
         if !req.imports
             || source.len() > MAX_FILE_BYTES as usize
             || family(path) != Some(self.language)
-            || !path.starts_with(self.root)
             || !self.active()
+            || !(path.starts_with(self.root)
+                || strip_windows_verbatim(path.to_owned()).starts_with(self.root))
         {
             return self.inner.analyze_bundle(path, source, req);
         }
         let Some(pending) = self.pending.get_or_init(|| self.cold()) else {
             return self.inner.analyze_bundle(path, source, req);
         };
+        // Use the same long-path representation as trace's input catalog.
+        let key = to_windows_io_path(path);
         let reserve = || {
-            let key = path.to_owned();
+            let key = key.as_ref().to_owned();
             let mut state = pending.state.lock();
             self.active() && state.reserve(key, source.len())
         };
@@ -178,26 +196,23 @@ impl AstAnalyzer for ImpactAnalyzer<'_> {
                 .iter()
                 .map(|f| 1 + f.calls.len())
                 .sum::<usize>();
-        if !self.active() || !pending.state.lock().charge_entries(entries) {
+        let bytes = function_bytes(&graph.functions)
+            + (graph.functions.capacity() - graph.functions.len()) * size_of::<CallFunction>()
+            + import_bytes(&bundle.imports);
+        if !self.active() || !pending.state.lock().charge(entries, bytes) {
             return bundle;
         }
-        // Only named callers enter trace. Release unused allocation capacity
-        // while the graph waits for the rest of the workspace to be scanned.
+        // Only named callers enter trace. Keep their original allocations.
         drop(graph.module_calls);
-        let mut functions = graph.functions;
-        functions.shrink_to_fit();
-        for function in &mut functions {
-            function.calls.shrink_to_fit();
-        }
         let syntax = Box::new(Syntax {
             digest: sha256_hex(source.as_bytes()),
             source_bytes: source.len(),
-            functions,
+            functions: graph.functions,
             partial: graph.partial,
             imports: bundle.imports.clone(),
         });
         if self.active()
-            && let Some(slot @ None) = pending.state.lock().files.get_mut(path)
+            && let Some(slot @ None) = pending.state.lock().files.get_mut(key.as_ref())
         {
             *slot = Some(syntax);
         }
@@ -310,6 +325,17 @@ mod tests {
         let bom = format!("\u{feff}{source}");
         let (_, graph) = shared.analyze_bundle_with_calls(&path, &bom, req, &|| true);
         assert!(graph.is_none());
+        let deep = root.join("long".repeat(60)).join("lib.rs");
+        let io = to_windows_io_path(&deep);
+        assert_ne!(io.as_ref(), deep);
+        shared.analyze_bundle(&deep, source, req);
+        assert!(pending.take(&io, len, &digest).is_some());
+        let prefixed = io.with_file_name("other.rs");
+        shared.analyze_bundle(&prefixed, source, req);
+        assert!(pending.take(&prefixed, len, &digest).is_some());
+        shared.analyze_bundle(&root.join("unused.rs"), source, req);
+        pending.release_unused();
+        assert!(pending.state.lock().files.is_empty());
         drop(rx);
         let file = root.join("cancelled.rs");
         assert_eq!(shared.analyze_bundle(&file, source, req).imports, imports);
@@ -323,8 +349,12 @@ mod tests {
         assert!(!pending.reserve("a.rs".into(), 1));
         assert!(pending.reserve("b.rs".into(), MAX_BYTES - 1));
         assert!(!pending.reserve("c.rs".into(), 1));
-        assert!(pending.charge_entries(MAX_ENTRIES - 1));
-        assert!(!pending.charge_entries(2));
+        assert!(pending.charge(MAX_ENTRIES - 1, 1));
+        assert!(!pending.charge(2, 0));
         assert!(!pending.reserve("d.rs".into(), 0));
+        let mut expanded = Pending::default();
+        assert!(!expanded.charge(1, MAX_BYTES + 1));
+        assert!(expanded.charge(1, MAX_BYTES));
+        assert!(!expanded.charge(1, 1));
     }
 }
