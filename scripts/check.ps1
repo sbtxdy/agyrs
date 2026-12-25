@@ -423,6 +423,7 @@ try {
                     $env:AGYRS_UNIFIED_BIN = $e2eBin
                     $env:AGYRS_SHELL_BIN = $e2eBin
                     Invoke-NodeTestStep "L3 unified E2E" "tests/unified-blackbox.mjs"
+                    Invoke-Step "L3 behavior contracts" { node tests/behavior.mjs } "node tests/behavior.mjs --bin `"$e2eBin`"" -RequirePattern '"ok"\s*:\s*true\s*}\s*$'
                     Invoke-NodeTestStep "L3 workflow contracts" "tests/workflow-contracts.mjs"
                     $passedGroup = '"results"\s*:\s*\[\s*\{[\s\S]*?"firstPassRate"\s*:\s*1\s*[,}]'
                     Invoke-Step "L3 coding and terminal workflows" { node tests/phase1-workflows.mjs } "node tests/phase1-workflows.mjs" -RequirePattern ($passedGroup + '[\s\S]*?"terminal"\s*:\s*\{\s*' + $passedGroup)

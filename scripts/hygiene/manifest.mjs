@@ -47,6 +47,10 @@ export function resolveToolManifestBinary(binary, { root = ROOT, env = process.e
 }
 
 export function loadToolManifest(binary) {
+  return parseToolManifest(readToolManifest(binary));
+}
+
+export function readToolManifest(binary) {
   if (typeof binary !== "string" || !binary.trim()) {
     throw new Error("loadToolManifest requires an explicit agyrs binary path");
   }
@@ -58,7 +62,7 @@ export function loadToolManifest(binary) {
     cwd: ROOT, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "inherit"],
     env: buildRegistrationEnv({ AGYRS_MAX_INLINE_BYTES: null }),
   });
-  return parseToolManifest(JSON.parse(output));
+  return JSON.parse(output);
 }
 
 export function parseToolManifest(data) {

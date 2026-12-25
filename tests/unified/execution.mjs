@@ -276,10 +276,15 @@ test('foreground handoff pages both Chinese output streams through the final err
       assert.equal(page[stream + '_offset'], cursor)
       const next = page[nextKey]
       assert.ok(next > cursor && next <= bytes.length, JSON.stringify(page))
-      assert.deepEqual(Buffer.from(page[stream]), bytes.subarray(cursor, next))
+      assert.deepEqual(Buffer.from(page[stream]), bytes.subarray(cursor, next), 'cursor advances by the delivered bytes')
       cursor = next
     }
   }
+  const selected = await shell(client, 'log_read', {
+    job_id: started.job_id, stream: 'stderr', stderr_offset_bytes: 0,
+    options: { filter_regex: '最后', strip_ansi: false },
+  })
+  assert.deepEqual(Buffer.from(selected.stderr), Buffer.from('最后一条错误\n'), 'page must contain every byte')
   assert.equal(readFileSync(join(dir, 'launches.txt'), 'utf8'), 'once\n')
 })
 

@@ -30,6 +30,11 @@ For a quick feedback loop, `pwsh -File scripts/check.ps1 fast agyrs-edits -Compa
 
 The L3 workflow check reports the original seven coding tasks and the terminal tasks separately. To replay it, set `AGYRS_UNIFIED_BIN` to the built executable and run `node tests/phase1-workflows.mjs`.
 
+The L3 behavior check runs named Windows integration tests against the built executable. Run `node tests/behavior.mjs --bin target/release/agyrs.exe` for a JSON report with the candidate list, binary hash and individual test results. Missing, duplicate, skipped, pending or failing candidates fail the check.
+
+- Add `--baseline path/to/previous/agyrs.exe` to compare case outcomes and the full `schema --manifest` output. The two binaries must have distinct hashes, both must pass and the manifests must match. A failure fixed in the current version still gives a nonzero exit. Inspect `changes` for the direction, `manifestChanges` for changed fields and each run's `errors` for incompatible manifests or missing evidence.
+- Run `node tests/behavior.mjs --mutate` separately to check seven targeted Rust changes against a debug control built from the current checkout in a temporary directory. Each change must trip its designated assertion. Build errors, missing tests and unrelated failures fail the check. The temporary build is removed on exit.
+
 For paired repairs in disposable snapshots, run `node tests/phase1-workflows.mjs --host-args`. Parse its JSON and pass the `codex` array to `codex exec` in place of the previous `--sandbox` options, or the `agy` array to `agy --no-server --print` in place of `--mode` and `--settings`. Pass each element as one argument. These per-run flags allow the same 12 agyrs tools with the default plugin registrations. The agyrs shell runs with the current user's permissions.
 
 With `AGYRS_UNIFIED_BIN` set, `node tests/phase1-history.mjs` replays the five original queries as `repairQueries` against their parent snapshots. Among the first three implementation results, `fileHitAt3` counts any location in a changed file and `hitAt3` requires the target function. This measures localization only.
