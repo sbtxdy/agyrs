@@ -20,7 +20,10 @@ fn git_bytes(wrapper: bool, version: &str) -> Vec<u8> {
 
 impl DirectGit {
     pub(crate) fn test_install() -> PathBuf {
-        let root = std::env::temp_dir().join(format!("agyrs Git-{}", Uuid::new_v4()));
+        let base = agyrs_core::paths::strip_windows_verbatim(
+            fs::canonicalize(std::env::temp_dir()).expect("canonical temp dir"),
+        );
+        let root = base.join(format!("agyrs Git-{}", Uuid::new_v4()));
         for dir in ["cmd", "bin", "etc", r"usr\bin", r"ucrt64\bin"] {
             fs::create_dir_all(root.join(dir)).expect("Git installation directory");
         }
