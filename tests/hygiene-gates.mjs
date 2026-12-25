@@ -70,7 +70,7 @@ test("the hygiene CLI runs through a directory junction", t => {
 });
 
 test("required Node steps reject skipped-only or missing summaries and report partial skips", t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-check-step-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-check-step-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dir, "scripts"));
   fs.mkdirSync(path.join(dir, "tests"));
@@ -160,7 +160,7 @@ test("required Node steps reject skipped-only or missing summaries and report pa
     }
     function node {
       if ($args[0] -eq '--version') { $global:LASTEXITCODE = 0; return 'fixture' }
-      if (-not $script:rebuilt -or $args[2] -ne '${debugBin.replace(/'/g, "''")}') { throw 'expected stale rebuild' }
+      if (-not $script:rebuilt -or $args[2] -ne '${debugBin.replace(/'/g, "''")}') { throw "expected stale rebuild (rebuilt=$script:rebuilt actual=$($args[2]))" }
       Write-Output 'rebuilt stale provider'
       $global:LASTEXITCODE = 29
     }
