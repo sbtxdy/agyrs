@@ -4269,7 +4269,7 @@ async fn persistent_checkpoint_reopens_without_long_lock_recovers_corrupt_blob_a
     let ckpt_dir = ckpt_root.join("0123456789abcdef").join("fedcba9876543210");
     fs::create_dir_all(&ws).expect("mkdir ws");
     let (norm_ws, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
-    let target = ws.join("f.txt");
+    let target = canon_ws.join("f.txt");
     fs::write(&target, b"v0\n").expect("seed f.txt");
 
     let scope = restore::RestoreScope {
