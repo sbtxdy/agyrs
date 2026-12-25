@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildIsolatedEnv } from './sandbox-env.mjs'
+import { etaFixture } from './agent/fixtures.mjs'
 import { NativeStdioMcpClient, toolText } from './shell-blackbox/client.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -199,12 +200,7 @@ module.exports = { invoice, taxRate }
     },
   },
   {
-    name: 'Migrate both ends of a delivery ETA field from minutes to seconds',
-    files: {
-      'api.js': 'function eta(minutes) { return { etaMinutes: minutes } }\nmodule.exports = eta\n',
-      'view.js': 'function display(order) { return order.etaMinutes + " min" }\nmodule.exports = display\n',
-    },
-    oracle: `const item = require('./api')(3); assert.deepEqual(item, { etaSeconds: 180 }); assert.equal(require('./view')(item), '3 min')`,
+    ...etaFixture,
     async solve({ call, edit }) {
       const matches = await call('batch_search', { queries: [{ type: 'text', pattern: 'etaMinutes' }] })
       assert.match(matches.text, /api\.js/)

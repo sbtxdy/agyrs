@@ -39,6 +39,43 @@ For paired repairs in disposable snapshots, run `node tests/phase1-workflows.mjs
 
 With `AGYRS_UNIFIED_BIN` set, `node tests/phase1-history.mjs` replays the five original queries as `repairQueries` against their parent snapshots. Among the first three implementation results, `fileHitAt3` counts any location in a changed file and `hitAt3` requires the target function. This measures localization only.
 
+## Live agent comparisons
+
+Use a Windows machine with Node 22.13+ LTS, a local TypeScript language server, a release build (or set `AGYRS_UNIFIED_BIN`), a signed-in npm installation of Codex and `agy` on PATH. Run `node --test "tests/agent/*.test.mjs"` to check the proxy, scoring and local LSP without model calls.
+
+Sign in once from a separate PowerShell window with an empty Antigravity profile. Close that window after login.
+
+```powershell
+$env:USERPROFILE = Join-Path $env:LOCALAPPDATA agyrs-phase0-profile
+New-Item -ItemType Directory -Force -Path $env:USERPROFILE | Out-Null
+Set-Location $env:USERPROFILE
+agy login
+```
+
+Each `run` uses live model quota. Run one study at a time from the repository. The runner requires a new output directory and checks the isolated profile for plugins and MCP servers. Keep raw event logs local. They contain prompts, paths, tool results and session IDs. Store evidence and frozen executables outside disposable build caches such as an mbx-managed `target`.
+
+```powershell
+node tests/agent/benchmark.mjs run C:\bench\pairs 2 42
+node tests/agent/benchmark.mjs report C:\bench\pairs
+node tests/agent/benchmark.mjs run C:\bench\example 2 42 --example pack_context
+node tests/agent/benchmark.mjs run C:\bench\files 2 42 --inventory callers
+node tests/agent/benchmark.mjs run C:\bench\versions 2 42 --compare C:\bench\baseline.exe
+node tests/agent/benchmark.mjs run C:\bench\preloaded 2 43 --compare C:\bench\baseline.exe --agy-eager
+node tests/agent/benchmark.mjs run C:\bench\pack 2 42 --compare C:\bench\baseline.exe --task pack_context
+```
+
+Use `--compare` with a distinct baseline executable to compare two versions with the same four read-only tools and identical unguided prompts within each host. Only this mode forwards each binary's MCP initialization instructions and missing-action diagnostics. Each round runs 12 sessions across `callers`, `eta` and `pack_context`. Select one with `--task` for four sessions per round. The runner records build information and SHA-256 for each executable. In `hosts.<host>.comparison.byTask`, deltas are current (`full`) minus `baseline`. For `pack_context`, exposure requires a successful pack showing the seed and both dependency hops.
+
+Add `--agy-eager` to request the subset of those four tools marked eager in both Antigravity manifests. The lists must agree. Replay verifies the workspace registration hash. Antigravity 1.6.4 omits direct MCP tools from its startup list. Check `directTools` in each row for actual direct calls. Both configurations use an isolated proxy and omit installed rules and hooks. Run one benchmark at a time per Antigravity profile. Before launch the runner clears only generated tool help and instructions in that profile’s `mcp/bench` directory. It rejects links and unexpected entries. Antigravity can read its generated `bench/instructions.md` as tool help when its recorded hash matches the handshake and the read reports the expected byte count.
+
+The positional arguments after the directory are rounds and seed. The default study runs 24 fresh sessions per round across both hosts. The second round reverses the first round's shuffled order. The separate `--example` study runs four sessions per round, giving both arms the same invocation example for one of `task_context`, `pack_context`, `dedup` or `semantic_refs`. The `report` command replays saved events and the recorded ETA verdict offline. Incomplete pairs or failed integrity checks give a nonzero exit. Inspect `report.json` for task outcomes even when collection succeeded.
+
+Compare within each host. Codex uses its Windows workspace sandbox. Antigravity uses file tools with terminal commands excluded from both prompts to avoid interactive command approvals. Natural tasks compare native tools alone with access to four read-only agyrs tools through a temporary MCP server. All edits use native tools. The separate `--inventory` study supplies both groups with the same sorted file list for `callers` or `eta` to measure sensitivity to file discovery. Guided tasks remove one capability at a time. Check `exposed` for a successful natural MCP call or evidence that the target capability returned the requested material. A guided difference includes discovery and fallback costs.
+
+Each successful task bears its share of all attempts, including failures. The proxy weights uncached input, cached input and output at 1, 0.1 and 5. Reasoning is included in output. `undiscountedCostPerSuccess` prices the same inputs without cache discounts. Provider caches can persist across sessions. Missing usage or zero successes leaves per-success costs null.
+
+Read-only answers must match the expected JSON keys and values exactly. An Antigravity denial counts as a failed attempt even when the CLI reports success. Calls count observed operations excluding Codex exec wrappers. Retries count the next use of the same tool after a failure. Repeated bytes count trimmed fixture lines seen in more than one response and are unknown when native reads expose only metadata. Scope checks cover recorded paths and final file changes. Native commands can read files without reporting their paths.
+
 ## Updating documentation
 
 Put new changes under `[Unreleased]` in `CHANGELOG.md`. The hygiene check compares the published history with the latest reachable release tag. Source archives and checkouts without tags use a saved digest of the history published in v5.0.0.
