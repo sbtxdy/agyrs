@@ -243,7 +243,24 @@ impl Context<'_> {
     ) -> Impact {
         let mut impact = Impact::default();
         let mut synced_catalog = None;
-        if let Some(owner) = owner.filter(|owner| !owner.test) {
+        let owner = owner.filter(|owner| !owner.test);
+        // Skip the optional graph and any speculative work if its heading cannot fit.
+        let candidate = owner.filter(|_| {
+            self.budget
+                .fits_joined("[static] Task context\n## ", callers::TITLE, "\n")
+        });
+        let shared = candidate.filter(|_| !self.expired()).and_then(|_| {
+            crate::trace::ImpactAnalyzer::for_target(
+                self.analyzer,
+                self.engine,
+                self.root,
+                Path::new(path),
+                self.deadline,
+                self.request,
+            )
+        });
+        let analyzer: &dyn agyrs_core::AstAnalyzer = shared.as_ref().map_or(self.analyzer, |a| a);
+        if let Some(owner) = owner {
             let mut targets = vec![target(path, owner, qualifier)];
             if let Some((sibling, note)) = self.shared_entry(path, owner) {
                 impact.shared.push(note);
@@ -265,7 +282,7 @@ impl Context<'_> {
                     self.root,
                     group,
                     64,
-                    self.analyzer,
+                    analyzer,
                     CallerSource::WorkspaceForChecks {
                         engine: self.engine,
                         evidence_for: symbol_mode.then_some(path),
@@ -458,19 +475,14 @@ impl Context<'_> {
         (impact.checks, self.verified) = tier_one_with_sources(
             self.root,
             path.into(),
-            self.analyzer,
+            analyzer,
             self.engine,
             self.deadline,
             synced_catalog,
         );
         impact.checks.truncate(3);
-        // Skip the optional graph when even its heading cannot fit. The
-        // primary report already accounts for truncation at this budget.
-        if let Some(owner) = owner.filter(|owner| !owner.test)
+        if let Some(owner) = candidate
             && !self.expired()
-            && self
-                .budget
-                .fits_joined("[static] Task context\n## ", callers::TITLE, "\n")
         {
             impact.candidates = callers::candidates(
                 self.root,
@@ -479,7 +491,7 @@ impl Context<'_> {
                     name: &owner.name,
                     line: owner.line,
                 },
-                self.analyzer,
+                analyzer,
                 self.engine,
                 self.deadline,
                 || self.request.is_closed(),

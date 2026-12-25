@@ -277,14 +277,18 @@ pub(crate) fn extract_with_imports(
             source.as_bytes(),
         );
     }
+    Some(extract_from_root(language, source, tree.root_node()))
+}
+
+pub(crate) fn extract_from_root(language: FileLang, source: &str, root: Node<'_>) -> CallGraphFile {
     let mut file = CallGraphFile {
-        partial: tree.root_node().has_error(),
+        partial: root.has_error(),
         ..Default::default()
     };
     let mut enclosing: Vec<(usize, Option<usize>, bool)> = Vec::new();
     let mut test_until = 0;
     let mut entries = 0;
-    walk_tree_preorder(tree.root_node(), |node| {
+    walk_tree_preorder(root, |node| {
         if entries >= MAX_ENTRIES {
             file.partial = true;
             return WalkControl::Stop;
@@ -364,7 +368,7 @@ pub(crate) fn extract_with_imports(
         }
         WalkControl::Continue
     });
-    Some(file)
+    file
 }
 
 #[cfg(test)]

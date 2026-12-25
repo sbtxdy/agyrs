@@ -16,7 +16,17 @@ use crate::ts::walk::{
     MAX_AST_ANALYSIS_BYTES, build_line_index, strip_utf8_bom, tree_sitter_language,
 };
 
-pub(crate) fn analyze_bundle(path: &Path, source: &str, req: AstBundleRequest) -> AstBundle {
+type CallRequest<'a> = (
+    &'a dyn Fn() -> bool,
+    &'a mut Option<agyrs_core::CallGraphFile>,
+);
+
+pub(crate) fn analyze_bundle(
+    path: &Path,
+    source: &str,
+    req: AstBundleRequest,
+    calls: Option<CallRequest<'_>>,
+) -> AstBundle {
     let (clean, bom_bytes) = strip_utf8_bom(source);
     if clean.is_empty() || (!req.symbols && !req.noise_spans && !req.imports) {
         return AstBundle::default();
@@ -130,6 +140,18 @@ pub(crate) fn analyze_bundle(path: &Path, source: &str, req: AstBundleRequest) -
     } else {
         Vec::new()
     };
+
+    // Trace parses the original bytes and gates import extraction, even when
+    // the bundle also needed symbols or noise. Share only identical inputs.
+    if let Some((reserve, calls)) = calls
+        && want_imports
+        && bom_bytes == 0
+        && lang.is_executable_code()
+        && (imp_out.is_empty() || imports::source_may_have_imports(lang, clean))
+        && reserve()
+    {
+        *calls = Some(crate::trace::extract_from_root(lang, clean, root));
+    }
 
     AstBundle {
         symbols,

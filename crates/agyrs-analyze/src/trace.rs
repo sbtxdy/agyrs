@@ -1,6 +1,9 @@
 mod disk;
 mod links;
+mod pending;
 mod scan;
+
+pub(crate) use pending::ImpactAnalyzer;
 
 pub use scan::{Forward, Scan, ScanOptions, Timings};
 

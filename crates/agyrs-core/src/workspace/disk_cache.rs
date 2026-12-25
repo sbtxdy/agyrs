@@ -141,6 +141,11 @@ impl RepoHandle {
         )
     }
 
+    /// Scheduling hint only. Loading still validates the snapshot and its inputs.
+    pub fn has_trace_cache(&self) -> bool {
+        self.trace_cache_path().is_some_and(|path| path.is_file())
+    }
+
     /// The analyzer validates parser compatibility and source identity.
     pub fn load_trace_cache(&self) -> Option<Vec<u8>> {
         let path = self.trace_cache_path()?;

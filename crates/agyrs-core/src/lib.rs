@@ -562,6 +562,18 @@ pub trait AstAnalyzer: Send + Sync {
         }
     }
 
+    /// Return the normal bundle. Only produce calls after reserving once, and
+    /// only if the pair matches extract_calls_and_imports for this exact input.
+    fn analyze_bundle_with_calls(
+        &self,
+        path: &Path,
+        source: &str,
+        req: AstBundleRequest,
+        _reserve: &dyn Fn() -> bool,
+    ) -> (AstBundle, Option<CallGraphFile>) {
+        (self.analyze_bundle(path, source, req), None)
+    }
+
     /// Renders compact file skeleton lines (API signatures or grouped symbol names) without
     /// file headers, returning `None` when no symbols are available.
     fn render_file_skeleton(

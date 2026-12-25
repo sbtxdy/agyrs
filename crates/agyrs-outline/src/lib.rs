@@ -201,7 +201,19 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
     }
 
     fn analyze_bundle(&self, path: &Path, source: &str, req: AstBundleRequest) -> AstBundle {
-        bundle::analyze_bundle(path, source, req)
+        bundle::analyze_bundle(path, source, req, None)
+    }
+
+    fn analyze_bundle_with_calls(
+        &self,
+        path: &Path,
+        source: &str,
+        req: AstBundleRequest,
+        reserve: &dyn Fn() -> bool,
+    ) -> (AstBundle, Option<agyrs_core::CallGraphFile>) {
+        let mut calls = None;
+        let bundle = bundle::analyze_bundle(path, source, req, Some((reserve, &mut calls)));
+        (bundle, calls)
     }
 
     fn render_file_skeleton(
