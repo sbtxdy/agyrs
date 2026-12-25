@@ -818,6 +818,9 @@ async fn run_refs(
                 file_filter: Some(&file_filter),
                 max_scan_files: MAX_CALLER_SCAN_FILES,
                 exclude_inline_tests: exclude_tests,
+                evidence_for: def_refs
+                    .filter(|_| include_imports && matches!(declarations, DeclarationDisplay::All))
+                    .map(|(_, path)| path),
             },
         );
         missing.extend(missing_grammars);

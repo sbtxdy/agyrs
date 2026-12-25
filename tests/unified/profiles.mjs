@@ -112,6 +112,89 @@ test('opt-in read budget keeps short slices, extends only for a complete page an
   }
 })
 
+test('both hosts can replay discovery and recovery examples against real files', options, async t => {
+  for (const host of ['codex', 'Antigravity']) {
+    const { client, dir } = await connect(t, ['--read-only'], tmpdir(), {}, host)
+    mkdirSync(join(dir, 'src'))
+    writeFileSync(join(dir, 'src/main.ts'), "import { value } from './lib'\nexport const result = value\n")
+    writeFileSync(join(dir, 'src/lib.ts'), "export { value } from './config'\n")
+    writeFileSync(join(dir, 'src/config.ts'), 'export const value = 42\n')
+    const { tools } = await client.listTools()
+    for (const [name, expected] of [
+      ['batch_search', /src\/config\.ts/],
+      ['quick_outline', /src\/main\.ts/],
+      ['analyze', /src\/config\.ts \[dep hop:2,/],
+    ]) {
+      const description = tools.find(tool => tool.name === name).description
+      const examples = [...description.matchAll(/\{.*?\}(?=\.)/g)].map(match => JSON.parse(match[0]))
+      const example = examples[0]
+      if (name !== 'analyze') {
+        if (host === 'Antigravity') assert.match(description, /no separate entry read.*call_mcp_tool.*ToolName=analyze/)
+        else assert.doesNotMatch(description, /call_mcp_tool|ToolName=|Antigravity/)
+        assert.deepEqual(examples[1], { action: 'pack_context', paths: ['src/main.ts'], from_deps: 2 })
+      } else {
+        const search = tools.find(tool => tool.name === 'batch_search')
+        assert.ok(search.description.includes(JSON.stringify(example)))
+        assert.match(search.description, /All calls: check aliases/)
+        if (host === 'codex') assert.match(search.description, /analyze\(action=symbol_refs,symbol,def_file\)/)
+        else assert.doesNotMatch(search.description, /symbol_refs/)
+      }
+      const result = await call(client, name, { ...example, cwd: dir })
+      assert.equal(result.isError, undefined, toolText(result))
+      assert.match(toolText(result), expected)
+      const invalid = name === 'analyze'
+        ? [{}, { action: 'pack_context' }, { action: 'pack_context', paths: [''] },
+          { action: 'pack_context', path: 'src/main.ts' }]
+        : [{}]
+      for (const args of invalid) {
+        const error = await call(client, name, { ...args, cwd: dir })
+        assert.equal(error.isError, true, toolText(error))
+        assert.ok(toolText(error).includes(JSON.stringify(example)), toolText(error))
+      }
+    }
+    const refs = await call(client, 'analyze', {
+      cwd: dir, action: 'semantic_refs', file: 'src/config.ts', line: 1, column: 13,
+    })
+    assert.equal(refs.isError, true)
+    assert.match(toolText(refs), /'path'.*1-based 'line'.*0-based UTF-16 'character'/)
+  }
+})
+
+test('search and outline omit unavailable analyze routes on both hosts', options, async t => {
+  for (const host of ['codex', 'Antigravity']) {
+    const { client } = await connect(t, ['--tools', 'batch_search,quick_outline'], tmpdir(), {}, host)
+    const { tools } = await client.listTools()
+    assert.doesNotMatch(client.instructions ?? '', /analyze|symbol_refs|task_context|pack_context/)
+    assert.deepEqual(tools.map(tool => tool.name).sort(), ['batch_search', 'quick_outline'])
+    assert.match(tools.find(tool => tool.name === 'batch_search').description, /check aliases/)
+    for (const tool of tools) {
+      assert.doesNotMatch(tool.description, /analyze|symbol_refs|task_context|pack_context|call_mcp_tool/)
+    }
+  }
+})
+
+test('Codex pinned references show distant aliases and separate namesakes in one call', options, async t => {
+  const { client, dir } = await connect(t, ['--read-only'], tmpdir(), {}, 'codex')
+  assert.match(client.instructions, /analyze\(action=symbol_refs,symbol,def_file\).*exclude_tests=true/)
+  writeFileSync(join(dir, 'maths.py'), 'def compute(x): return x\n')
+  writeFileSync(join(dir, 'remote.py'), 'from maths import compute as calc\n' + '\n'.repeat(40) + 'print(calc(1))\n')
+  writeFileSync(join(dir, 'module.py'), 'import maths as m\nprint(m.compute(2))\n')
+  writeFileSync(join(dir, 'legacy.py'), 'def compute(x): return 0\nprint(compute(5))\n')
+  writeFileSync(join(dir, 'test_maths.py'), 'from maths import compute\nprint(compute(7))\n')
+  const result = await call(client, 'analyze', {
+    cwd: dir, action: 'symbol_refs', symbol: 'compute', def_file: 'maths.py', exclude_tests: true,
+  })
+  const body = toolText(result)
+  assert.equal(result.isError, undefined, body)
+  const importers = body.split('## Confirmed Importers')[1]?.split('\n## ')[0] ?? ''
+  assert.match(importers, /remote\.py:42 .*calc\(1\)/)
+  assert.match(importers, /module\.py:2 .*m\.compute\(2\)/)
+  assert.doesNotMatch(importers, /legacy\.py/)
+  assert.doesNotMatch(body, /test_maths\.py/)
+  assert.match(body, /## Import hints\n- module\.py:1  maths as m/)
+  assert.equal(body.match(/remote\.py:1\b/g)?.length, 1)
+})
+
 test('paired repair runs share scoped tools and deliver the first deduplicated reply', options, async t => {
   const launch = spawnSync(process.execPath, ['tests/phase1-workflows.mjs', '--host-args'], {
     cwd: root, encoding: 'utf8', windowsHide: true,
@@ -472,6 +555,9 @@ test('profile skills agree across CLI export, prompts and resource fingerprints'
       assert.equal(Boolean(meta), markdown !== null)
       if (!markdown) continue
       assert.doesNotMatch(markdown, /<!-- agyrs:/)
+      if (skill === 'agyrs-code-intel' && args[1] === 'code') {
+        assert.match(markdown, /All calls: .*aliases.*symbol_refs.*def_file/)
+      }
       assert.equal(client.instructions.split(name).length - 1, 1, name)
       const prompt = await client.getPrompt({ name })
       assert.equal((await client.request('resources/read', { uri })).contents[0].text, markdown)
@@ -507,6 +593,14 @@ test('host profile scopes skill guides across CLI export, prompts and resources'
     })
     assert.equal(exported.status, 0, exported.stderr)
     const { skills } = JSON.parse(exported.stdout)
+    const codeGuide = skills['agyrs-code-intel'].text
+    assert.match(codeGuide, /pack_context.*Reuse .*full.*gaps/)
+    if (hostEnv === 'antigravity') {
+      assert.doesNotMatch(codeGuide, /symbol_refs/)
+      assert.match(codeGuide, /search for the symbol and its aliases/)
+    } else {
+      assert.match(codeGuide, /All calls: .*symbol_refs.*def_file.*exclude_tests:true/)
+    }
     const hasGuides = hostEnv !== 'antigravity'
     assert.equal('prompts' in client.serverCapabilities, hasGuides)
     assert.equal('resources' in client.serverCapabilities, hasGuides)

@@ -6,6 +6,8 @@ use agyrs_core::args::{
 };
 use serde_json::{Map, Value};
 
+pub const PACK_EXAMPLE: &str = r#"{"action":"pack_context","paths":["src/main.ts"],"from_deps":2}"#;
+
 // Keep legacy spellings accepted by existing adapters (notably diagnostics.file).
 const ACTIONS: &[(&str, &[&str])] = &[
     (
@@ -130,6 +132,15 @@ pub fn validate(action: &str, args: &Map<String, Value>) -> Result<(), ToolOutpu
         return Ok(());
     }
     let mut message = format_unknown_keys_error(action, &unknown);
+    if action == "pack_context" {
+        message.push_str(&format!("\nExample: {PACK_EXAMPLE}"));
+    } else if action == "semantic_refs"
+        && (args.contains_key("file") || args.contains_key("column"))
+    {
+        message.push_str(
+            "\nUse 'path', 1-based 'line' and 0-based UTF-16 'character' for the position.",
+        );
+    }
     for key in args
         .keys()
         .map(String::as_str)

@@ -201,6 +201,7 @@ pub(crate) struct CallerScanScope<'a> {
     pub file_filter: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
     pub max_scan_files: usize,
     pub exclude_inline_tests: bool,
+    pub evidence_for: Option<&'a str>,
 }
 
 pub(crate) fn scan_callers_with_filter(
@@ -259,6 +260,11 @@ fn scan(
     mode: ScanMode<'_>,
 ) -> CallerScanResult {
     let prefer_production = matches!(mode, ScanMode::Inspection(_));
+    let evidence_for = match (&source, &mode) {
+        (CallerSource::WorkspaceForChecks { evidence_for, .. }, _) => *evidence_for,
+        (_, ScanMode::References(scope)) => scope.evidence_for,
+        _ => None,
+    };
     let (file_filter, max_scan_files, exclude_inline_tests) = match mode {
         ScanMode::References(scope) => (
             scope.file_filter,
@@ -348,10 +354,6 @@ fn scan(
     };
     let historical = matches!(&source, CallerSource::Snapshot { .. });
     let for_checks = matches!(&source, CallerSource::WorkspaceForChecks { .. });
-    let evidence_for = match &source {
-        CallerSource::WorkspaceForChecks { evidence_for, .. } => *evidence_for,
-        _ => None,
-    };
     let (workspace_engine, mut scan_files) = match source {
         CallerSource::Workspace(engine) | CallerSource::WorkspaceForChecks { engine, .. } => {
             (engine, None)
@@ -893,7 +895,9 @@ fn scan(
                                     let import = origins
                                         .as_ref()
                                         .filter(|_| kind == SiteKind::Direct)
-                                        .and_then(|o| o.at_call(prefix, m.as_str()));
+                                        .and_then(|o| o.at_call(prefix, m.as_str()))
+                                        // Optional reference hints must not change hit priority.
+                                        .filter(|clue| for_checks || !clue.uncertain);
                                     let other = occurrence.other_module(
                                         prefix,
                                         m.as_str(),

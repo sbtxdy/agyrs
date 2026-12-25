@@ -114,6 +114,41 @@ fn symbol_refs_ranks_confirmed_importers_and_discovers_definitions() {
     );
 }
 
+#[tokio::test]
+async fn pinned_refs_spend_only_leftover_budget_on_module_aliases() {
+    let dir = TempDirGuard::new("refs_alias_budget");
+    dir.write("lib.py", "def compute(): pass\ncompute()\n");
+    dir.write("use.py", "import lib as m\nm.compute()\nm.compute()\n");
+    let run = |include_imports, max_chars| {
+        run_symbol_refs_request(
+            SymbolRefsRequest {
+                symbol: "compute".into(),
+                def_file: Some("lib.py".into()),
+                include_imports,
+                max_chars,
+                ..SymbolRefsRequest::default()
+            },
+            dir.path(),
+            ToolRuntimeConfig::default(),
+            analyzer(),
+        )
+    };
+    let full = run(true, None).await;
+    let (refs, hints) = full
+        .text
+        .split_once("\n## Import hints\n")
+        .expect("module alias");
+    assert!(refs.contains("use.py:2") && refs.contains("use.py:3"));
+    assert_eq!(hints.trim(), "- use.py:1  lib as m");
+    assert!(refs.find("lib.py:2").unwrap() < refs.find("use.py:2").unwrap());
+    assert_eq!(run(false, None).await.text, refs);
+    let exact = refs.chars().count();
+    assert_eq!(run(true, Some(exact)).await.text, refs);
+    let clipped = run(true, Some(exact - 1)).await;
+    assert!(clipped.text.contains("hits omitted"));
+    assert!(!clipped.text.contains("Import hints"));
+}
+
 #[test]
 fn symbol_refs_supports_constructors_test_exclusion_and_scope_filters() {
     let dir = TempDirGuard::new("refs_ctor");
@@ -567,6 +602,7 @@ async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
             file_filter: None,
             max_scan_files: 3,
             exclude_inline_tests: false,
+            evidence_for: None,
         },
     );
     assert!(
@@ -590,6 +626,7 @@ async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
             file_filter: Some(&scope_pred),
             max_scan_files: 3,
             exclude_inline_tests: false,
+            evidence_for: None,
         },
     );
     assert!(

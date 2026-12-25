@@ -98,10 +98,14 @@ pub fn parse_pack_compress_mode(raw: &str) -> Result<PackCompressMode, String> {
 }
 
 pub fn parse_pack_from_json(args: &Value) -> Result<PackRequest, ToolOutput> {
+    parse_pack_args(args, EXAMPLE_PACK_CONTEXT)
+}
+
+fn parse_pack_args(args: &Value, example: &str) -> Result<PackRequest, ToolOutput> {
     let Value::Object(obj) = args else {
         return Err(ToolOutput::err(with_validation_example(
             "Error: 'pack_context' arguments must be a JSON object.",
-            EXAMPLE_PACK_CONTEXT,
+            example,
         )));
     };
 
@@ -129,7 +133,7 @@ pub fn parse_pack_from_json(args: &Value) -> Result<PackRequest, ToolOutput> {
             raw,
             &PathListOptions {
                 tool_name: "pack_context",
-                example_json: EXAMPLE_PACK_CONTEXT,
+                example_json: example,
                 fallback_advice: "supply file or directory paths.",
                 max_items: MAX_PACK_PATHS,
                 item_label: "path string",
@@ -144,7 +148,7 @@ pub fn parse_pack_from_json(args: &Value) -> Result<PackRequest, ToolOutput> {
             "include",
             &PathListOptions {
                 tool_name: "pack_context",
-                example_json: EXAMPLE_PACK_CONTEXT,
+                example_json: example,
                 fallback_advice: "supply include glob patterns.",
                 max_items: MAX_PACK_GLOBS,
                 item_label: "include glob",
@@ -159,7 +163,7 @@ pub fn parse_pack_from_json(args: &Value) -> Result<PackRequest, ToolOutput> {
             "exclude",
             &PathListOptions {
                 tool_name: "pack_context",
-                example_json: EXAMPLE_PACK_CONTEXT,
+                example_json: example,
                 fallback_advice: "supply exclude glob patterns.",
                 max_items: MAX_PACK_GLOBS,
                 item_label: "exclude glob",
@@ -226,7 +230,7 @@ pub(super) async fn run_analyze_pack(
     config: ToolRuntimeConfig,
     ast_analyzer: Arc<dyn AstAnalyzer>,
 ) -> ToolOutput {
-    let request = match parse_pack_from_json(&args) {
+    let request = match parse_pack_args(&args, crate::arguments::PACK_EXAMPLE) {
         Ok(req) => req,
         Err(err) => return err,
     };
@@ -240,16 +244,20 @@ async fn run_request(
     ast_analyzer: Arc<dyn AstAnalyzer>,
     analyze: bool,
 ) -> ToolOutput {
-    let raw_paths =
-        match validate_request_paths(&request.paths, MAX_PACK_PATHS, EXAMPLE_PACK_CONTEXT, false) {
-            Ok(p) => p,
-            Err(err) => return err,
-        };
+    let example = if analyze {
+        crate::arguments::PACK_EXAMPLE
+    } else {
+        EXAMPLE_PACK_CONTEXT
+    };
+    let raw_paths = match validate_request_paths(&request.paths, MAX_PACK_PATHS, example, false) {
+        Ok(p) => p,
+        Err(err) => return err,
+    };
     let want_diff = request.diff || request.base.is_some() || request.staged;
     if raw_paths.is_empty() && request.include.is_empty() && !want_diff {
         return ToolOutput::err(with_validation_example(
             "Error: provide target paths, 'include' globs, or diff/base/staged.",
-            EXAMPLE_PACK_CONTEXT,
+            example,
         ));
     }
     if want_diff

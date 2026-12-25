@@ -494,7 +494,11 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
         assert_ne!(initial_modern["tools"], codex_modern["tools"]);
         let instructions = session.instructions().expect("Codex instructions");
         let preview: String = instructions.chars().take(247).collect();
+        assert!(preview.starts_with("Deps: analyze(action=pack_context,"));
+        assert!(preview.contains("One small file: one read."));
+        assert!(instructions.contains("analyze(action=symbol_refs,symbol,def_file) for aliases"));
         assert!(preview.contains("analyze(cwd,action=task_context,symbol[,def_file])"));
+        assert!(preview.contains("action=pack_context,paths,from_deps"));
         assert!(preview.contains("absolute cwd"));
         assert!(preview.contains("text(r.structuredContent?.text ?? r.content)"));
         assert!(preview.contains("apply_edits"));
@@ -572,8 +576,10 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
                 instructions.contains("absolute cwd")
                     && instructions.contains("analyze(action=task_context,symbol[,def_file])")
                     && instructions.contains("Fixes: query")
+                    && instructions.contains("Deps: pack_context")
                     && instructions.contains("full user permissions")
             );
+            assert!(!instructions.contains("symbol_refs"));
             assert!(!instructions.contains("guide") && instructions.len() < 160);
         }
     }

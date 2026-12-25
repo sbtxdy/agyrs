@@ -29,6 +29,13 @@ fn example_err(msg: &str) -> String {
     with_validation_example(msg, EXAMPLE_BATCH_SEARCH)
 }
 
+fn missing_queries_error() -> String {
+    with_validation_example(
+        "Error: 'queries' must be a non-empty array of search queries (use glob to list files).",
+        r#"{"queries":[{"type":"glob","pattern":"**/*"}]}"#,
+    )
+}
+
 pub fn parse_batch_queries(raw_input: Option<&Value>) -> Result<Vec<Map<String, Value>>, String> {
     let corrupted_root = |value: Value| {
         corrupted_queries_err(&[CorruptedItem {
@@ -45,17 +52,11 @@ pub fn parse_batch_queries(raw_input: Option<&Value>) -> Result<Vec<Map<String, 
         {
             return Err(corrupted_root(raw_input.cloned().unwrap_or(Value::Null)));
         }
-        Err(_) => {
-            return Err(example_err(
-                "Error: 'queries' must be a non-empty array of search queries.",
-            ));
-        }
+        Err(_) => return Err(missing_queries_error()),
     };
 
     if raw_queries.is_empty() {
-        return Err(example_err(
-            "Error: 'queries' must be a non-empty array of search queries.",
-        ));
+        return Err(missing_queries_error());
     }
     if raw_queries.len() > MAX_QUERIES_PER_CALL {
         return Err(format!(

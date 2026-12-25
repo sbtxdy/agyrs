@@ -1,4 +1,4 @@
-//! Per-file import evidence for task_context. Keep it out of cached Bindings.
+//! Per-file import evidence for task_context and pinned symbol_refs. Keep it out of cached Bindings.
 use super::{ImportedModule, ResolvedImport};
 use crate::symbol_query::is_ident_char;
 use agyrs_core::lang::{DepLangFamily, FileLang, detect_file_lang};

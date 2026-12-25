@@ -11,7 +11,7 @@ use serde_json::Value;
 
 pub use crate::render::filter::MAX_SYMBOLS_FILTER;
 pub const MAX_OUTLINES: usize = 40;
-pub const EXAMPLE_QUICK_OUTLINE: &str = r#"{"cwd":"C:\\path\\to\\repo","paths":["src/index.ts"]}"#;
+pub const EXAMPLE_QUICK_OUTLINE: &str = r#"{"paths":["."]}"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutlineRenderMode {

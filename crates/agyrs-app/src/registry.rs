@@ -153,6 +153,7 @@ impl Entry {
         host: HostProfile,
         shell: &ToolFilter,
         reuse: Option<&CodeTools>,
+        has_analyze: bool,
     ) -> Value {
         let mut value = match self.engine {
             Engine::Code(spec) => reuse
@@ -169,6 +170,9 @@ impl Entry {
                 tool_definition_for(self.name, shell).expect("shell catalog entry has a schema")
             }
         };
+        if has_analyze {
+            agyrs_mcp::tools::apply_analyze_guidance(&mut value, host.kind);
+        }
         agyrs_mcp::protocol::apply_tool_metadata(&mut value, eager, host);
         value
     }
@@ -355,6 +359,7 @@ impl Registry {
 
     fn build_definitions(&self, code: Option<&CodeTools>, host: HostProfile) -> Vec<Value> {
         let registered = HostProfile::resolve("");
+        let has_analyze = self.find("analyze").is_some();
         let shell = self.shell_filter();
         self.enabled
             .iter()
@@ -364,7 +369,7 @@ impl Registry {
                 let reuse = code.filter(|_| {
                     tool_host.inline_max_bytes == registered.for_tool(entry.name).inline_max_bytes
                 });
-                entry.definition(eager, tool_host, &shell, reuse)
+                entry.definition(eager, tool_host, &shell, reuse, has_analyze)
             })
             .collect()
     }
@@ -527,7 +532,13 @@ impl Registry {
                 Some(kind) => HostProfile::for_plugin_tool(kind, e.name),
                 None => environment.for_tool(e.name),
             };
-            let mut value = e.definition(self.is_eager_for(host.kind, e.name), host, &shell, None);
+            let mut value = e.definition(
+                self.is_eager_for(host.kind, e.name),
+                host,
+                &shell,
+                None,
+                self.find("analyze").is_some(),
+            );
             if let Some(name) = e.cli {
                 value["cli_subcommand"] = json!(name);
             }
@@ -745,7 +756,7 @@ mod tests {
                     (HostKind::Codex, "read_slices") => read_limit,
                     _ => host.inline_max_bytes,
                 };
-                let original = match entry.engine {
+                let mut original = match entry.engine {
                     Engine::Code(spec) => spec.build_definition_with_capabilities(
                         limit,
                         defaults.can_execute(),
@@ -761,6 +772,7 @@ mod tests {
                             .is_none()
                     );
                 }
+                agyrs_mcp::tools::apply_analyze_guidance(&mut original, kind);
                 for field in ["inputSchema", "description", "annotations"] {
                     assert_eq!(
                         schema[field], original[field],
@@ -1005,7 +1017,7 @@ mod tests {
             inline_max_bytes,
         };
         let default_eager =
-            batch_search.definition(true, generic(DEFAULT_INLINE_MAX_BYTES), &shell, None);
+            batch_search.definition(true, generic(DEFAULT_INLINE_MAX_BYTES), &shell, None, true);
         assert_eq!(default_eager["_meta"]["anthropic/alwaysLoad"], true);
         assert!(
             default_eager["_meta"]
@@ -1014,16 +1026,16 @@ mod tests {
             "default inline budget must not inflate Turn-0 schema bytes"
         );
         let default_lazy =
-            checkpoint.definition(false, generic(DEFAULT_INLINE_MAX_BYTES), &shell, None);
+            checkpoint.definition(false, generic(DEFAULT_INLINE_MAX_BYTES), &shell, None, true);
         assert!(default_lazy.get("_meta").is_none());
 
-        let raised_eager = batch_search.definition(true, generic(65_536), &shell, None);
+        let raised_eager = batch_search.definition(true, generic(65_536), &shell, None, true);
         assert_eq!(raised_eager["_meta"]["anthropic/alwaysLoad"], true);
         assert_eq!(
             raised_eager["_meta"]["anthropic/maxResultSizeChars"],
             65_536
         );
-        let raised_lazy = checkpoint.definition(false, generic(65_536), &shell, None);
+        let raised_lazy = checkpoint.definition(false, generic(65_536), &shell, None, true);
         assert_eq!(raised_lazy["_meta"]["anthropic/maxResultSizeChars"], 65_536);
     }
 

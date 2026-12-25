@@ -56,7 +56,8 @@ fn parse_action_and_strip(args: Value) -> Result<(AnalyzeAction, Map<String, Val
     let action = match map.remove("action") {
         None | Some(Value::Null) => {
             return Err(ToolOutput::err(format!(
-                "Error: missing required 'action' string (allowed: [{allowed}])."
+                "Error: missing required 'action' string (allowed: [{allowed}]).\nMap: {{\"action\":\"task_context\"}}\nFile with dependencies: {}",
+                crate::arguments::PACK_EXAMPLE
             )));
         }
         Some(Value::String(raw)) => {

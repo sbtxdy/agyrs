@@ -1,6 +1,7 @@
 mod analyze_schema;
 mod edit_schema;
 pub(crate) use analyze_schema::ANALYZE_PATH_LIMITS;
+pub use analyze_schema::apply_analyze_guidance;
 use analyze_schema::build_analyze_definition;
 pub use edit_schema::build_apply_edits_definition;
 
@@ -548,12 +549,12 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         ""
     };
     let query_props = json!({
-        "type": s_enum(&["text", "regex", "glob", "git", "fuzzy", "symbol", "ast"], "fuzzy for paths, symbol for names/paths/docs."),
+        "type": s_enum(&["text", "regex", "glob", "git", "fuzzy", "symbol", "ast"], "fuzzy: paths. symbol: names/paths/docs."),
         "language": s_str(format!("Required for ast only ($X, $_, $$$ARGS). rs/js/ts/tsx/py/go/c/cpp{csharp}/ps1/java/bash.")),
         "pattern": s_str("Nonempty pattern, terms or read-only git args."),
         "path": {"type":"string"},
         "glob": s_str("Exclude with !dir/."),
-        "kind": s_enum(&["file", "directory", "all"], "Glob only. Default file."),
+        "kind": s_enum(&["file", "directory", "all"], "Glob. Default file."),
         "max_depth": s_int(MIN_MAX_DEPTH, Some(MAX_MAX_DEPTH), "Omit for git."),
         "multiline": s_bool("Text/regex."),
         "output_mode": s_enum(&["content", "files_with_matches", "count", "summary", "totals"], "Default content."),
@@ -567,8 +568,8 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "with_stats": s_bool("Glob line counts and sizes."),
         "encoding": s_str(SOURCE_ENCODINGS),
         "word_boundary": s_bool("ASCII identifier boundaries."),
-        "enclosing": s_bool("Text/regex AST labels. For totals omit or filter by enclosing_role=def/ref."),
-        "definition_body": s_bool("Text/regex content, def/all. Adds source + rev or use read_slices."),
+        "enclosing": s_bool("Text/regex AST labels. For totals omit or set enclosing_role=def/ref."),
+        "definition_body": s_bool("Text/regex content, def/all. Source + rev."),
         "exclude_tests": s_bool("Skip test files."),
         "enclosing_role": s_enum(&["all", "def", "ref"], "Text/regex AST role."),
         "exclude_comments": {"type":"boolean"},
@@ -578,7 +579,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "name": "batch_search",
         "title": "Batch search",
         "description": format!(
-            "Search ({inline_max_bytes}B). All calls: include aliases. If enabled, analyze task_context: symbol for impact, query first for fixes. queries[].output_mode: text/regex/glob/ast. max_depth."
+            "Search files and code. Files: {{\"queries\":[{{\"type\":\"glob\",\"pattern\":\"**/*\"}}]}}. All calls: check aliases. queries[].output_mode: text/regex/glob/ast. max_depth. {inline_max_bytes}B."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
@@ -613,7 +614,7 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
         "name": "quick_outline",
         "title": "Quick AST outline",
         "description": format!(
-            "AST outlines by view/kinds ({inline_max_bytes}B). Match Parent.member/Parent::member. Use signatures for compact type fields."
+            "AST outlines by view/kinds ({inline_max_bytes}B). Directory: {{\"paths\":[\".\"]}}. Match Parent.member/Parent::member. Use signatures for compact type fields."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
@@ -771,7 +772,12 @@ pub fn register_default_tools(
 impl RegisteredTool {
     /// Rebuild only catalog definitions with their original execution and handoff capabilities.
     /// A caller may register its own definition under a built-in name.
-    pub(crate) fn definition_for(&self, registered: HostProfile, host: HostProfile) -> Value {
+    pub(crate) fn definition_for(
+        &self,
+        registered: HostProfile,
+        host: HostProfile,
+        has_analyze: bool,
+    ) -> Value {
         let before = registered.for_tool(&self.name).inline_max_bytes;
         let effective = host.for_tool(&self.name);
         let after = effective.inline_max_bytes;
@@ -790,6 +796,9 @@ impl RegisteredTool {
                 } else {
                     self.definition.clone()
                 };
+                if has_analyze {
+                    apply_analyze_guidance(&mut definition, effective.kind);
+                }
                 if effective.kind != HostKind::Generic {
                     crate::schema::apply_tool_metadata(&mut definition, false, effective);
                 }
@@ -1373,12 +1382,12 @@ mod tests {
             inline_max_bytes: agyrs_core::limits::ANTIGRAVITY_INLINE_MAX_BYTES,
         };
 
-        let codex_def = read_slices.definition_for(registered, codex);
+        let codex_def = read_slices.definition_for(registered, codex, true);
         assert_eq!(
             codex_def["_meta"]["anthropic/maxResultSizeChars"],
             json!(codex.for_tool("read_slices").inline_max_bytes)
         );
-        let agy_def = read_slices.definition_for(registered, agy);
+        let agy_def = read_slices.definition_for(registered, agy, true);
         assert!(agy_def.get("_meta").is_none(), "{agy_def}");
     }
 }

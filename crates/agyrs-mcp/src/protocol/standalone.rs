@@ -76,10 +76,11 @@ impl McpServer {
 
     fn definitions(&self, host: HostProfile) -> Vec<Value> {
         let registered = HostProfile::resolve("");
+        let has_analyze = self.code.has_tool("analyze");
         self.code
             .tools
             .iter()
-            .map(|tool| tool.definition_for(registered, host))
+            .map(|tool| tool.definition_for(registered, host, has_analyze))
             .collect()
     }
 

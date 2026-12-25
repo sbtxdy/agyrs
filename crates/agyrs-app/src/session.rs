@@ -215,7 +215,8 @@ impl McpHandler for UnifiedSession {
     fn instructions(&self) -> Option<Cow<'_, str>> {
         let host = self.shell.host_profile().kind;
         const CWD: &str = "Always pass absolute cwd when the tool accepts it.";
-        const ROUTE: &str = "Impact: analyze(action=task_context,symbol[,def_file]). Fixes: query.";
+        const ROUTE: &str =
+            "analyze(action=task_context,symbol[,def_file]). Fixes: query. Deps: pack_context.";
         let has_analyze = self.registry.find("analyze").is_some();
         if host == HostKind::Antigravity {
             let mut hints = "Pass absolute cwd.".to_owned();
@@ -224,7 +225,7 @@ impl McpHandler for UnifiedSession {
                 hints.push_str(ROUTE);
             }
             if self.registry.can_execute() {
-                hints.push_str(" Shell runs unsandboxed with full user permissions.");
+                hints.push_str(" Shell unsandboxed, full user permissions.");
             }
             return Some(Cow::Owned(hints));
         }
@@ -236,12 +237,13 @@ impl McpHandler for UnifiedSession {
                 // The Code Mode namespace preview can cut off arguments and result handling.
                 if has_analyze {
                     sections.push(
-                        "Caller + test examples: analyze(cwd,action=task_context,symbol[,def_file])."
+                        "Deps: analyze(action=pack_context,paths,from_deps=2). Impact: analyze(cwd,action=task_context,symbol[,def_file])."
                             .to_owned(),
                     );
                 }
-                sections.push(CWD.to_string());
-                sections.push("JS: text(r.structuredContent?.text ?? r.content).".to_owned());
+                sections.push("One small file: one read.".to_owned());
+                sections.push("Use absolute cwd if accepted.".to_owned());
+                sections.push("text(r.structuredContent?.text ?? r.content).".to_owned());
             }
             let tools = self
                 .registry
@@ -250,7 +252,14 @@ impl McpHandler for UnifiedSession {
                 .filter(|name| !Registry::is_shell_name(name))
                 .collect::<Vec<_>>()
                 .join(", ");
-            sections.push(if self.registry.can_edit() {
+            sections.push(if codex_code {
+                let mode = if self.registry.can_edit() {
+                    "Edit"
+                } else {
+                    "Read-only"
+                };
+                format!("{mode}: {tools}.")
+            } else if self.registry.can_edit() {
                 format!("Inspect and edit workspace source (tools: {tools}).")
             } else {
                 format!("Inspect workspace source (read-only; tools: {tools}).")
@@ -258,11 +267,11 @@ impl McpHandler for UnifiedSession {
             if codex_code {
                 if has_analyze {
                     sections.push(
-                        "For exhaustive calls search aliases too. For unfamiliar fixes use query."
+                        "All call sites: analyze(action=symbol_refs,symbol,def_file) for aliases. Production: exclude_tests=true. Use inline calls and import hints. Only recheck unclear bindings or gaps. Fixes: query."
                             .to_owned(),
                     );
                 }
-                sections.push("Long Code Mode results: store(key,r) then load(key).".to_owned());
+                sections.push("Long results: store(key,r) then load(key).".to_owned());
             }
         }
         if self.registry.has_shell() {

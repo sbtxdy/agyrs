@@ -7,43 +7,53 @@ description: Explore code with agyrs batch_search, quick_outline, read_slices, i
 
 ## SessionStart snapshot first
 
-- Reuse the `[agyrs startup snapshot]` first. Subagents omit `Git:` and `Diff:`.
-- Pass absolute `cwd` where supported. Read small known targets directly.
-- Checks and LSPs are hints. Hooks leave LSPs idle. Named sessions show external changes, signature drift and warm diagnostics.
+- Start with `[agyrs startup snapshot]`. Subagents omit `Git:` and `Diff:`.
+- Pass absolute `cwd` where supported. Read one small known file directly.
+- Checks and LSPs are hints. Hooks keep LSPs idle. Named sessions show external edits, signature drift and warm diagnostics.
 - Replay `cursor.tool` with exact `cursor.arguments` in the same session and `cwd`. `inspect`/`trace` may spill. Restart on drift.
 <!-- agyrs:host=codex -->
-- In Codex, discover deferred tools by `agyrs` + name. Emit `structuredContent.text` via `text(r.structuredContent?.text ?? r.content)`. `720:` = line 720.
-- `store(key,r)` before long output. Recover gaps via `load(key)`.
-- Reuse state via `bin/agyrs.exe` with `AGYRS_IPC_DIR=%LOCALAPPDATA%\agyrs-codex\ipc` and `AGYRS_PLUGIN_DATA=%LOCALAPPDATA%\agyrs-codex\data`.
+- In Codex, discover deferred tools by `agyrs` + name. `structuredContent.text`: `text(r.structuredContent?.text ?? r.content)`. `720:` = line 720.
+- Long output: `store(key,r)` then `load(key)`.
+- Reuse: `bin/agyrs.exe` with `AGYRS_IPC_DIR=%LOCALAPPDATA%\agyrs-codex\ipc` and `AGYRS_PLUGIN_DATA=%LOCALAPPDATA%\agyrs-codex\data`.
 <!-- agyrs:end -->
 
 ## `analyze` — Orientation and impact
 
-- Impact (callers + tests): `{"action":"task_context","symbol":"name","def_file":"path"}` (file optional). Omissions: `symbol_refs`. Separate calls, registrations, values and uncertain refs.
-- Unfamiliar fixes: use `task_context` with `query` (verb + subject) instead. Omit both for a map. Retry weak hits by name or file. Reuse `view_rev` as `since_rev` only for the same query. Edit with file `rev`.
-- Check `scan_complete`, `results_omitted`, `reasons` and truncation notices. `complete` covers the report or spill read.
-- `affected_tests` takes `paths`. `history_impact:true` adds Git co-changes. After edits use `diff_impact` with `with_tests:true`. Zero tests give no coverage.
+- Callers + tests: `{"action":"task_context","symbol":"name","def_file":"path"}` (file optional). Check binding, role and gaps.
+<!-- agyrs:host=generic -->
+- All calls: check the symbol and its aliases with `symbol_refs` and `def_file`.
+<!-- agyrs:end -->
+<!-- agyrs:host=codex -->
+- All calls: `symbol_refs` + `symbol` + `def_file` for aliases. Production: `exclude_tests:true`. Check gaps or ambiguity only.
+<!-- agyrs:end -->
+- Fixes: `task_context` + `query` (verb + subject). Neither: map. Retry weak hits by name/file. Same query: `view_rev` → `since_rev`. Edits use file `rev`.
+- Check `scan_complete`, `results_omitted`, `reasons` and truncation. `complete` covers the report or spill read.
+- `affected_tests`: `paths`. `history_impact:true` adds Git co-changes. After edits: `diff_impact` + `with_tests:true`. Zero tests give no coverage.
 - Read-only `patch_impact` takes `patch` (`*** Begin Patch` … `*** End Patch`) and optional `with_tests:true`. Check revisions and coverage.
-- `dep_graph` maps imports. Check `pack_context` tags `[full]`, `[skeleton]`, `[omitted]`.
+- `dep_graph` maps imports. Entry + two hops: `{"action":"pack_context","paths":["src/main.ts"],"from_deps":2}`. Reuse `[full]`. Fill gaps only (`[skeleton]`, `[omitted]`, truncation).
 - `lsp_status` skips startup. `semantic_refs` and `diagnostics` use LSP with labeled AST fallback. Diagnostics default to 20 dirty files. See `allowed` or `agyrs analyze <action> --help`.
-- `semantic_refs` uses `path` for position and `paths` for scope. A lone `paths` file (`agyrs analyze semantic_refs --path`) with a definition or `line` expands to the workspace. A caller with just `symbol` stays scoped. Scope CLI results via `agyrs semantic-refs --scope`.
+- `semantic_refs` uses `path` for position and `paths` for scope. One `paths` file (`agyrs analyze semantic_refs --path`) + definition or `line`: workspace-wide. Caller file + `symbol` alone: scoped. CLI scope: `agyrs semantic-refs --scope`.
 
 ## `inspect` — One definition and its callers
-
 <!-- agyrs:host=codex -->
-See `agyrs inspect` or `agyrs schema --host codex mcp__agyrs__inspect`.
+
+`agyrs inspect` or `agyrs schema --host codex mcp__agyrs__inspect`.
 <!-- agyrs:end -->
 
-Pass `symbol` and optional `path` or a file position (1-based line, 0-based UTF-16 column). `mode:"static"` finds definitions, callers and tests without LSP. For hover or implementations use `warm` (ready server), `auto` (default, lazy with fallback) or `required` (needs semantics). Set `timeout_ms` or `type_hints:true`. Preheat with `warmup:true` and `path` only.
+`symbol` + optional `path` or file position (1-based line, 0-based UTF-16 column). `mode:"static"`: definitions, callers and tests without LSP. Hover/implementations: `warm` (ready), `auto` (default, lazy + fallback), `required` (semantic). `timeout_ms`, `type_hints:true`. Preheat: `warmup:true` + `path`.
 
 ## `batch_search` — Locate candidates
 
+<!-- agyrs:host=antigravity -->
+- All calls: search for the symbol and its aliases, skip impact.
+<!-- agyrs:end -->
+- Files: `{"queries":[{"type":"glob","pattern":"**/*"}]}`. Narrow large globs.
 - `fuzzy` ranks paths (default 10), `symbol` ranks definitions (`Type::method`), `git` is read-only. Omit `output_mode`.
 - `text`/`regex`/`glob`/`ast` support `output_mode:"totals"` per query, `"summary"` for detail or `"count"` per file (per directory for `glob`).
 - `text`/`regex` allow `enclosing:true` in `content`, `count` or `summary`. Filter totals via `enclosing_role:"def"` or `"ref"`. `definition_body:true` requires `content` and role `def` or `all`.
 - `{"type":"ast","language":"ts","pattern":"pair($X,$X)"}` matches repeated subtrees. `$_` skips one node and `$$$ARGS` captures a list. Ranges are half-open UTF-8 bytes after BOM removal and CRLF normalization. Captures can clip. Edit with source `rev`.
-- `query_index` starts at 1. Restart on revision mismatch.
-- Save `next_results` until the spill is read. For `format:"jsonl"` use `start_line` through `end_line`. Narrow or raise the budget if no cursor.
+- 1-based `query_index`. Restart on rev mismatch.
+- Keep `next_results` through spill reads. `format:"jsonl"`: `start_line` to `end_line`. No cursor: narrow or raise budget.
 - `[lexical]` means text, `[static]` syntax or graph, `[semantic]` LSP. Check `[partial]` and `[weak match; missing: …]`. `[incomplete scan: ...]` counts are lower bounds. Narrow `path`/`glob`, set `encoding` for `text`/`regex`/`ast` or search one file (50 MiB cap).
 
 ## `quick_outline` — Large-file AST navigation

@@ -55,6 +55,10 @@ fn group_bucket(priority: u8) -> u8 {
     if priority >= 2 { 2 } else { priority }
 }
 
+fn omission_footer(omitted: usize) -> String {
+    format!("\n... (+{omitted} more hits omitted; narrow paths or raise max_chars)")
+}
+
 pub(crate) fn render_symbol_refs(input: &RefsRenderInput<'_>, budget: DualBudget) -> Report {
     let file_count = input
         .hits
@@ -122,6 +126,8 @@ pub(crate) fn render_symbol_refs(input: &RefsRenderInput<'_>, budget: DualBudget
     let mut out = header;
     let total_shown_candidates = input.hits.len();
     let mut rendered_hits = 0usize;
+    // Remember a safe cut for the footer, but first try to fit every hit.
+    let mut fallback = (out.len(), 0);
     let mut current_bucket: Option<u8> = None;
 
     for hit in input.hits {
@@ -144,28 +150,51 @@ pub(crate) fn render_symbol_refs(input: &RefsRenderInput<'_>, budget: DualBudget
             hit.kind.label()
         );
 
-        let rem = total_shown_candidates.saturating_sub(rendered_hits + 1);
-        let reserve = if rem > 0 {
-            format!("\n... (+{rem} more hits omitted; narrow paths or raise max_chars)")
-        } else {
-            String::new()
-        };
-        if budget.fits_joined(&out, &chunk, &reserve) {
-            out.push_str(&chunk);
-            current_bucket = Some(bucket);
-            rendered_hits += 1;
-        } else {
+        if !budget.fits_joined(&out, &chunk, "") {
+            out.truncate(fallback.0);
+            rendered_hits = fallback.1;
             break;
+        }
+        out.push_str(&chunk);
+        current_bucket = Some(bucket);
+        rendered_hits += 1;
+        let remaining = total_shown_candidates - rendered_hits;
+        if remaining > 0 && budget.sub(&out).fits(&omission_footer(remaining)) {
+            fallback = (out.len(), rendered_hits);
         }
     }
 
     let omitted = total_shown_candidates.saturating_sub(rendered_hits);
     if omitted > 0 {
         coverage.omit("output_budget");
-        let footer =
-            format!("\n... (+{omitted} more hits omitted; narrow paths or raise max_chars)");
+        let footer = omission_footer(omitted);
         if budget.sub(&out).fits(&footer) {
             out.push_str(&footer);
+        }
+    } else if input.include_imports {
+        // Module aliases may never spell the searched name on their import line.
+        // Spend only leftover space so hints cannot displace actual references.
+        let mut heading = "\n## Import hints\n";
+        let mut shown = BTreeSet::new();
+        for hit in input.hits {
+            let Some(clue) = &hit.import else { continue };
+            if hit.priority != 0 || !shown.insert((&hit.rel_path, clue.line, &clue.local)) {
+                continue;
+            }
+            if input
+                .hits
+                .iter()
+                .any(|row| row.rel_path == hit.rel_path && row.line == clue.line)
+            {
+                continue;
+            }
+            let hint = format!("- {}:{}  {}\n", hit.rel_path, clue.line, clue.description);
+            if !budget.fits_joined(&out, heading, &hint) {
+                break;
+            }
+            out.push_str(heading);
+            heading = "";
+            out.push_str(&hint);
         }
     }
 

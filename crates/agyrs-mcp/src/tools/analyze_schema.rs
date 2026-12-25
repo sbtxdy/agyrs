@@ -7,6 +7,7 @@ use agyrs_analyze::{
     MAX_PACK_FILES, MAX_PACK_GLOBS, MAX_PACK_PATHS, MAX_REFS_PATHS, MAX_REFS_RESULTS,
     MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES, MIN_REFS_RESULTS,
 };
+use agyrs_core::limits::HostKind;
 use serde_json::{Map, Value, json};
 
 // `paths` serves multiple actions. The flat MCP schema accepts their union.
@@ -19,6 +20,35 @@ pub(crate) const ANALYZE_PATH_LIMITS: &[(&str, usize)] = &[
     ("semantic_refs", MAX_REFS_PATHS),
     ("diagnostics", crate::lsp_tools::MAX_DIAG_PATHS),
 ];
+
+/// Add cross-tool examples only after the host and enabled catalog are known.
+pub fn apply_analyze_guidance(tool: &mut Value, host: HostKind) {
+    let search = match tool["name"].as_str() {
+        Some("batch_search") => true,
+        Some("quick_outline") => false,
+        _ => return,
+    };
+    let Value::String(description) = &mut tool["description"] else {
+        return;
+    };
+    if search {
+        if host == HostKind::Codex {
+            description.push_str(" For aliases use analyze(action=symbol_refs,symbol,def_file).");
+        }
+        description.push_str(
+            " If enabled, analyze task_context: symbol for impact, query first for fixes.",
+        );
+    }
+    if host == HostKind::Antigravity {
+        description.push_str(
+            " Read the entry file and local imports together (no separate entry read, fill gaps afterward): call_mcp_tool on this server, ToolName=analyze, Arguments: ",
+        );
+    } else {
+        description.push_str(" Multi-hop dependencies: analyze ");
+    }
+    description.push_str(agyrs_analyze::arguments::PACK_EXAMPLE);
+    description.push('.');
+}
 
 pub(super) fn build_analyze_definition(inline_max_bytes: usize) -> Value {
     let max_paths = ANALYZE_PATH_LIMITS
@@ -168,7 +198,7 @@ pub(super) fn build_analyze_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "analyze",
         "title": "Analyze repository",
-        "description": format!("task_context: symbol[,def_file] for caller and test examples, query for fixes, neither for map. For exhaustive references check aliases. Limit {inline_max_bytes}B."),
+        "description": format!("task_context: symbol[,def_file] for caller/test examples, query for fixes, neither for map. symbol_refs ranks aliases with symbol and def_file. Verify bindings and coverage. Bundle imports: {}. Limit {inline_max_bytes}B.", agyrs_analyze::arguments::PACK_EXAMPLE),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object",
