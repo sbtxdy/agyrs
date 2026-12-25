@@ -134,6 +134,7 @@ pub(super) async fn append(
             let mut ranked: Vec<_> = history.tests.into_iter().collect();
             ranked.sort_by_key(|(_, (count, weight))| Reverse((*weight, *count)));
             let mut shown = 0;
+            let canon_root = canonicalize_best_effort(root);
             for (path, (count, _)) in ranked {
                 if Instant::now() >= deadline {
                     section.push_str("\n[partial] time limit reached");
@@ -141,7 +142,7 @@ pub(super) async fn append(
                     break;
                 }
                 let file = root.join(path);
-                if rel_posix_under(root, &canonicalize_best_effort(&file)).is_none()
+                if rel_posix_under(&canon_root, &canonicalize_best_effort(&file)).is_none()
                     || !file.is_file()
                 {
                     continue;

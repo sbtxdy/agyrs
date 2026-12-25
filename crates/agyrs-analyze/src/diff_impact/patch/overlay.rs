@@ -61,7 +61,8 @@ fn checked_path(root: &Path, raw: &str, create: bool) -> Result<String, String> 
     if !create && !exists {
         return Err(format!("source does not exist: {raw}"));
     }
-    rel_posix_under(root, &canonicalize_best_effort(&root.join(&rel))).ok_or_else(outside)
+    let canon_root = canonicalize_best_effort(root);
+    rel_posix_under(&canon_root, &canonicalize_best_effort(&root.join(&rel))).ok_or_else(outside)
 }
 
 fn source_text(root: &Path, rel: &str) -> Result<String, String> {
