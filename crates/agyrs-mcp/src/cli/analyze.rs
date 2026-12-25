@@ -32,7 +32,7 @@ use std::sync::Arc;
 const ACTION_FLAGS: &[(&str, &str)] = &[
     (
         "patch",
-        "--patch <TEXT>           Preview a Codex *** Begin Patch block in memory",
+        "--patch <TEXT>           Preview one or more Codex *** Begin Patch blocks on the same base",
     ),
     (
         "query",

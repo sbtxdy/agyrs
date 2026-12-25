@@ -7,9 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
+- Preview independent Codex patch blocks together with `patch_impact`. Separate complete blocks with newlines. Disjoint edits share one base and overlapping edits report block numbers. Cross-block hints on edited lines precede caller display limits. JS/TS previews follow named imports and one re-export hop, flag imports of moved or deleted files, and compare simple TypeScript argument counts.
 - Show how to read an entry file and its imports together with `analyze` and `pack_context`, list files with glob queries and read small known files directly in Codex. For all call sites, Codex starts with `symbol_refs` and `def_file`. Antigravity searches for the symbol and its aliases with `batch_search`. With imports and all declarations shown, pinned static references use spare space for missing alias hints. Missing arguments now include examples for file discovery and dependency packing.
 
 ### Fixed
+- Flag edited JS/TS named imports that still request a removed public alias from an explicit re-export list in another patch. Skip ambiguous replacements such as wildcard exports.
 - Keep filtered log matches, byte offsets, batch output and job handles recoverable within the host response limit. Follow the returned cursor to read additional job IDs.
 - Refresh language diagnostics after Windows case-only renames and writes under a nested writable directory shared by two hosts.
 - Migrate old tool selections and Bash overrides during plugin upgrades. Report differences between custom Codex hooks and the installed cache.

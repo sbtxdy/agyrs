@@ -7,6 +7,7 @@ const MAX_PATCH_LINES: usize = 50_000;
 const EOF: &str = "*** End of File";
 
 pub(super) struct Section<'a> {
+    pub block: usize,
     pub status: FileDiffStatus,
     pub path: &'a str,
     pub destination: Option<&'a str>,
@@ -28,7 +29,21 @@ pub(super) fn parse(patch: &str) -> Result<Vec<Section<'_>>, String> {
     }
     let mut lines = lines.peekable();
     let mut sections = Vec::new();
+    let mut block = 1;
+    let mut first = 0;
     while let Some(header) = lines.next() {
+        if header == "*** End Patch" {
+            if sections.len() == first {
+                return Err(format!("empty patch P{block}"));
+            }
+            while lines.next_if(|line| line.trim().is_empty()).is_some() {}
+            block += 1;
+            if lines.next() != Some("*** Begin Patch") {
+                return Err(format!("expected *** Begin Patch for P{block}"));
+            }
+            first = sections.len();
+            continue;
+        }
         if sections.len() >= super::super::MAX_DIFF_IMPACT_PATHS {
             return Err(format!(
                 "file limit exceeded ({})",
@@ -60,13 +75,14 @@ pub(super) fn parse(patch: &str) -> Result<Vec<Section<'_>>, String> {
             body.push(line);
         }
         sections.push(Section {
+            block,
             status,
             path,
             destination,
             body,
         });
     }
-    if sections.is_empty() {
+    if sections.len() == first {
         return Err("empty patch".into());
     }
     Ok(sections)
@@ -132,15 +148,25 @@ fn locate(
     Err(format!("context mismatch after line {from}"))
 }
 
-fn update(
-    source: &str,
-    body: &[&str],
-    diff: &mut ParsedFileDiff,
+struct Replacement<'a> {
+    pos: usize,
+    block: usize,
+    change: &'a [&'a str],
+    removed: usize,
+}
+
+fn locate_changes<'a>(
+    lines: &[&str],
+    section: &'a Section<'a>,
     deadline: Instant,
-) -> Result<String, String> {
-    let lines: Vec<_> = source.lines().collect();
+    replacements: &mut Vec<Replacement<'a>>,
+    mut context: Option<&mut std::collections::HashMap<usize, usize>>,
+) -> Result<(), String> {
+    let body = &section.body[..];
+    if body.is_empty() {
+        return Err("empty Update File".into());
+    }
     let mut cursor = 0;
-    let mut replacements = Vec::new();
     let mut rest = body;
     let mut hunk = 0;
     while !rest.is_empty() {
@@ -154,9 +180,12 @@ fn update(
             let Some(anchor) = header.strip_prefix("@@ ") else {
                 break;
             };
-            from = locate(&lines, &[anchor], from, false, deadline)
+            from = locate(lines, &[anchor], from, false, deadline)
                 .map_err(|e| format!("hunk {hunk} anchor: {e}"))?
                 + 1;
+            if let Some(read) = context.as_mut() {
+                read.insert(from - 1, section.block);
+            }
             rest = tail;
         }
         let end = rest
@@ -195,25 +224,136 @@ fn update(
             cursor = from;
             if anchored { from } else { lines.len() }
         } else {
-            let pos = locate(&lines, &expected, from, eof, deadline)
+            let pos = locate(lines, &expected, from, eof, deadline)
                 .map_err(|e| format!("hunk {hunk}: {e}"))?;
             cursor = pos + expected.len();
             pos
         };
+        if let Some(read) = context.as_mut() {
+            let mut line = pos;
+            for value in block {
+                if value.starts_with('+') {
+                    continue;
+                }
+                if !value.starts_with('-') {
+                    read.insert(line, section.block);
+                }
+                line += 1;
+            }
+        }
         // Keep actual context from the file even for a whitespace-tolerant match.
         for change in block.split(|line| line.is_empty() || line.starts_with(' ')) {
             if !change.is_empty() {
-                replacements.push((pos, change));
-                pos += change.iter().filter(|line| line.starts_with('-')).count();
+                let removed = change.iter().filter(|line| line.starts_with('-')).count();
+                replacements.push(Replacement {
+                    pos,
+                    block: section.block,
+                    change,
+                    removed,
+                });
+                pos += removed;
             }
             pos += 1;
         }
     }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct Owners {
+    pub blocks: Vec<usize>,
+    pub old: Vec<(LineRange, usize)>,
+    pub new: Vec<(LineRange, usize)>,
+}
+
+fn update(
+    source: &str,
+    sections: &[Section<'_>],
+    diff: &mut ParsedFileDiff,
+    owners: &mut Owners,
+    deadline: Instant,
+) -> Result<String, String> {
+    let lines: Vec<_> = source.lines().collect();
+    let mut replacements = Vec::new();
+    let mut context = (sections.len() > 1).then(std::collections::HashMap::new);
+    for section in sections {
+        locate_changes(
+            &lines,
+            section,
+            deadline,
+            &mut replacements,
+            context.as_mut(),
+        )
+        .map_err(|e| {
+            if sections.len() > 1 {
+                format!("P{}: {e}", section.block)
+            } else {
+                e
+            }
+        })?;
+    }
+    // Shared context is fine, but deleting another block's anchor is not.
+    if let Some(read) = context {
+        for edit in &replacements {
+            for line in edit.pos..edit.pos + edit.removed {
+                if let Some(&other) = read.get(&line)
+                    && other != edit.block
+                {
+                    return Err(format!(
+                        "conflict P{}/P{} at base context line {}",
+                        edit.block.min(other),
+                        edit.block.max(other),
+                        line + 1
+                    ));
+                }
+            }
+        }
+    }
     // Equal positions retain patch order, including multiple EOF insertions.
-    replacements.sort_by_key(|(pos, _)| *pos);
+    replacements.sort_by_key(|edit| edit.pos);
     let mut output = Vec::new();
     let mut cursor = 0;
-    for (pos, change) in replacements {
+    let mut previous: Option<(usize, usize)> = None;
+    for Replacement {
+        pos,
+        block,
+        change,
+        removed,
+    } in replacements
+    {
+        if let Some((last, owner)) = previous
+            && (pos < cursor || (pos == last && owner != block))
+        {
+            return Err(format!(
+                "conflict P{}/P{} at base line {}",
+                owner.min(block),
+                owner.max(block),
+                pos + 1
+            ));
+        }
+        previous = Some((pos, block));
+        if sections.len() > 1 {
+            let added = change.len() - removed;
+            if removed > 0 {
+                owners.old.push((
+                    LineRange {
+                        start: pos + 1,
+                        end: pos + removed,
+                    },
+                    block,
+                ));
+            }
+            if added > 0 {
+                let start = output.len() + pos - cursor + 1;
+                owners.new.push((
+                    LineRange {
+                        start,
+                        end: start + added - 1,
+                    },
+                    block,
+                ));
+            }
+        }
         output.extend_from_slice(&lines[cursor..pos]);
         cursor = pos;
         for &line in change {
@@ -241,48 +381,47 @@ fn update(
     Ok(text)
 }
 
-impl Section<'_> {
-    pub(super) fn apply(
-        &self,
-        source: &str,
-        diff: &mut ParsedFileDiff,
-        deadline: Instant,
-    ) -> Result<Option<String>, String> {
-        match self.status {
-            FileDiffStatus::Added => {
-                let mut text = String::new();
-                for line in &self.body {
-                    let added = line
-                        .strip_prefix('+')
-                        .ok_or("Add File lines must start with '+'")?;
-                    text.push_str(added);
-                    text.push('\n');
-                }
-                diff.added_lines = self.body.len();
-                if diff.added_lines > 0 {
-                    diff.new_ranges.push(LineRange {
-                        start: 1,
-                        end: diff.added_lines,
-                    });
-                }
-                Ok(Some(text))
+pub(super) fn apply(
+    sections: &[Section<'_>],
+    owners: &mut Owners,
+    source: &str,
+    diff: &mut ParsedFileDiff,
+    deadline: Instant,
+) -> Result<Option<String>, String> {
+    let section = &sections[0];
+    match section.status {
+        FileDiffStatus::Added => {
+            let mut text = String::new();
+            for line in &section.body {
+                let added = line
+                    .strip_prefix('+')
+                    .ok_or("Add File lines must start with '+'")?;
+                text.push_str(added);
+                text.push('\n');
             }
-            FileDiffStatus::Deleted => {
-                if !self.body.is_empty() {
-                    return Err("unexpected Delete File body".into());
-                }
-                diff.removed_lines = source.lines().count();
-                if diff.removed_lines > 0 {
-                    diff.old_ranges.push(LineRange {
-                        start: 1,
-                        end: diff.removed_lines,
-                    });
-                }
-                Ok(None)
+            diff.added_lines = section.body.len();
+            if diff.added_lines > 0 {
+                diff.new_ranges.push(LineRange {
+                    start: 1,
+                    end: diff.added_lines,
+                });
             }
-            FileDiffStatus::Renamed if self.body.is_empty() => Ok(Some(source.to_owned())),
-            FileDiffStatus::Modified if self.body.is_empty() => Err("empty Update File".into()),
-            _ => update(source, &self.body, diff, deadline).map(Some),
+            Ok(Some(text))
         }
+        FileDiffStatus::Deleted => {
+            if !section.body.is_empty() {
+                return Err("unexpected Delete File body".into());
+            }
+            diff.removed_lines = source.lines().count();
+            if diff.removed_lines > 0 {
+                diff.old_ranges.push(LineRange {
+                    start: 1,
+                    end: diff.removed_lines,
+                });
+            }
+            Ok(None)
+        }
+        FileDiffStatus::Renamed if section.body.is_empty() => Ok(Some(source.to_owned())),
+        _ => update(source, sections, diff, owners, deadline).map(Some),
     }
 }

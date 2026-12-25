@@ -43,6 +43,7 @@ impl FlatAstSymbol {
             start_line: self.start_line,
             end_line: self.end_line,
             sig_end_line: self.sig_end_line,
+            old_signature: None,
             exported,
             change,
         }
@@ -80,6 +81,7 @@ pub(crate) struct SymbolChange {
     pub start_line: usize,
     pub end_line: usize,
     pub sig_end_line: usize,
+    pub old_signature: Option<LineRange>,
     pub exported: bool,
     pub change: SymbolChangeKind,
 }
@@ -300,22 +302,24 @@ pub(super) fn analyze_file_symbols(
                     non_container_changed_old_spans.push((old_sym.start_line, old_sym.end_line));
                 }
                 if old_sym.signature != new_sym.signature {
-                    raw_changes.push((
-                        new_sym.to_change(
-                            new_sym.exported || old_sym.exported,
-                            SymbolChangeKind::SignatureChanged {
-                                before: truncate_signature_display(
-                                    &old_sym.signature,
-                                    MAX_SIG_DISPLAY_CHARS,
-                                ),
-                                after: truncate_signature_display(
-                                    &new_sym.signature,
-                                    MAX_SIG_DISPLAY_CHARS,
-                                ),
-                            },
-                        ),
-                        None,
-                    ));
+                    let mut change = new_sym.to_change(
+                        new_sym.exported || old_sym.exported,
+                        SymbolChangeKind::SignatureChanged {
+                            before: truncate_signature_display(
+                                &old_sym.signature,
+                                MAX_SIG_DISPLAY_CHARS,
+                            ),
+                            after: truncate_signature_display(
+                                &new_sym.signature,
+                                MAX_SIG_DISPLAY_CHARS,
+                            ),
+                        },
+                    );
+                    change.old_signature = Some(LineRange {
+                        start: old_sym.start_line,
+                        end: old_sym.sig_end_line.max(old_sym.start_line),
+                    });
+                    raw_changes.push((change, None));
                 } else {
                     raw_changes.push((
                         new_sym.to_change(new_sym.exported, SymbolChangeKind::BodyChanged),

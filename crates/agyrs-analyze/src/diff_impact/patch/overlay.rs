@@ -78,30 +78,95 @@ fn source_text(root: &Path, rel: &str) -> Result<String, String> {
     }
 }
 
+struct Group<'a> {
+    path: String,
+    destination: Option<String>,
+    sections: Vec<parse::Section<'a>>,
+}
+
+fn groups<'a>(root: &Path, patch: &'a str, deadline: Instant) -> Result<Vec<Group<'a>>, String> {
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    let mut groups: Vec<Group<'a>> = Vec::new();
+    for section in parse::parse(patch)? {
+        if Instant::now() >= deadline {
+            return Err("preview deadline exceeded".into());
+        }
+        let path = checked_path(root, section.path, section.status == FileDiffStatus::Added)?;
+        let destination = section
+            .destination
+            .map(|p| checked_path(root, p, true))
+            .transpose()?;
+        let key = path.to_lowercase();
+        if let Some(&index) = seen.get(&key) {
+            let group = &mut groups[index];
+            if group.sections.iter().any(|s| s.block == section.block) {
+                return Err(format!("duplicate patch path: {path}"));
+            }
+            if section.status != FileDiffStatus::Modified
+                || group.sections[0].status != FileDiffStatus::Modified
+                || group.path != path
+            {
+                return Err(format!(
+                    "conflict P{}/P{}: {path}",
+                    group.sections[0].block, section.block
+                ));
+            }
+            group.sections.push(section);
+            continue;
+        }
+        if let Some(dest) = &destination {
+            if let Some(&index) = seen.get(&dest.to_lowercase()) {
+                let other = groups[index].sections[0].block;
+                if other == section.block {
+                    return Err(format!("duplicate patch path: {dest}"));
+                }
+                return Err(format!("conflict P{other}/P{}: {dest}", section.block));
+            }
+            seen.insert(dest.to_lowercase(), groups.len());
+        }
+        seen.insert(key, groups.len());
+        groups.push(Group {
+            path,
+            destination,
+            sections: vec![section],
+        });
+    }
+    for (name, &index) in &seen {
+        for (end, _) in name.match_indices('/') {
+            if let Some(&parent) = seen.get(&name[..end]) {
+                let a = groups[parent].sections[0].block;
+                let b = groups[index].sections[0].block;
+                return Err(format!("file used as directory: {name} (P{a}/P{b})"));
+            }
+        }
+    }
+    Ok(groups)
+}
+
+pub(super) struct Overlay {
+    pub pairs: Vec<FileVersionPair>,
+    pub owners: Vec<parse::Owners>,
+}
+
 pub(super) fn apply(
     root: &Path,
     patch: &str,
     analyzer: &dyn AstAnalyzer,
     deadline: Instant,
-) -> Result<Vec<FileVersionPair>, String> {
-    let sections = parse::parse(patch)?;
-    let mut seen = BTreeSet::new();
-    let mut pairs = Vec::with_capacity(sections.len());
-    for section in sections {
+) -> Result<Overlay, String> {
+    let mut owners = Vec::new();
+    let mut pairs = Vec::new();
+    for Group {
+        path,
+        destination,
+        sections,
+    } in groups(root, patch, deadline)?
+    {
         if Instant::now() >= deadline {
             return Err("preview deadline exceeded".into());
         }
+        let section = &sections[0];
         let added = section.status == FileDiffStatus::Added;
-        let path = checked_path(root, section.path, added)?;
-        let destination = section
-            .destination
-            .map(|p| checked_path(root, p, true))
-            .transpose()?;
-        for p in std::iter::once(&path).chain(destination.iter()) {
-            if !seen.insert(p.to_lowercase()) {
-                return Err(format!("duplicate patch path: {p}"));
-            }
-        }
         let old_text = if added {
             None
         } else {
@@ -123,9 +188,19 @@ pub(super) fn apply(
             removed_lines: 0,
             is_binary: false,
         };
-        let new_text = section
-            .apply(old_text.as_deref().unwrap_or_default(), &mut diff, deadline)
-            .map_err(|e| format!("{path}: {e}"))?;
+        let mut origin = parse::Owners {
+            blocks: sections.iter().map(|s| s.block).collect(),
+            ..Default::default()
+        };
+        let new_text = parse::apply(
+            &sections,
+            &mut origin,
+            old_text.as_deref().unwrap_or_default(),
+            &mut diff,
+            deadline,
+        )
+        .map_err(|e| format!("{path}: {e}"))?;
+        owners.push(origin);
         let ast_supported = [&diff.old_path, &diff.new_path]
             .iter()
             .all(|p| p.is_empty() || analyzer.is_supported_path(&root.join(p)));
@@ -142,15 +217,7 @@ pub(super) fn apply(
             skipped_reason,
         });
     }
-    for name in &seen {
-        if name
-            .match_indices('/')
-            .any(|(end, _)| seen.contains(&name[..end]))
-        {
-            return Err(format!("file used as directory: {name}"));
-        }
-    }
-    Ok(pairs)
+    Ok(Overlay { pairs, owners })
 }
 
 enum Version {
@@ -184,6 +251,9 @@ pub(super) fn validate_sources(
         }
     }
     for pair in pairs {
+        if Instant::now() >= deadline {
+            return Err("preview deadline exceeded while validating input versions".into());
+        }
         let diff = &pair.diff;
         if let Some(original) = &pair.old_text {
             let rel = checked_path(root, &diff.old_path, false)?;
@@ -297,7 +367,7 @@ fn patch_impact_keeps_hunk_coordinates_and_prioritizes_exact_context() {
         Instant::now() + Duration::from_secs(10),
     )
     .unwrap();
-    let pair = &pairs[0];
+    let pair = &pairs.pairs[0];
     assert_eq!(
         pair.new_text.as_deref(),
         Some("  // mark\r\n// replaced\r\n  // ‘old’\r\n// first tail\r\n// second tail\r\n")

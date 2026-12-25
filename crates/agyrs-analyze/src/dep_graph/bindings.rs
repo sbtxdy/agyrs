@@ -86,7 +86,30 @@ impl Bindings {
         imports: &[ImportedModule],
         resolver: Option<&ImportResolver>,
         project: Option<&TsProject>,
+        origins: Option<&mut Origins>,
+    ) -> Self {
+        Self::collect_resolved(
+            source,
+            lines,
+            imports,
+            origins,
+            |local| local,
+            |import| {
+                resolver.map(|r| match project {
+                    Some(project) => r.resolve_js_ts(source, &import.specifier, Some(project)),
+                    None => r.resolve(source, import),
+                })
+            },
+        )
+    }
+
+    pub(crate) fn collect_resolved(
+        source: &str,
+        lines: &[&str],
+        imports: &[ImportedModule],
         mut origins: Option<&mut Origins>,
+        default_name: impl Fn(&str) -> &str,
+        mut resolve: impl FnMut(&ImportedModule) -> Option<ResolvedImport>,
     ) -> Self {
         let mut bindings = Self::default();
         let mut requires = HashMap::new();
@@ -96,6 +119,7 @@ impl Bindings {
                     .lines
                     .extend(import.line..=import.end_line_or_start());
             }
+            let resolved = resolve(import);
             let rust_use = import.kind == "use" && source.ends_with(".rs");
             if rust_use && let Some((prefix, name)) = import.specifier.rsplit_once("::") {
                 let local = import.alias.as_deref().unwrap_or(name);
@@ -103,14 +127,10 @@ impl Bindings {
                 bindings.modules.insert(local.to_owned(), module.to_owned());
                 // Git snapshots have no workspace resolver. The use item still
                 // identifies the original name without proving a file edge.
-                if resolver.is_none() && local != name {
+                if resolved.is_none() && local != name {
                     bindings.aliases.insert(local.to_owned(), name.to_owned());
                 }
             }
-            let resolved = resolver.map(|r| match project {
-                Some(project) => r.resolve_js_ts(source, &import.specifier, Some(project)),
-                None => r.resolve(source, import),
-            });
             if import.kind == "require"
                 && let Some((local, member)) = origins::require_declaration(source, lines, import)
             {
@@ -220,7 +240,7 @@ impl Bindings {
                         && !default.starts_with('{')
                         && !default.contains(' ')
                     {
-                        bind(default, default, ImportForm::Default);
+                        bind(default_name(default), default, ImportForm::Default);
                     }
                 }
                 if let Some(named) = named {
@@ -279,11 +299,19 @@ impl Bindings {
         receiver: bool,
         targets: &HashSet<String>,
     ) -> Option<&str> {
-        if targets.is_empty() || (receiver && !self.namespaces.contains(local)) {
+        if targets.is_empty() {
+            return None;
+        }
+        self.unique_import(local, receiver)
+            .filter(|path| !targets.contains(*path))
+    }
+
+    pub(crate) fn unique_import(&self, local: &str, receiver: bool) -> Option<&str> {
+        if receiver && !self.namespaces.contains(local) {
             return None;
         }
         let paths = self.names.get(local)?;
-        if paths.len() != 1 || !paths.is_disjoint(targets) {
+        if paths.len() != 1 {
             return None;
         }
         paths.iter().next().map(String::as_str)

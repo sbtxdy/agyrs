@@ -3,8 +3,9 @@
 use agyrs_core::OutlineSymbol;
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::lang::{FileLang, detect_file_lang};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use tree_sitter::Node;
+use tree_sitter::{Node, Point};
 
 use super::extract::{
     MAX_CONTAINER_DEPTH, TsCtx, clean_name, format_compact_tag, leaf_symbol, make_symbol,
@@ -14,7 +15,7 @@ use super::fields::{extract_ts_enum_variants, extract_ts_object_fields};
 use super::js_exports::{
     ContainerScope, emit_renamed_export_clause, scan_container_scope, try_extract_cjs_export,
 };
-use super::walk::unwrap_parens;
+use super::walk::{WalkControl, unwrap_parens, walk_tree_with_context};
 
 #[derive(Clone, Copy)]
 struct JsStmtCtx<'a, 'tree> {
@@ -545,55 +546,27 @@ pub(super) fn collect_js_pattern_idents(node: Node<'_>, ctx: &TsCtx<'_>, out: &m
     }
 }
 
-/// Resolve JSON members and shadowed calls using lexical scopes. Declarations
-/// after a use also shadow the global, and siblings on one line stay distinct.
-pub(crate) fn module_call_exclusions(path: &Path, source: &str) -> Vec<(usize, usize)> {
-    use super::walk::{
-        MAX_AST_ANALYSIS_BYTES, WalkControl, strip_utf8_bom, walk_tree_with_context,
-    };
-    use std::collections::{HashMap, HashSet};
+struct ModuleBindings<'a> {
+    module_functions: HashSet<&'a str>,
+    module_json: bool,
+    shadows: Vec<(Point, Point, String)>,
+}
 
-    let Some(lang @ (FileLang::JavaScript | FileLang::TypeScript | FileLang::Tsx)) =
-        detect_file_lang(path)
-    else {
-        return Vec::new();
-    };
-    let (source, _) = strip_utf8_bom(source);
-    if source.len() > MAX_AST_ANALYSIS_BYTES {
-        return Vec::new();
-    }
-    let Some(tree) = super::extract::parse_tree_for_lang(lang, source) else {
-        return Vec::new();
-    };
-    let root = tree.root_node();
-    let ctx = TsCtx::new(source, root.end_position().row + 1);
-    let mut sites = Vec::new();
+fn module_bindings<'a>(
+    root: Node<'_>,
+    ctx: &TsCtx<'a>,
+    mut visit: impl FnMut(Node<'_>) -> WalkControl,
+) -> ModuleBindings<'a> {
     let mut module_functions = HashSet::new();
     let mut module_json = false;
     let mut shadows = Vec::new();
     let mut names = Vec::new();
     walk_tree_with_context(root, (root, root), |node, (block, function)| {
+        if visit(node) == WalkControl::Stop {
+            return WalkControl::Stop;
+        }
         let mut scope = *block;
         let binding = match node.kind() {
-            "member_expression" => {
-                if let Some(object) = node.child_by_field_name("object")
-                    && object.kind() == "identifier"
-                    && ctx.text(object) == "JSON"
-                    && let Some(property) = node.child_by_field_name("property")
-                    && matches!(ctx.text(property), "parse" | "stringify")
-                {
-                    sites.push((property.start_position(), "JSON", true));
-                }
-                None
-            }
-            "call_expression" => {
-                if let Some(callee) = node.child_by_field_name("function")
-                    && callee.kind() == "identifier"
-                {
-                    sites.push((callee.start_position(), ctx.text(callee), false));
-                }
-                None
-            }
             "function_declaration"
             | "generator_function_declaration"
             | "method_definition"
@@ -654,7 +627,7 @@ pub(crate) fn module_call_exclusions(path: &Path, source: &str) -> Vec<(usize, u
                 let mut cursor = node.walk();
                 for param in node.named_children(&mut cursor) {
                     let pattern = param.child_by_field_name("pattern").unwrap_or(param);
-                    collect_js_pattern_idents(pattern, &ctx, &mut names);
+                    collect_js_pattern_idents(pattern, ctx, &mut names);
                 }
                 None
             }
@@ -666,7 +639,7 @@ pub(crate) fn module_call_exclusions(path: &Path, source: &str) -> Vec<(usize, u
             _ => return WalkControl::Continue,
         };
         if let Some(pattern) = binding {
-            collect_js_pattern_idents(pattern, &ctx, &mut names);
+            collect_js_pattern_idents(pattern, ctx, &mut names);
         }
         for name in names.drain(..) {
             if scope == root {
@@ -683,19 +656,82 @@ pub(crate) fn module_call_exclusions(path: &Path, source: &str) -> Vec<(usize, u
         }
         WalkControl::Continue
     });
+    ModuleBindings {
+        module_functions,
+        module_json,
+        shadows,
+    }
+}
+
+fn shadow_lookup(mut shadows: Vec<(Point, Point, String)>) -> impl FnMut(Point, &str) -> bool {
     shadows.sort_unstable();
     let mut shadows = shadows.into_iter().peekable();
     let mut shadow_end = HashMap::new();
     // Direct callees and bare receivers occur in source order. After entering a
     // scope the furthest end for each name covers all nested shadowing scopes.
+    move |point, name| {
+        while let Some((_, limit, binding)) = shadows.next_if(|(start, _, _)| *start <= point) {
+            let end = shadow_end.entry(binding).or_insert(limit);
+            *end = (*end).max(limit);
+        }
+        shadow_end.get(name).is_some_and(|end| point < *end)
+    }
+}
+
+pub(super) fn js_tree(path: &Path, source: &str) -> Option<tree_sitter::Tree> {
+    let lang = detect_file_lang(path)?;
+    if !matches!(
+        lang,
+        FileLang::JavaScript | FileLang::TypeScript | FileLang::Tsx
+    ) || source.len() > super::walk::MAX_AST_ANALYSIS_BYTES
+    {
+        return None;
+    }
+    super::extract::parse_tree_for_lang(lang, source)
+}
+
+/// Resolve JSON members and shadowed calls using lexical scopes. Declarations
+/// after a use also shadow the global, and siblings on one line stay distinct.
+pub(crate) fn module_call_exclusions(path: &Path, source: &str) -> Vec<(usize, usize)> {
+    let (source, _) = super::walk::strip_utf8_bom(source);
+    let Some(tree) = js_tree(path, source) else {
+        return Vec::new();
+    };
+    let root = tree.root_node();
+    let ctx = TsCtx::new(source, root.end_position().row + 1);
+    let mut sites = Vec::new();
+    let ModuleBindings {
+        module_functions,
+        module_json,
+        shadows,
+    } = module_bindings(root, &ctx, |node| {
+        match node.kind() {
+            "member_expression" => {
+                if let Some(object) = node.child_by_field_name("object")
+                    && object.kind() == "identifier"
+                    && ctx.text(object) == "JSON"
+                    && let Some(property) = node.child_by_field_name("property")
+                    && matches!(ctx.text(property), "parse" | "stringify")
+                {
+                    sites.push((property.start_position(), "JSON", true));
+                }
+            }
+            "call_expression" => {
+                if let Some(callee) = node.child_by_field_name("function")
+                    && callee.kind() == "identifier"
+                {
+                    sites.push((callee.start_position(), ctx.text(callee), false));
+                }
+            }
+            _ => {}
+        }
+        WalkControl::Continue
+    });
+    let mut is_local = shadow_lookup(shadows);
     sites
         .into_iter()
         .filter_map(|(point, name, json_member)| {
-            while let Some((_, limit, binding)) = shadows.next_if(|(start, _, _)| *start <= point) {
-                let end = shadow_end.entry(binding).or_insert(limit);
-                *end = (*end).max(limit);
-            }
-            let local = shadow_end.get(name).is_some_and(|end| point < *end);
+            let local = is_local(point, name);
             let exclude = if json_member {
                 !module_json && !local
             } else {
@@ -704,6 +740,62 @@ pub(crate) fn module_call_exclusions(path: &Path, source: &str) -> Vec<(usize, u
             exclude.then_some((point.row + 1, point.column))
         })
         .collect()
+}
+
+fn simple_argument_count(node: Node<'_>) -> Option<usize> {
+    let args = node.child_by_field_name("arguments")?;
+    if args.kind() != "arguments" {
+        return None;
+    }
+    let mut count = 0;
+    for arg in args.named_children(&mut args.walk()) {
+        match arg.kind() {
+            "comment" => continue,
+            "identifier" | "number" | "string" | "true" | "false" | "null" | "undefined"
+            | "this" => count += 1,
+            _ => return None,
+        }
+    }
+    Some(count)
+}
+
+pub(crate) fn call_sites(
+    path: &Path,
+    source: &str,
+    limit: usize,
+    extract: impl Fn(Node<'_>) -> Option<agyrs_core::CallSite>,
+) -> Option<Vec<agyrs_core::JsCallSite>> {
+    let tree = js_tree(path, source)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let ctx = TsCtx::new(source, root.end_position().row + 1);
+    let mut sites = Vec::new();
+    let bindings = module_bindings(root, &ctx, |node| {
+        if matches!(node.kind(), "call_expression" | "new_expression")
+            && let Some(site) = extract(node)
+        {
+            sites.push((site, simple_argument_count(node)));
+            if sites.len() > limit {
+                return WalkControl::Stop;
+            }
+        }
+        WalkControl::Continue
+    });
+    if sites.len() > limit {
+        return None;
+    }
+    let mut is_local = shadow_lookup(bindings.shadows);
+    sites.retain(|(site, _)| {
+        // In a chained call such as other.group.greet(), greet isn't a binding.
+        if site.dispatch == agyrs_core::CallDispatch::Dynamic && site.receiver.is_none() {
+            return true;
+        }
+        let name = site.receiver.as_deref().unwrap_or(&site.name);
+        !is_local(Point::new(site.line - 1, site.byte_column0), name)
+    });
+    Some(sites)
 }
 
 fn ts_member_is_private(node: Node<'_>, name: &str, ctx: &TsCtx<'_>) -> bool {

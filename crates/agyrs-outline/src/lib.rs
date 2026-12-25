@@ -106,6 +106,18 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
         trace::extract(path, source)
     }
 
+    fn js_call_sites(&self, path: &Path, source: &str) -> Option<Vec<agyrs_core::JsCallSite>> {
+        trace::js_call_sites(path, source)
+    }
+
+    fn js_module_names<'a>(
+        &self,
+        path: &Path,
+        source: &'a str,
+    ) -> Option<agyrs_core::JsModuleNames<'a>> {
+        ts::imports::js_module_names(path, source)
+    }
+
     fn extract_calls_and_imports(
         &self,
         path: &Path,

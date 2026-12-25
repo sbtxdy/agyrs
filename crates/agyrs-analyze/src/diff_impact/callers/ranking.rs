@@ -1,9 +1,28 @@
 //! Rank static caller candidates before the per-symbol cap.
 use super::super::callers_filter::{is_non_prod_caller_path, line_in_ranges};
-use super::{Bindings, CallerHit, CallerReport, CallerTarget, ImportClue, SiteKind};
+use super::{Bindings, CallerTarget, ImportClue, SiteKind};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub(crate) struct CallerHit {
+    pub import: Option<Arc<ImportClue>>,
+    pub rel_path: String,
+    pub line: usize,
+    pub snippet: String,
+    /// 0 = confirmed importer + usage, 1 = other file + usage,
+    /// 2 = confirmed importer + import line, 3 = other file + import line.
+    pub priority: u8,
+    pub kind: SiteKind,
+}
+
+pub(crate) struct CallerReport {
+    pub display_name: String,
+    pub hits: Vec<CallerHit>,
+    pub total_hits: usize,
+    pub total_use_hits: usize,
+}
 
 pub(super) struct Candidate<'a> {
     pub target: usize,
@@ -98,6 +117,7 @@ fn rank((sample, hit): &(bool, CallerHit)) -> (bool, bool, u8, SiteKind, bool, &
 
 pub(super) fn reports(
     per_file_hits: Vec<FileHits>,
+    mut observe: Option<super::HitObserver<'_>>,
     targets: &[CallerTarget],
     prefer_production: bool,
     max_callers_per_symbol: usize,
@@ -116,6 +136,9 @@ pub(super) fn reports(
                 is_non_prod_caller_path(Path::new(&candidate.hit.rel_path))
             });
         for Candidate { target, hit, .. } in file.hits {
+            if let Some(out) = &mut observe {
+                out(target, &hit);
+            }
             let non_prod =
                 sample || (prefer_production && line_in_ranges(hit.line, &file.inline_tests));
             grouped.entry(target).or_default().push((non_prod, hit));

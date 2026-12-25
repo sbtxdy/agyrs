@@ -613,6 +613,7 @@ fn format_diff_impact_packs_partial_breaking_symbols_under_tight_single_file_bud
             start_line: i * 5 + 1,
             end_line: i * 5 + 4,
             sig_end_line: i * 5 + 1,
+            old_signature: None,
             exported: true,
             change: SymbolChangeKind::SignatureChanged {
                 before: format!("pub fn sym_{i}(x: i32) -> i32"),
@@ -683,6 +684,7 @@ fn format_diff_impact_packs_partial_breaking_symbols_under_tight_single_file_bud
                 start_line: 1,
                 end_line: 3,
                 sig_end_line: 1,
+                old_signature: None,
                 exported: false,
                 change: SymbolChangeKind::BodyChanged,
             }],

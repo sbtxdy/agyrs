@@ -161,6 +161,78 @@ fn static_string_specifier(node: Node<'_>, src: &[u8], lang: FileLang) -> Option
 
 // ---------- TS / TSX / JS ----------
 
+/// Read public names and import sites directly from specifier nodes.
+pub(crate) fn js_module_names<'a>(
+    path: &Path,
+    source: &'a str,
+) -> Option<agyrs_core::JsModuleNames<'a>> {
+    let (source, _) = strip_utf8_bom(source);
+    let tree = super::js::js_tree(path, source)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let mut names = agyrs_core::JsModuleNames::default();
+    let src = source.as_bytes();
+    for stmt in root.named_children(&mut root.walk()) {
+        let export = match stmt.kind() {
+            "export_statement" => true,
+            "import_statement" => false,
+            _ => continue,
+        };
+        let clause = if export {
+            stmt.named_children(&mut stmt.walk())
+                .find(|n| n.kind() == "export_clause")
+        } else {
+            stmt.named_children(&mut stmt.walk())
+                .find(|n| n.kind() == "import_clause")
+                .and_then(|n| {
+                    n.named_children(&mut n.walk())
+                        .find(|c| c.kind() == "named_imports")
+                })
+        };
+        let (Some(clause), Some(module)) = (clause, stmt.child_by_field_name("source")) else {
+            names.other_exports |= export;
+            continue;
+        };
+        if super::js::has_direct_anon_token(stmt, "type") {
+            names.other_exports |= export;
+            continue;
+        }
+        let mut requested = Vec::new();
+        for item in clause.named_children(&mut clause.walk()) {
+            if !matches!(item.kind(), "import_specifier" | "export_specifier") {
+                continue;
+            }
+            if super::js::has_direct_anon_token(item, "type") {
+                names.other_exports |= export;
+                continue;
+            }
+            let original = item.child_by_field_name("name")?;
+            let public = item.child_by_field_name("alias").unwrap_or(original);
+            if export {
+                let name = node_text(public, src);
+                if public.kind() == "identifier" && !name.contains('\\') {
+                    names
+                        .forwarded
+                        .push((name, public.start_position().row + 1));
+                } else {
+                    names.other_exports = true;
+                }
+            }
+            if original.kind() == "identifier" {
+                requested.push((node_text(original, src), original.start_position().row + 1));
+            }
+        }
+        if !requested.is_empty() {
+            names
+                .imports
+                .push((strip_quotes(node_text(module, src)), requested));
+        }
+    }
+    Some(names)
+}
+
 pub(crate) fn collect_ts_js_imports(
     root: Node<'_>,
     src: &[u8],

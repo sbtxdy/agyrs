@@ -1,13 +1,14 @@
 //! Read-only preview for Codex native patches. The caller scan consumes only the proposed texts.
+mod joint;
 mod overlay;
 mod parse;
 mod tests_impact;
 
-use super::callers::{CallerScanResult, CallerSource};
+use super::callers::{CallerScanResult, CallerSource, ScanMode, scan};
 use super::{
     DiffImpactRenderInput, DiffImpactRequest, FileDiffStatus, FileVersionPair,
     MAX_CALLERS_PER_SYMBOL, MIN_CALLERS_PER_SYMBOL, ParsedFileDiff, analyze_file_symbols,
-    collect_caller_targets, format_diff_impact_output, parse_diff_impact_from_json, scan_callers,
+    collect_caller_targets, format_diff_impact_output, parse_diff_impact_from_json,
 };
 use crate::workspace_io::{
     DualBudget, Report, compute_analyze_budget, parse_max_chars, validate_checked_cwd,
@@ -166,7 +167,7 @@ fn preview(
     deadline: Instant,
     budget: DualBudget,
 ) -> Result<Report, String> {
-    let pairs = overlay::apply(root, patch, analyzer, deadline)?;
+    let overlay::Overlay { pairs, owners } = overlay::apply(root, patch, analyzer, deadline)?;
     let mut notes = Report::complete("");
     let mut missing_grammars = BTreeSet::new();
     let mut revisions = Vec::new();
@@ -190,7 +191,9 @@ fn preview(
         &[]
     });
     let need_callers = !targets.targets.is_empty();
-    let mut snapshot = if request.with_tests || need_callers {
+    let mut joint = joint::Analysis::new(&pairs, &owners, &summaries, &targets.targets);
+    let check_paths = request.with_callers && joint.needs_imports();
+    let mut snapshot = if request.with_tests || need_callers || check_paths {
         overlay::snapshot(root, &pairs, analyzer, deadline)
     } else {
         overlay::Snapshot::default()
@@ -217,11 +220,16 @@ fn preview(
     } else {
         Report::complete("")
     };
+    if joint.enabled() && (need_callers || check_paths) {
+        joint.inspect_js(&mut snapshot, analyzer, deadline, &mut notes)?;
+    }
     let scan = if need_callers {
         snapshot.files.retain(|(rel, _)| {
             is_code_file_for_callers(Path::new(rel)) && analyzer.is_supported_path(Path::new(rel))
         });
-        scan_callers(
+        let observe_hits = joint.needs_observer();
+        let mut observe = |index, hit: &super::callers::CallerHit| joint.observe(index, hit);
+        scan(
             root,
             &targets.targets,
             request
@@ -233,10 +241,19 @@ fn preview(
                 partial: snapshot.partial,
             },
             deadline,
+            if observe_hits {
+                ScanMode::Joint(&mut observe)
+            } else {
+                ScanMode::Impact
+            },
         )
     } else {
         CallerScanResult::default()
     };
+    joint.render(
+        &mut notes,
+        scan.truncated || (check_paths && snapshot.partial),
+    );
     overlay::validate_sources(root, &pairs, &snapshot, deadline)?;
     // Replacing "Diff" with "Patch" below adds one ASCII character.
     let main = remaining.sub(&notes.text).sub(&tests.text).sub(" ");

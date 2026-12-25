@@ -301,6 +301,21 @@ pub struct CallSite {
     pub dispatch: CallDispatch,
 }
 
+/// Exact names in static ESM clauses. Lines are one-based, relative to the source.
+/// A module can both import names and forward other names.
+#[derive(Default)]
+pub struct JsModuleNames<'a> {
+    /// Module specifier and names requested from it, before any local alias.
+    pub imports: Vec<(&'a str, Vec<(&'a str, usize)>)>,
+    /// Public names of explicit re-exports, after any alias.
+    pub forwarded: Vec<(&'a str, usize)>,
+    /// Other exports (including export-star) can also provide a public name.
+    pub other_exports: bool,
+}
+
+/// JS/TS call and argument count, unknown for complex arguments.
+pub type JsCallSite = (CallSite, Option<usize>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CallDispatch {
     Direct,
@@ -345,6 +360,17 @@ pub trait AstAnalyzer: Send + Sync {
     fn extract_symbols(&self, path: &Path, lines: &[&str]) -> Vec<OutlineSymbol>;
 
     fn extract_call_graph(&self, _path: &Path, _source: &str) -> Option<CallGraphFile> {
+        None
+    }
+
+    /// Whole-file JS/TS calls excluding locally shadowed module references.
+    /// Returns None for unavailable, invalid or over-budget input.
+    fn js_call_sites(&self, _path: &Path, _source: &str) -> Option<Vec<JsCallSite>> {
+        None
+    }
+
+    /// Request-local ESM evidence for patch previews, independent of cached imports.
+    fn js_module_names<'a>(&self, _path: &Path, _source: &'a str) -> Option<JsModuleNames<'a>> {
         None
     }
 

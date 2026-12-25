@@ -121,6 +121,21 @@ fn simple_receiver(node: Node<'_>, source: &str) -> Option<String> {
 }
 
 fn call_site(node: Node<'_>, source: &str) -> Option<CallSite> {
+    call_site_with_target(node, source, std::convert::identity)
+}
+
+pub(crate) fn js_call_sites(path: &Path, source: &str) -> Option<Vec<agyrs_core::JsCallSite>> {
+    let (source, _) = crate::ts::walk::strip_utf8_bom(source);
+    crate::ts::js::call_sites(path, source, MAX_ENTRIES, |node| {
+        call_site_with_target(node, source, crate::ts::walk::unwrap_parens)
+    })
+}
+
+fn call_site_with_target<'tree>(
+    node: Node<'tree>,
+    source: &str,
+    normalize: impl FnOnce(Node<'tree>) -> Node<'tree>,
+) -> Option<CallSite> {
     let line = node.start_position().row + 1;
     let mut dispatch = CallDispatch::Direct;
     let mut receiver = None;
@@ -174,6 +189,7 @@ fn call_site(node: Node<'_>, source: &str) -> Option<CallSite> {
     if let Some(generic) = target.filter(|target| target.kind() == "generic_function") {
         target = generic.child_by_field_name("function");
     }
+    let target = target.map(normalize);
     let mut qualifier = None;
     if let Some(target) = target {
         match target.kind() {
@@ -357,6 +373,107 @@ pub(crate) fn extract_with_imports(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TreeSitterAstAnalyzer;
+    use agyrs_core::AstAnalyzer;
+
+    #[test]
+    fn js_call_sites_keep_each_call_and_count_only_simple_arguments() {
+        let source = r#"function greet(name) { return "ignored()" } // greet()
+"中"; greet(); api.greet(name, /* comma */ "x,y", 1, true, null,);
+run(() => greet(other()));
+function nested() { greet(...xs); greet({ x }); greet(/* nothing */); }"#;
+        for path in ["a.js", "a.ts", "a.tsx"] {
+            let calls = TreeSitterAstAnalyzer
+                .js_call_sites(Path::new(path), source)
+                .unwrap();
+            let actual = calls
+                .iter()
+                .map(|(site, count)| {
+                    (
+                        site.name.as_str(),
+                        site.receiver.as_deref(),
+                        site.line,
+                        site.byte_column0,
+                        *count,
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual,
+                [
+                    ("greet", None, 2, 7, Some(0)),
+                    ("greet", Some("api"), 2, 16, Some(5)),
+                    ("run", None, 3, 0, None),
+                    ("greet", None, 3, 10, None),
+                    ("other", None, 3, 16, Some(0)),
+                    ("greet", None, 4, 20, None),
+                    ("greet", None, 4, 34, None),
+                    ("greet", None, 4, 48, Some(0)),
+                ],
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn js_call_columns_ignore_bom_and_count_utf8_bytes() {
+        let calls = TreeSitterAstAnalyzer
+            .js_call_sites(Path::new("a.ts"), "\u{feff}'中'; greet();")
+            .unwrap();
+        assert_eq!(calls[0].0.byte_column0, "'中'; ".len());
+    }
+
+    #[test]
+    fn js_call_sites_filter_shadowed_aliases_and_receivers_by_scope() {
+        let source = r#"import { greet as hi } from './api';
+import * as api from './api';
+function run(hi) { hi(); api.greet(); }
+{ api.greet(); let api; } hi();
+const wrap = api => api.greet();
+api.greet();"#;
+        for path in ["a.js", "a.ts", "a.tsx"] {
+            let calls = TreeSitterAstAnalyzer
+                .js_call_sites(Path::new(path), source)
+                .unwrap();
+            assert_eq!(
+                calls
+                    .iter()
+                    .map(|(site, _)| (site.line, site.name.as_str()))
+                    .collect::<Vec<_>>(),
+                [(3, "greet"), (4, "hi"), (6, "greet")],
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn js_call_sites_separate_shadowed_bindings_from_member_names() {
+        let source = r#"function run(greet, api) {
+            (api.greet)(); (greet)(); other.group.greet(); new other.Greet();
+        }"#;
+        let calls = TreeSitterAstAnalyzer
+            .js_call_sites(Path::new("a.ts"), source)
+            .unwrap();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0].0.dispatch, CallDispatch::Dynamic);
+        assert_eq!(calls[0].0.name, "greet");
+        assert_eq!(calls[1].0.dispatch, CallDispatch::Constructor);
+        assert_eq!(calls[1].0.receiver.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn js_call_sites_distinguish_no_calls_from_unavailable_or_over_budget() {
+        let calls =
+            |path: &str, source: &str| TreeSitterAstAnalyzer.js_call_sites(Path::new(path), source);
+        assert_eq!(calls("a.ts", "declare function f(): void;"), Some(vec![]));
+        assert!(calls("a.rs", "f();").is_none());
+        assert!(calls("a.js", "f(").is_none());
+        assert_eq!(
+            calls("a.js", &"f();".repeat(MAX_ENTRIES)).unwrap().len(),
+            MAX_ENTRIES
+        );
+        assert!(calls("a.js", &"f();".repeat(MAX_ENTRIES + 1)).is_none());
+    }
 
     #[test]
     fn trace_excludes_strings_refs_comments_and_nested_bodies() {

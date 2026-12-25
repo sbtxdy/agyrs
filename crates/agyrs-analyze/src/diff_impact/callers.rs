@@ -2,6 +2,7 @@
 
 mod ranking;
 
+pub(crate) use self::ranking::{CallerHit, CallerReport};
 use self::ranking::{Candidate, FileHits};
 use super::caller_locals::RustLocals;
 use super::callers_ctor::{
@@ -71,25 +72,6 @@ impl CallerTarget {
             | CallerMatchKind::NewConstructor { class_name } => class_name,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct CallerHit {
-    pub import: Option<Arc<ImportClue>>,
-    pub rel_path: String,
-    pub line: usize,
-    pub snippet: String,
-    /// 0 = confirmed importer + usage, 1 = other file + usage,
-    /// 2 = confirmed importer + import line, 3 = other file + import line.
-    pub priority: u8,
-    pub kind: SiteKind,
-}
-
-pub(crate) struct CallerReport {
-    pub display_name: String,
-    pub hits: Vec<CallerHit>,
-    pub total_hits: usize,
-    pub total_use_hits: usize,
 }
 
 pub(super) fn has_ident_boundary_before(prefix: &str) -> bool {
@@ -244,13 +226,17 @@ pub(crate) fn scan_callers_with_filter_and_cap(
     )
 }
 
-enum ScanMode<'a> {
+pub(super) type HitObserver<'a> = &'a mut dyn FnMut(usize, &CallerHit);
+
+pub(super) enum ScanMode<'a> {
+    // Inspect the original hits before applying the display cap.
+    Joint(HitObserver<'a>),
     Impact,
     Inspection(Option<&'a (dyn Fn(&str) -> bool + Sync)>),
     References(CallerScanScope<'a>),
 }
 
-fn scan(
+pub(super) fn scan(
     repo_root: &Path,
     targets: &[CallerTarget],
     max_callers_per_symbol: usize,
@@ -265,7 +251,12 @@ fn scan(
         (_, ScanMode::References(scope)) => scope.evidence_for,
         _ => None,
     };
+    let mut observe = None;
     let (file_filter, max_scan_files, exclude_inline_tests) = match mode {
+        ScanMode::Joint(out) => {
+            observe = Some(out);
+            (None, MAX_CALLER_SCAN_FILES, false)
+        }
         ScanMode::References(scope) => (
             scope.file_filter,
             scope.max_scan_files,
@@ -979,6 +970,7 @@ fn scan(
 
     let reports = ranking::reports(
         per_file_hits,
+        observe,
         targets,
         prefer_production,
         max_callers_per_symbol,

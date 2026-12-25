@@ -29,7 +29,7 @@ description: Explore code with agyrs batch_search, quick_outline, read_slices, i
 - Fixes: `task_context` + `query` (verb + subject). Neither: map. Retry weak hits by name/file. Same query: `view_rev` → `since_rev`. Edits use file `rev`.
 - Check `scan_complete`, `results_omitted`, `reasons` and truncation. `complete` covers the report or spill read.
 - `affected_tests`: `paths`. `history_impact:true` adds Git co-changes. After edits: `diff_impact` + `with_tests:true`. Zero tests give no coverage.
-- Read-only `patch_impact` takes `patch` (`*** Begin Patch` … `*** End Patch`) and optional `with_tests:true`. Check revisions and coverage.
+- Read-only `patch_impact`: `patch` (`*** Begin Patch` … `*** End Patch`) and optional `with_tests:true`. Join complete blocks with newlines on one base. Check revisions and coverage. P1 → P2 links edited calls before caller display limits. JS/TS checks relative imports, including named aliases, one re-export hop and stale paths. Scan and hint caps still apply. Arity compares simple TypeScript counts only.
 - `dep_graph` maps imports. Entry + two hops: `{"action":"pack_context","paths":["src/main.ts"],"from_deps":2}`. Reuse `[full]`. Fill gaps only (`[skeleton]`, `[omitted]`, truncation).
 - `lsp_status` skips startup. `semantic_refs` and `diagnostics` use LSP with labeled AST fallback. Diagnostics default to 20 dirty files. See `allowed` or `agyrs analyze <action> --help`.
 - `semantic_refs` uses `path` for position and `paths` for scope. One `paths` file (`agyrs analyze semantic_refs --path`) + definition or `line`: workspace-wide. Caller file + `symbol` alone: scoped. CLI scope: `agyrs semantic-refs --scope`.

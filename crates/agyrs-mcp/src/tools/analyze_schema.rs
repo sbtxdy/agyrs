@@ -65,7 +65,10 @@ pub(super) fn build_analyze_definition(inline_max_bytes: usize) -> Value {
     for (k, v) in [
         ("action", s_enum(&ANALYZE_ACTIONS, "Analysis.")),
         ("cwd", s_str("Repository root.")),
-        ("patch", s_str("Codex *** Begin Patch text (patch_impact).")),
+        (
+            "patch",
+            s_str("Codex *** Begin Patch block(s), one base (patch_impact)."),
+        ),
         ("query", s_str("task_context keywords. Excludes symbol.")),
         ("since_rev", s_str("task_context view_rev.")),
         ("history_impact", s_bool("Git co-changes (affected_tests).")),

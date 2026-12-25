@@ -132,6 +132,23 @@ pub(crate) struct ImportResolver {
 }
 
 impl ImportResolver {
+    /// Relative imports in a preview must not pick up manifests from the live tree.
+    pub(crate) fn files_only(known_files: HashSet<String>) -> Self {
+        Self {
+            known_files_lower: build_known_files_lower(&known_files),
+            known_files,
+            dir_go_files: Default::default(),
+            manifest_io_error: false,
+            cacheable: false,
+            extra_configs: Default::default(),
+            ts_config: None,
+            js_workspaces: None,
+            rust_workspace: Default::default(),
+            go_modules: Vec::new(),
+            python_roots: Vec::new(),
+        }
+    }
+
     pub(crate) fn build(root: &Path, known_files: HashSet<String>) -> Self {
         let known_files_lower = build_known_files_lower(&known_files);
         let dir_go_files = index_go_files(&known_files);
