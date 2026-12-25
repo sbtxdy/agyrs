@@ -562,6 +562,18 @@ pub trait AstAnalyzer: Send + Sync {
         }
     }
 
+    /// Compute the same bundle on a cache miss. The original file length is a
+    /// hint for avoiding speculative work on decoded or normalized input only.
+    fn analyze_cached_bundle(
+        &self,
+        path: &Path,
+        source: &str,
+        req: AstBundleRequest,
+        _file_bytes: u64,
+    ) -> AstBundle {
+        self.analyze_bundle(path, source, req)
+    }
+
     /// Return the normal bundle. Only produce calls after reserving once, and
     /// only if the pair matches extract_calls_and_imports for this exact input.
     fn analyze_bundle_with_calls(

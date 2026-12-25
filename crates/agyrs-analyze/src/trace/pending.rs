@@ -152,7 +152,7 @@ impl PendingCalls {
     }
 }
 
-// Only analyze_bundle is intercepted. Forward even methods with defaults:
+// Only analyze_cached_bundle is intercepted. Forward even methods with defaults:
 // providers can override them independently (including the two cache ABIs).
 macro_rules! forward {
     ($(fn $name:ident $(<$lt:lifetime>)? ($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
@@ -163,18 +163,31 @@ macro_rules! forward {
 }
 
 impl AstAnalyzer for ImpactAnalyzer<'_> {
-    fn analyze_bundle(&self, path: &Path, source: &str, req: AstBundleRequest) -> AstBundle {
+    fn analyze_cached_bundle(
+        &self,
+        path: &Path,
+        source: &str,
+        req: AstBundleRequest,
+        file_bytes: u64,
+    ) -> AstBundle {
+        // A CRLF-normalized bundle cannot be reused for trace's original text.
+        // A length match never authorizes reuse: take() checks the live digest.
         if !req.imports
-            || source.len() > MAX_FILE_BYTES as usize
+            || file_bytes != source.len() as u64
+            || file_bytes > MAX_FILE_BYTES
             || family(path) != Some(self.language)
             || !self.active()
             || !(path.starts_with(self.root)
                 || strip_windows_verbatim(path.to_owned()).starts_with(self.root))
         {
-            return self.inner.analyze_bundle(path, source, req);
+            return self
+                .inner
+                .analyze_cached_bundle(path, source, req, file_bytes);
         }
         let Some(pending) = self.pending.get_or_init(|| self.cold()) else {
-            return self.inner.analyze_bundle(path, source, req);
+            return self
+                .inner
+                .analyze_cached_bundle(path, source, req, file_bytes);
         };
         // Use the same long-path representation as trace's input catalog.
         let key = to_windows_io_path(path);
@@ -244,6 +257,7 @@ impl AstAnalyzer for ImpactAnalyzer<'_> {
         fn check_syntax(path: &Path, source: &str) -> SyntaxCheckReport;
         fn extract_noise_spans(path: &Path, source: &str) -> Vec<NoiseSpan>;
         fn extract_imports(path: &Path, source: &str) -> Vec<ImportedModule>;
+        fn analyze_bundle(path: &Path, source: &str, req: AstBundleRequest) -> AstBundle;
         fn analyze_bundle_with_calls(path: &Path, source: &str, req: AstBundleRequest,
             reserve: &dyn Fn() -> bool) -> (AstBundle, Option<CallGraphFile>);
         fn render_file_skeleton(path: &Path, source: &str, symbols: &[OutlineSymbol],
@@ -264,7 +278,8 @@ mod tests {
         let engine = WorkspaceEngine::new_default();
         let repo = engine.get_or_create_repo(ws.path());
         let root = repo.root();
-        let path = root.join("src/lib.rs");
+        let trace_path = |rel: &str| to_windows_io_path(&root.join(rel)).into_owned();
+        let path = trace_path("src/lib.rs");
         let provider = TreeSitterAstAnalyzer;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let shared = ImpactAnalyzer::for_target(
@@ -285,10 +300,24 @@ mod tests {
         assert_eq!(shared.snapshot_abi(), provider.snapshot_abi());
         assert_eq!(shared.call_graph_abi(), provider.call_graph_abi());
         assert!(shared.check_syntax(&path, source).supported);
+        let analyze =
+            |file: &Path| shared.analyze_cached_bundle(file, source, req, source.len() as u64);
         let outside = root.with_file_name("other.rs");
-        shared.analyze_bundle(&outside, source, req);
+        analyze(&outside);
         assert!(shared.pending().is_none());
-        let bundle = shared.analyze_bundle(&path, source, req);
+        let crlf = source.replace('\n', "\r\n");
+        let normalized = engine.ast_cache().get_or_compute_bundle_canonical(
+            &trace_path("normalized.rs"),
+            agyrs_core::workspace::FileFingerprint {
+                len: crlf.len() as u64,
+                mtime_ns: 1,
+            },
+            source,
+            &shared,
+            req,
+        );
+        assert!(shared.pending().is_none());
+        let bundle = analyze(&path);
         let pending = shared.pending().unwrap();
         let (expected, imports) = provider.extract_calls_and_imports(&path, source).unwrap();
         let digest = sha256_hex(source.as_bytes());
@@ -298,24 +327,24 @@ mod tests {
         assert_eq!(functions[0].calls, expected.functions[0].calls);
         assert_eq!(partial, expected.partial);
         assert_eq!(bundle.imports, imports);
+        assert_eq!(normalized.imports.as_deref(), Some(imports.as_slice()));
         assert_eq!(saved, imports);
         assert!(pending.take(&path, len, &digest).is_none());
 
         // Isolate both checks, including a matching 12-character revision.
         let mut wrong = sha256_hex(b"other");
         wrong.replace_range(..12, &digest[..12]);
-        let crlf = source.replace('\n', "\r\n");
         for (name, bytes, hash) in [
             ("length.rs", len + 1, digest.clone()),
             ("hash.rs", len, wrong),
             ("lines.rs", crlf.len(), sha256_hex(crlf.as_bytes())),
         ] {
-            let file = root.join(name);
-            shared.analyze_bundle(&file, source, req);
+            let file = trace_path(name);
+            analyze(&file);
             assert!(pending.take(&file, bytes, &hash).is_none());
         }
-        let file = root.join("changed.rs");
-        shared.analyze_bundle(&file, source, req);
+        let file = trace_path("changed.rs");
+        analyze(&file);
         let changed = source.replace("run", "new");
         let (_, parsed) =
             super::super::parse_file(&provider, None, &file, "", &changed, None, Some(pending))
@@ -326,19 +355,21 @@ mod tests {
         let (_, graph) = shared.analyze_bundle_with_calls(&path, &bom, req, &|| true);
         assert!(graph.is_none());
         let deep = root.join("long".repeat(60)).join("lib.rs");
-        let io = to_windows_io_path(&deep);
-        assert_ne!(io.as_ref(), deep);
-        shared.analyze_bundle(&deep, source, req);
+        let plain = strip_windows_verbatim(deep.clone());
+        let io = to_windows_io_path(&plain);
+        assert_ne!(io.as_ref(), plain);
+        analyze(&deep);
         assert!(pending.take(&io, len, &digest).is_some());
         let prefixed = io.with_file_name("other.rs");
-        shared.analyze_bundle(&prefixed, source, req);
+        analyze(&prefixed);
         assert!(pending.take(&prefixed, len, &digest).is_some());
-        shared.analyze_bundle(&root.join("unused.rs"), source, req);
+        analyze(&trace_path("unused.rs"));
+        assert!(pending.state.lock().files.values().any(Option::is_some));
         pending.release_unused();
         assert!(pending.state.lock().files.is_empty());
         drop(rx);
-        let file = root.join("cancelled.rs");
-        assert_eq!(shared.analyze_bundle(&file, source, req).imports, imports);
+        let file = trace_path("cancelled.rs");
+        assert_eq!(analyze(&file).imports, imports);
         assert!(pending.take(&file, len, &digest).is_none());
     }
 

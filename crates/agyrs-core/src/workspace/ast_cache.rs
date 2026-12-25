@@ -462,7 +462,8 @@ impl FileAstCache {
         }
 
         // Parse outside the lock. Merge only missing slices of the same source version.
-        let computed = analyzer.analyze_bundle(abs_path, normalized_source, missing);
+        let computed =
+            analyzer.analyze_cached_bundle(abs_path, normalized_source, missing, fingerprint.len);
         if missing.symbols {
             cached.symbols = Some(Arc::from(computed.symbols));
         }
