@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
 
@@ -144,7 +144,6 @@ pub struct ProcessHandle {
     job: Option<CommandJob>,
     pipe_guards: Mutex<Vec<PipeRegistration>>,
     job_watch: Mutex<Option<JobWatchRegistration>>,
-    job_active_zero: AtomicBool,
     temp_script: Mutex<Option<PathBuf>>,
     state: Mutex<HandleState>,
     timeout_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -253,7 +252,6 @@ impl ProcessHandle {
             job: spawned.job.take(),
             pipe_guards: Mutex::new(Vec::with_capacity(initial_streams)),
             job_watch: Mutex::new(None),
-            job_active_zero: AtomicBool::new(false),
             temp_script: Mutex::new(temp_script),
             state: Mutex::new(HandleState {
                 lifecycle: LifecycleState::Running,
@@ -329,14 +327,10 @@ impl ProcessHandle {
             handle.pipe_guards.lock().push(stderr_guard);
         }
 
-        // 3. Register Job Object exit/active-zero watch (or fallback wait thread) -> async drain & settlement.
-        let (job_guard, exit_rx) = watch_process_exit(
-            handle.job.as_ref(),
-            handle.pid,
-            Arc::clone(&proc_handle),
-            Arc::downgrade(&handle),
-        )
-        .map_err(&abort_child)?;
+        // 3. Observe the launcher's exit via the Job or fallback wait thread.
+        let (job_guard, exit_rx) =
+            watch_process_exit(handle.job.as_ref(), handle.pid, Arc::clone(&proc_handle))
+                .map_err(&abort_child)?;
         *handle.job_watch.lock() = job_guard;
 
         let settle_handle = Arc::clone(&handle);
@@ -557,10 +551,6 @@ impl ProcessHandle {
         }
     }
 
-    pub(super) fn note_job_active_zero(&self) {
-        self.job_active_zero.store(true, Ordering::Release);
-    }
-
     fn release_iocp_registrations(&self) {
         let guards: Vec<PipeRegistration> = self.pipe_guards.lock().drain(..).collect();
         let job_watch = self.job_watch.lock().take();
@@ -577,9 +567,29 @@ impl ProcessHandle {
         if streams_done() {
             return;
         }
-        let hard_deadline = tokio::time::Instant::now() + hard_cap;
-        let mut last_bytes = self.total_output_bytes();
-        let mut idle_deadline = (tokio::time::Instant::now() + idle_budget).min(hard_deadline);
+        let started = tokio::time::Instant::now();
+        let hard_deadline = started + hard_cap;
+        // Give queued Job pipe completions one full exit window, even with a
+        // shorter polling interval. Only actual I/O may extend that window.
+        let first_wait = if self.job.is_some() {
+            idle_budget.max(Duration::from_millis(EXIT_DRAIN_MS))
+        } else {
+            idle_budget
+        };
+        // A push can publish its bytes before a slow tap finishes. The next read
+        // needs an idle interval after rearming even if the counter hasn't changed.
+        let io_pending = || {
+            self.readers_pending.load(Ordering::Acquire) > 0
+                || self.blocking_pushes_in_flight.load(Ordering::Acquire) > 0
+        };
+        let sample_progress = || {
+            // A push can start or finish while the two channels are sampled.
+            let pending = io_pending();
+            let bytes = self.total_output_bytes();
+            (bytes, pending || io_pending())
+        };
+        let (mut last_bytes, mut was_pending) = sample_progress();
+        let mut idle_deadline = tokio::time::Instant::now() + first_wait;
         loop {
             let mut notified = std::pin::pin!(self.streams_done_notify.notified());
             notified.as_mut().enable();
@@ -595,14 +605,14 @@ impl ProcessHandle {
                     }
                 }
                 () = tokio::time::sleep_until(tick_until) => {
-                    let cur_bytes = self.total_output_bytes();
+                    let (cur_bytes, pending) = sample_progress();
                     let now = tokio::time::Instant::now();
-                    if (cur_bytes > last_bytes || self.should_keep_draining()) && now < hard_deadline {
-                        last_bytes = cur_bytes;
-                        idle_deadline = (now + idle_budget).min(hard_deadline);
-                    } else {
+                    if now >= hard_deadline || (!was_pending && !pending && cur_bytes == last_bytes) {
                         return;
                     }
+                    was_pending = pending;
+                    last_bytes = cur_bytes;
+                    idle_deadline = now + idle_budget;
                 }
             }
         }
@@ -678,6 +688,10 @@ impl ProcessHandle {
         let _ = self.done_tx.send(Some(snapshot));
     }
 }
+
+#[cfg(test)]
+#[path = "outside_job_tests.rs"]
+mod outside_job_tests;
 
 #[cfg(test)]
 #[path = "process_handle_tests.rs"]

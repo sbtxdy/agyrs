@@ -174,6 +174,75 @@ fn resident_notify_watch_observes_writes_atomic_rename_and_idle_gap() {
 }
 
 #[test]
+fn resident_notify_watch_allows_immediate_directory_renames() {
+    const FILES: [&str; 3] = ["first.rs", "second.rs", "third.rs"];
+
+    // Use the same volume and layout for the unwatched control and independent watchers.
+    for watchers in [0, 1, 3] {
+        let root = Fixture::new();
+        let probe = root.0.join("probe.rs");
+        fs::write(&probe, "before").unwrap();
+        let repos: Vec<_> = (0..watchers)
+            .map(|_| {
+                let repo = repo_for_root_probe(&root.0);
+                repo.sync_if_needed(true);
+                assert!(repo.read_state().watcher_active);
+                repo
+            })
+            .collect();
+        fs::write(probe, "after").unwrap();
+        for repo in &repos {
+            await_text(repo, "probe.rs", "after");
+            assert_eq!(repo.full_sync_count(), 1, "expected a live write event");
+        }
+
+        for round in 0..8 {
+            let work = format!("work-{round}");
+            let ready = format!("ready-{round}");
+            let done = format!("done-{round}");
+            let dir = root.0.join(&work);
+            fs::create_dir(&dir).unwrap();
+            for name in FILES {
+                fs::write(dir.join(name), name).unwrap();
+            }
+
+            // Race the writes first, then move the same directory with a warm catalog.
+            for (from, to) in [(&work, &ready), (&ready, &done)] {
+                let old = root.0.join(from);
+                let new = root.0.join(to);
+                fs::rename(&old, &new).unwrap_or_else(|err| {
+                    panic!(
+                        "watchers={watchers}, {from} -> {to}: {err} ({:?})",
+                        err.raw_os_error()
+                    )
+                });
+                assert!(!old.try_exists().unwrap());
+                for name in FILES {
+                    assert_eq!(fs::read_to_string(new.join(name)).unwrap(), name);
+                }
+
+                for repo in &repos {
+                    let scans = repo.full_sync_count();
+                    await_text(repo, &format!("{to}/{}", FILES[0]), FILES[0]);
+                    let state = repo.read_state();
+                    assert!(state.watcher_active && state.has_full_healthy_content());
+                    assert!(repo.full_sync_count() > scans, "directory change missed");
+                    assert!(state.lookup_dir_idx(from).is_none());
+                    assert!(state.lookup_dir_idx(to).is_some());
+                    for name in FILES {
+                        assert!(!state.path_to_idx.contains_key(&format!("{from}/{name}")));
+                        assert!(state.lookup_abs_idx(&old.join(name)).is_none());
+                        let idx = state.path_to_idx[&format!("{to}/{name}")];
+                        assert_eq!(state.lookup_abs_idx(&new.join(name)), Some(idx));
+                        assert_eq!(state.files[idx].text.as_deref(), Some(name));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn notify_loss_requires_fresh_fingerprints() {
     let root = Path::new(r"C:project");
     for result in [

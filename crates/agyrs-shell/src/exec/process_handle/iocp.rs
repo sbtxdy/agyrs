@@ -78,9 +78,6 @@ impl Drop for BlockingIoGuard {
         if ending {
             self.shared.finalize_eof_once(self.delivered);
         }
-        if let Some(ref h) = self.handle {
-            h.note_blocking_push_finished();
-        }
         if !ending && let Some(rearm) = self.rearm {
             // The guard owns the paused read even before the closure starts. Unwind in a tap
             // and rejection of the fallback thread both drop it with `delivered == false`.
@@ -89,6 +86,9 @@ impl Drop for BlockingIoGuard {
             } else {
                 rearm.interrupt();
             }
+        }
+        if let Some(ref h) = self.handle {
+            h.note_blocking_push_finished();
         }
     }
 }
@@ -207,7 +207,6 @@ impl PipeEventSink for ChannelPipeSink {
 
 struct ProcessJobWatchSink {
     exit_tx: Mutex<Option<oneshot::Sender<i32>>>,
-    handle: Weak<ProcessHandle>,
 }
 
 impl JobWatchSink for ProcessJobWatchSink {
@@ -218,11 +217,8 @@ impl JobWatchSink for ProcessJobWatchSink {
         let _ = tx.send(exit_code);
     }
 
-    fn on_active_zero(&self) {
-        if let Some(h) = self.handle.upgrade() {
-            h.note_job_active_zero();
-        }
-    }
+    // A process outside the Job can still hold a pipe writer after this event.
+    fn on_active_zero(&self) {}
 
     fn on_interrupted(&self) {
         // Wake the observer even when a probe still owns another reference to this sink.
@@ -289,13 +285,11 @@ pub(super) fn watch_process_exit(
     job: Option<&CommandJob>,
     pid: u32,
     proc_handle: Arc<OwnedHandle>,
-    handle: Weak<ProcessHandle>,
 ) -> std::io::Result<(Option<JobWatchRegistration>, oneshot::Receiver<i32>)> {
     if let Some(cmd_job) = job {
         let (exit_tx, exit_rx) = oneshot::channel();
         let sink = ProcessJobWatchSink {
             exit_tx: Mutex::new(Some(exit_tx)),
-            handle,
         };
         if let Ok(guard) =
             register_job_watch(cmd_job, pid, Arc::clone(&proc_handle), Box::new(sink))
@@ -478,7 +472,6 @@ mod tests {
         let (tx, mut rx) = oneshot::channel();
         let sink = ProcessJobWatchSink {
             exit_tx: Mutex::new(Some(tx)),
-            handle: Weak::new(),
         };
         sink.on_interrupted();
         sink.on_target_exit(-1);

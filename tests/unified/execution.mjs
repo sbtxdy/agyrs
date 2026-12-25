@@ -661,6 +661,63 @@ test('exec returns HOST_APPROVAL_REQUIRED for git push / rm -rf while allowing e
   assert.match(allowed.stdout, /git push/)
 })
 
+test('execution policy distinguishes shell comments, quoted words and literal argv across entry points', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
+  // The missing executable exercises policy before lookup and can never contact a remote.
+  const git = join(dir, 'git.exe')
+  assert.equal(existsSync(git), false)
+  writeFileSync(join(dir, 'echo.cjs'), 'console.log(JSON.stringify(process.argv.slice(2)))\n')
+
+  async function checkLaunch(tool, denied, allowed, expected) {
+    const request = target => tool === 'exec_batch' ? { cwd: dir, commands: [target] } : { cwd: dir, ...target }
+    const result = await call(client, tool, request(denied))
+    assert.equal(result.isError, true, text(result))
+    const payload = result.structuredContent || JSON.parse(text(result))
+    const rejection = tool === 'exec_batch' ? payload.results[0] : payload
+    assert.equal(rejection.error_code, 'HOST_APPROVAL_REQUIRED', text(result))
+    assert.equal(rejection.job_id, undefined, text(result))
+
+    let output = await shell(client, tool, request(allowed))
+    if (tool === 'exec_batch') output = output.results[0]
+    if (tool === 'job_start') output = await shell(client, 'job_wait', { job_id: output.job_id, wait_ms: 10_000 })
+    assert.equal(output.exit_code, 0, JSON.stringify(output))
+    assert.deepEqual(JSON.parse(output.stdout), expected, tool)
+  }
+
+  const expected = ['git push', '#; git push', '#']
+  for (const runtime of ['bash', 'pwsh']) {
+    const hash = runtime === 'bash' ? '\\#' : '`#'
+    const echo = `node echo.cjs "git push" '#; git push' ${hash}`
+    const allowed = `${echo} # ; ./git.exe push`
+    const denied = `# comment\n${echo} ; ./git.exe "push"`
+    for (const tool of ['exec', 'exec_batch', 'job_start']) {
+      await checkLaunch(tool, { shell: runtime, command: denied }, { shell: runtime, command: allowed }, expected)
+    }
+
+    const path = `${runtime}.txt`
+    const verify = command => call(client, 'apply_edits', {
+      cwd: dir, edits: [{ path, create: edited }], verify: command, verify_shell: runtime, rollback_on_verify_fail: true,
+    })
+    const blocked = await verify(denied)
+    assert.equal(blocked.isError, true, text(blocked))
+    assert.match(text(blocked), /HOST_APPROVAL_REQUIRED/)
+    assert.equal(blocked.structuredContent.verify_status, 'failed', text(blocked))
+    assert.equal(blocked.structuredContent.rollback, 'completed', text(blocked))
+    assert.equal(existsSync(join(dir, path)), false)
+    const passed = await verify(allowed)
+    assert.equal(Boolean(passed.isError), false, text(passed))
+    assert.equal(passed.structuredContent.verify_status, 'passed', text(passed))
+    assert.ok(text(passed).includes(JSON.stringify(expected)), text(passed))
+    assert.equal(readFileSync(join(dir, path), 'utf8'), edited)
+  }
+
+  const literal = [...expected, '"quoted"; #', 'two words']
+  for (const tool of ['exec', 'exec_batch']) {
+    await checkLaunch(tool, { program: git, args: ['push', '# argument'] },
+      { program: process.execPath, args: ['echo.cjs', ...literal] }, literal)
+  }
+})
+
 test('SessionStart IPC RegisterSession seeds omitted cwd for modern 2026 stateless exec', options, async t => {
   const clientCwd = mkdtempSync(join(tmpdir(), 'agyrs-ss-decoy-'))
   const ws = mkdtempSync(join(tmpdir(), 'agyrs-ss-ws-'))

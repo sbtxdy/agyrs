@@ -129,7 +129,6 @@ fn make_drain_test_handle_with(
         job,
         pipe_guards: Mutex::new(Vec::new()),
         job_watch: Mutex::new(None),
-        job_active_zero: AtomicBool::new(false),
         temp_script: Mutex::new(None),
         state: Mutex::new(HandleState {
             lifecycle: LifecycleState::Draining,
@@ -225,6 +224,7 @@ async fn wait_for_streams_drain_captures_late_pipe_bytes_without_lost_wakeup() {
             Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS),
         )
         .await;
+    assert!(h_late.stdout().reached_eof(), "drain returned before EOF");
     writer.await.unwrap();
     let captured = String::from_utf8_lossy(&h_late.stdout().memory_head()).into_owned();
     assert!(
@@ -269,8 +269,8 @@ async fn wait_for_streams_drain_captures_late_pipe_bytes_without_lost_wakeup() {
 
 #[tokio::test]
 async fn wait_for_streams_drain_captures_delayed_reader_when_job_tree_empty_or_reader_unstarted() {
-    // 1. Empty CommandJob (active_processes == 0) guarantees pipe write end is closed; even if
-    //    the pipe reader is delayed beyond `idle_budget`, drain waits for EOF up to `hard_cap`.
+    // 1. An empty Job can still have an external pipe writer. Allow a delayed reader
+    //    to deliver the launcher's final bytes beyond this shortened idle budget.
     let empty_job = CommandJob::create().expect("empty CommandJob");
     assert_eq!(empty_job.active_processes().unwrap(), 0);
     let h_empty = make_drain_test_handle_with(1, Some(empty_job), 0);
@@ -286,6 +286,7 @@ async fn wait_for_streams_drain_captures_delayed_reader_when_job_tree_empty_or_r
         .wait_for_streams_drain(Duration::from_millis(40), Duration::from_millis(1_000))
         .await;
     let elapsed = started.elapsed();
+    assert!(h_empty.stdout().reached_eof(), "drain returned before EOF");
     writer.await.unwrap();
     let captured = String::from_utf8_lossy(&h_empty.stdout().memory_head()).into_owned();
     assert_eq!(captured, "DELAYED_STDOUT_EMPTY_JOB\n");
@@ -307,6 +308,10 @@ async fn wait_for_streams_drain_captures_delayed_reader_when_job_tree_empty_or_r
     h_unstarted
         .wait_for_streams_drain(Duration::from_millis(40), Duration::from_millis(1_000))
         .await;
+    assert!(
+        h_unstarted.stdout().reached_eof(),
+        "drain returned before EOF"
+    );
     reader.await.unwrap();
     let captured_unstarted =
         String::from_utf8_lossy(&h_unstarted.stdout().memory_head()).into_owned();
@@ -467,7 +472,7 @@ async fn handle_streams_over_memory_cap_into_spill_via_iocp_backpressure() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-struct TempDirGuard(PathBuf);
+pub(super) struct TempDirGuard(pub(super) PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
@@ -746,6 +751,30 @@ async fn large_spill_output_over_1mib_uses_backpressure_without_truncating_or_st
 }
 
 #[tokio::test]
+async fn completing_a_counted_push_leaves_time_for_the_rearmed_read() {
+    let h = make_drain_test_handle_with(1, None, 0);
+    // The channel records a chunk before its blocking tap returns and rearms the pipe.
+    h.note_blocking_push_started();
+    h.stdout().push(b"first\n");
+    let writer = Arc::clone(&h);
+    let task = tokio::spawn(async move {
+        writer.note_blocking_push_finished();
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        writer.stdout().push(b"last\n");
+        writer.stdout().finish();
+        writer.note_stream_eof();
+    });
+    h.wait_for_streams_drain(Duration::from_millis(100), Duration::from_secs(1))
+        .await;
+    assert!(
+        h.stdout().reached_eof(),
+        "closed the pipe before the rearmed read"
+    );
+    assert_eq!(h.stdout().memory_head(), b"first\nlast\n");
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn slow_blocking_pipe_push_is_not_dropped_by_idle_drain_or_early_eof() {
     use crate::win32::register_overlapped_pipe;
 
@@ -763,6 +792,7 @@ async fn slow_blocking_pipe_push_is_not_dropped_by_idle_drain_or_early_eof() {
     h_idle
         .wait_for_streams_drain(Duration::from_millis(40), Duration::from_millis(1_000))
         .await;
+    assert!(h_idle.stdout().reached_eof(), "drain returned before EOF");
     pusher.await.unwrap();
     let captured = String::from_utf8_lossy(&h_idle.stdout().memory_head()).into_owned();
     assert_eq!(captured, "OFFLOADED_BEFORE_IDLE_CUTOFF\n");
@@ -823,7 +853,6 @@ async fn slow_blocking_pipe_push_is_not_dropped_by_idle_drain_or_early_eof() {
         job: None,
         pipe_guards: Mutex::new(Vec::new()),
         job_watch: Mutex::new(None),
-        job_active_zero: AtomicBool::new(false),
         temp_script: Mutex::new(None),
         state: Mutex::new(HandleState {
             lifecycle: LifecycleState::Draining,

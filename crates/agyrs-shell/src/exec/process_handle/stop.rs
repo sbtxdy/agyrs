@@ -157,26 +157,6 @@ impl ProcessHandle {
         Ok(())
     }
 
-    /// Returns `true` while pipe drain must not give up on `idle_budget` (an IOCP pipe reader
-    /// has not armed yet, an offloaded blocking push is still in flight, or the Windows Job Object
-    /// confirms zero live processes remain so the kernel has closed write ends and EOF is guaranteed).
-    pub(super) fn should_keep_draining(&self) -> bool {
-        self.readers_pending
-            .load(std::sync::atomic::Ordering::Acquire)
-            > 0
-            || self
-                .blocking_pushes_in_flight
-                .load(std::sync::atomic::Ordering::Acquire)
-                > 0
-            || self
-                .job_active_zero
-                .load(std::sync::atomic::Ordering::Acquire)
-            || self
-                .job
-                .as_ref()
-                .is_some_and(|job| job.active_processes().is_ok_and(|count| count == 0))
-    }
-
     /// Waits boundedly after `release_iocp_registrations()` for all stream EOFs and any already
     /// dequeued offloaded `spawn_blocking` chunk pushes to finish before `finalize_settlement`.
     pub(super) async fn wait_for_cancelled_streams_and_pushes(&self, timeout: Duration) {
