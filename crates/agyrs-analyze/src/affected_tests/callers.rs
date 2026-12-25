@@ -6,13 +6,13 @@ use agyrs_core::continuation::Coverage;
 use agyrs_core::lang::{FileLang, is_test_path};
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::rev::content_rev;
-use agyrs_core::workspace::{WorkspaceEngine, read_stamped_text_auto_gb};
+use agyrs_core::workspace::{FileAstCache, WorkspaceEngine, read_stamped_text_auto_gb};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol};
 use regex::Regex;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 pub(crate) const TITLE: &str = "Test candidates (static call paths, up to 8 hops)";
@@ -64,8 +64,11 @@ pub(crate) fn candidates(
     if scan.as_ref().is_ok_and(|scan| scan.no_call_data) {
         return Vec::new();
     }
+    let cache = engine
+        .filter(|_| matches!(target, Target::Symbol { .. }) && analyzer.snapshot_abi().is_some())
+        .map(WorkspaceEngine::ast_cache);
     match scan.and_then(|scan| scan.finish(None)) {
-        Ok(graph) => search(&graph, target, analyzer, coverage, || {
+        Ok(graph) => search(&graph, target, analyzer, cache, coverage, || {
             cancelled() || Instant::now() >= deadline
         }),
         Err(error) => {
@@ -80,40 +83,57 @@ pub(crate) fn candidates(
 fn test_entries(
     source: &crate::trace::Source,
     analyzer: &dyn AstAnalyzer,
+    cache: Option<&FileAstCache>,
 ) -> Option<HashSet<(usize, String)>> {
     if canonicalize_best_effort(&source.path) != source.path {
         return None;
     }
-    let (text, _, _) = read_stamped_text_auto_gb(&source.path, crate::trace::MAX_FILE_BYTES)?;
+    let read = cache.map(|cache| (cache, cache.read_token()));
+    let (text, fp, stamp) = read_stamped_text_auto_gb(&source.path, crate::trace::MAX_FILE_BYTES)?;
     if content_rev(&text) != source.revision {
         return None;
     }
     let mut tests = HashSet::new();
     let js = source.family == FileLang::TypeScript;
-    let bundle = analyzer.analyze_bundle(
-        &source.path,
-        &text,
-        AstBundleRequest {
-            symbols: true,
-            noise_spans: js,
-            imports: false,
-        },
-    );
-    let mut symbols = bundle.symbols;
-    let handlers = js.then(|| registered_handlers(&text, &bundle.noise_spans));
+    let want = AstBundleRequest {
+        symbols: true,
+        noise_spans: js,
+        imports: false,
+    };
+    // Trace works on the live text. Only share the workspace's normalized
+    // symbols when those bytes agree, including for JS handler positions.
+    let (symbols, noise): (Arc<[_]>, Arc<[_]>) = if let Some((cache, token)) = read
+        && !text.contains("\r\n")
+        && !text.starts_with('\u{feff}')
+    {
+        let bundle = cache.get_or_compute_bundle_for_read(
+            &source.path,
+            fp,
+            &text,
+            analyzer,
+            want,
+            (token, stamp),
+        );
+        (bundle.symbols?, bundle.noise_spans.unwrap_or_default())
+    } else {
+        let bundle = analyzer.analyze_bundle(&source.path, &text, want);
+        (bundle.symbols.into(), bundle.noise_spans.into())
+    };
+    let handlers = js.then(|| registered_handlers(&text, &noise));
     let lines: Vec<_> = text.lines().collect();
-    while let Some(symbol) = symbols.pop() {
+    let mut pending: Vec<_> = symbols.iter().collect();
+    while let Some(symbol) = pending.pop() {
         let line = symbol
             .name_position
             .map_or_else(|| symbol.decl_line_or_start(), |(line, _)| line as usize);
         if handlers
             .as_ref()
             .is_some_and(|names| names.contains(&symbol.name))
-            || is_test_entry(source.family, &symbol, &lines, line)
+            || is_test_entry(source.family, symbol, &lines, line)
         {
-            tests.insert((line, symbol.name));
+            tests.insert((line, symbol.name.clone()));
         }
-        symbols.extend(symbol.children);
+        pending.extend(&symbol.children);
     }
     Some(tests)
 }
@@ -218,6 +238,7 @@ fn search(
     graph: &Graph,
     target: Target<'_>,
     analyzer: &dyn AstAnalyzer,
+    cache: Option<&FileAstCache>,
     coverage: &mut Coverage,
     expired: impl Fn() -> bool,
 ) -> Vec<String> {
@@ -264,7 +285,7 @@ fn search(
         let candidate = if def.in_test || test_files[function.file] {
             let entries = entries_by_file
                 .entry(function.file)
-                .or_insert_with(|| test_entries(source, analyzer));
+                .or_insert_with(|| test_entries(source, analyzer, cache));
             partial |= entries.is_none();
             entries
                 .as_ref()

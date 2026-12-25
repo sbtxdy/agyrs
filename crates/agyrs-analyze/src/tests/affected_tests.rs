@@ -55,6 +55,52 @@ async fn fit_snapshot_limits() { bounce(); bounce(); }
 }
 
 #[tokio::test]
+async fn task_context_rechecks_indirect_test_entries_after_same_length_edits() {
+    use agyrs_core::workspace::WorkspaceEngine;
+    static ENGINE: std::sync::OnceLock<WorkspaceEngine> = std::sync::OnceLock::new();
+    let ws = TempDirGuard::new("task-test-entry");
+    ws.write("Cargo.toml", "[package]\nname = 'sample'\n");
+    ws.write("src/api.rs", "pub fn target() {}\n");
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let cfg = ToolRuntimeConfig {
+        workspace_engine: Some(engine),
+        ..Default::default()
+    };
+    let repo = engine.get_or_create_repo(ws.path());
+    let file = ws.path().join("src/lib.rs");
+    for (name, eol, old) in [
+        ("first", "\n", "other"),
+        ("other", "\n", "first"),
+        ("third", "\r\n", "other"),
+    ] {
+        let source = format!(
+            "mod api;{eol}fn wrapper() {{ api::target(); }}{eol}#[test]{eol}fn {name}() {{ wrapper(); }}{eol}"
+        );
+        ws.write("src/lib.rs", &source);
+        repo.apply_write_through(std::slice::from_ref(&file));
+        for _ in 0..2 {
+            let out = crate::run_analyze(
+                serde_json::json!({"action":"task_context","symbol":"target","def_file":"src/api.rs"}),
+                ws.path(),
+                cfg,
+                Arc::new(TreeSitterAstAnalyzer),
+            )
+            .await;
+            assert!(
+                !out.is_error && out.text.contains(&format!("{name} (2 hops)")),
+                "{}",
+                out.text
+            );
+            assert!(
+                !out.text.contains(&format!("{old} (2 hops)")),
+                "{}",
+                out.text
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_candidates_report_reverse_gaps_even_without_matches() {
     let ws = TempDirGuard::new("candidate-gaps");
     ws.write("Cargo.toml", "[package]\nname = 'sample'\n");
