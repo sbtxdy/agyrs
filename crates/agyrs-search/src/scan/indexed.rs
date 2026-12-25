@@ -30,7 +30,7 @@ use super::matcher::{FileTypeMatcher, compile_matcher};
 use crate::ast::AstSourceVersion;
 use crate::ast::ast_filter::{AstBatchFilter, AstCaches};
 use crate::parse::types::{
-    QueryBudget, SearchQuery, SearchQueryType, SkipTracker, SortBy, TextSearchResult,
+    OutputMode, QueryBudget, SearchQuery, SearchQueryType, SkipTracker, SortBy, TextSearchResult,
     abs_posix_display, relative_prefix_with_index,
 };
 use agyrs_core::AstAnalyzer;
@@ -77,6 +77,37 @@ struct CandidateTarget {
     stamp: FileChangeStamp,
     text: Option<Arc<str>>,
     rel_sub: String,
+}
+
+fn use_parallel_text_scan(
+    total_targets: usize,
+    chunk: &[CandidateTarget],
+    query: &SearchQuery,
+) -> bool {
+    if total_targets >= 16 {
+        return true;
+    }
+    // File listings can stop at the first match in each file, regardless of its size.
+    if total_targets < 2 || query.output_mode == OutputMode::FilesWithMatches {
+        return false;
+    }
+
+    // Below 16 all targets fit in this chunk. Cap each file at half the threshold:
+    // one large file plus tiny siblings has too little work to share across workers.
+    const MIN_PAR_BYTES: usize = 8 * 1024 * 1024;
+    chunk
+        .iter()
+        .filter(|c| {
+            query.encoding != RequestedEncoding::Utf8
+                || !matches!(
+                    c.decode_kind,
+                    IndexedDecodeKind::NonUtf8Auto | IndexedDecodeKind::Utf16Bomless
+                )
+        })
+        .filter_map(|c| c.text.as_deref())
+        .map(|text| text.len().min(MIN_PAR_BYTES / 2))
+        .sum::<usize>()
+        >= MIN_PAR_BYTES
 }
 
 pub(crate) struct IndexedTextSearchParams<'a> {
@@ -505,7 +536,7 @@ fn search_indexed_snapshot(
         let use_par = if has_ast_filters {
             chunk.len() >= 4
         } else {
-            total_targets >= 16
+            use_parallel_text_scan(total_targets, chunk, query)
         };
         let outcomes: Vec<FileScanOutcome> = if use_par {
             chunk.par_iter().map(|c| scan_one(c, &ctx)).collect()
@@ -635,6 +666,53 @@ mod tests {
 
     fn base_text_query(pattern: &str) -> SearchQuery {
         SearchQuery::new(SearchQueryType::Text, pattern)
+    }
+
+    #[test]
+    fn parallel_text_scan_counts_only_shareable_bytes_below_sixteen_targets() {
+        let target = |text: Option<Arc<str>>| CandidateTarget {
+            decode_kind: IndexedDecodeKind::Utf8,
+            fingerprint: FileFingerprint {
+                len: 0,
+                mtime_ns: 0,
+            },
+            stamp: FileChangeStamp::default(),
+            text,
+            rel_sub: String::new(),
+        };
+        let query = base_text_query("x");
+        let auto = |items: &[CandidateTarget]| use_parallel_text_scan(items.len(), items, &query);
+        let mut strict = base_text_query("x");
+        strict.encoding = RequestedEncoding::Utf8;
+        let mib = 1024 * 1024;
+        let mut items = vec![target(Some(Arc::from("x".repeat(8 * mib))))];
+        assert!(!auto(&items));
+        items.push(target(None));
+        assert!(!auto(&items));
+        items[1].text = Some(Arc::from("x".repeat(4 * mib - 1)));
+        assert!(!auto(&items));
+        items.push(target(Some(Arc::from("x"))));
+        assert!(auto(&items));
+        for kind in [
+            IndexedDecodeKind::NonUtf8Auto,
+            IndexedDecodeKind::Utf16Bomless,
+        ] {
+            items[0].decode_kind = kind;
+            assert!(auto(&items));
+            assert!(!use_parallel_text_scan(3, &items, &strict));
+        }
+
+        let small: Vec<_> = (0..16).map(|_| target(Some(Arc::from("x")))).collect();
+        assert!(!auto(&small[..15]));
+        assert!(auto(&small));
+        assert!(use_parallel_text_scan(65, &small[..1], &query));
+
+        let mut listing = base_text_query("x");
+        listing.output_mode = OutputMode::FilesWithMatches;
+        items.resize_with(16, || target(None));
+        assert!(auto(&items[..15]));
+        assert!(!use_parallel_text_scan(15, &items[..15], &listing));
+        assert!(use_parallel_text_scan(16, &items, &listing));
     }
 
     // Enclosing annotation checks support after the match but before the next lazy
