@@ -6,6 +6,7 @@ use super::TempWorkspace;
 use crate::parse::types::abs_posix_display;
 use crate::run_batch_search;
 use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
+use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::{AstAnalyzer, NoopAstAnalyzer, ToolRuntimeConfig};
 use serde_json::json;
 use std::sync::Arc;
@@ -25,11 +26,11 @@ async fn external_path_dir_preserves_subdirs_with_single_base_header_across_all_
     let ext_src = ws_other.root.join("src");
     let ext_src_str = ext_src.to_string_lossy().to_string();
     let ext_root_str = ws_other.root.to_string_lossy().to_string();
-    let expected_src_base = format!("[Base: \"{}\"]", abs_posix_display(&ext_src));
-    let expected_deep_base = format!(
-        "[Base: \"{}/deep/pkg/core\"]",
-        abs_posix_display(&ws_other.root)
-    );
+    // TEMP can contain an 8.3 alias on Windows. Keep the raw query paths
+    // and derive the expected long names independently from the filesystem.
+    let expected_root = abs_posix_display(&canonicalize_best_effort(&ws_other.root));
+    let expected_src_base = format!("[Base: \"{expected_root}/src\"]");
+    let expected_deep_base = format!("[Base: \"{expected_root}/deep/pkg/core\"]");
 
     let analyzer = Arc::new(NoopAstAnalyzer);
     let out = run_batch_search(
@@ -132,7 +133,7 @@ async fn external_path_single_file_displays_full_posix_path() {
     let ws_other = TempWorkspace::new("ext-file-other");
     let ext_file = ws_other.write_file("sub/nested/target.rs", "pub fn solo_hit() {}\n");
     let ext_file_str = ext_file.to_string_lossy().to_string();
-    let expected_posix = abs_posix_display(&ext_file);
+    let expected_posix = abs_posix_display(&canonicalize_best_effort(&ext_file));
 
     let analyzer = Arc::new(NoopAstAnalyzer);
     let out = run_batch_search(
