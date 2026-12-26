@@ -318,19 +318,24 @@ fn find_native_ts_lsp_exe(project_root: &Path) -> Option<PathBuf> {
     if let Some(appdata) = std::env::var_os("APPDATA") {
         bases.push(PathBuf::from(appdata).join("npm"));
     }
+    let packages = if cfg!(target_arch = "aarch64") {
+        ["typescript-win32-arm64", "typescript-win32-x64"]
+    } else {
+        ["typescript-win32-x64", "typescript-win32-arm64"]
+    };
     for base in bases {
-        for arch in ["typescript-win32-x64", "typescript-win32-arm64"] {
+        for package in packages {
             for rel in [
                 base.join("node_modules")
                     .join("typescript")
                     .join("node_modules")
                     .join("@typescript")
-                    .join(arch)
+                    .join(package)
                     .join("lib")
                     .join("tsc.exe"),
                 base.join("node_modules")
                     .join("@typescript")
-                    .join(arch)
+                    .join(package)
                     .join("lib")
                     .join("tsc.exe"),
             ] {
@@ -786,6 +791,28 @@ mod tests {
             Some("cli.mjs".to_string())
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_typescript_prefers_target_architecture_and_keeps_local_fallback() {
+        let dir = std::env::temp_dir().join(format!("agyrs-ts-native-{}", std::process::id()));
+        let modules = dir.join("node_modules");
+        let arm = modules.join("@typescript/typescript-win32-arm64/lib/tsc.exe");
+        let x64 =
+            modules.join("typescript/node_modules/@typescript/typescript-win32-x64/lib/tsc.exe");
+        for exe in [&arm, &x64] {
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(exe, b"").unwrap();
+        }
+        let (native, fallback) = if cfg!(target_arch = "aarch64") {
+            (arm, x64)
+        } else {
+            (x64, arm)
+        };
+        assert_eq!(find_native_ts_lsp_exe(&dir).as_ref(), Some(&native));
+        fs::remove_file(native).unwrap();
+        assert_eq!(find_native_ts_lsp_exe(&dir), Some(fallback));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

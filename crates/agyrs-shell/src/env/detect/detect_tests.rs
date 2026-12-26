@@ -414,6 +414,26 @@ async fn detect_bash_prefers_git_owning_subsystem_over_compat_shim() {
         vec![modern_usr, modern_ucrt, modern_mingw]
     );
 
+    // If both subsystems ship git.exe, prefer native tools for PATH and MSYSTEM.
+    let modern_arm = modern_git.join("clangarm64").join("bin");
+    std::fs::create_dir_all(&modern_arm).unwrap();
+    std::fs::write(modern_arm.join("git.exe"), b"git").unwrap();
+    let dual = detect_bash_with_snapshot(
+        &snap_modern,
+        true,
+        Duration::from_secs(3),
+        CancellationToken::new(),
+        false,
+    )
+    .await
+    .unwrap();
+    let native = if cfg!(target_arch = "aarch64") {
+        "clangarm64"
+    } else {
+        "ucrt64"
+    };
+    assert_eq!(dual.companion_dirs[1], modern_git.join(native).join("bin"));
+
     // Legacy Git for Windows layout where mingw64\bin owns git.exe even if an empty ucrt64\bin exists.
     let legacy_git = root.join("Legacy").join("Git");
     let legacy_usr = legacy_git.join("usr").join("bin");

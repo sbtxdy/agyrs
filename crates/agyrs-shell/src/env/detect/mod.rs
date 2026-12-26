@@ -28,14 +28,14 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 pub const GIT_FOR_WINDOWS_URL: &str = "https://git-scm.com/download/win";
-pub const MSYS_SUBDIRS: [&str; 6] = [
-    "usr",
-    "ucrt64",
-    "clangarm64",
-    "clang64",
-    "mingw64",
-    "mingw32",
-];
+pub const MSYS_SUBDIRS: [&str; 6] = {
+    let [first, second] = if cfg!(target_arch = "aarch64") {
+        ["clangarm64", "ucrt64"]
+    } else {
+        ["ucrt64", "clangarm64"]
+    };
+    ["usr", first, second, "clang64", "mingw64", "mingw32"]
+};
 
 const DISCOVERY_TTL: Duration = Duration::from_secs(30);
 const NETWORK_PROBE_CAP: Duration = Duration::from_millis(250);

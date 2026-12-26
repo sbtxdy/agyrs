@@ -131,6 +131,12 @@ where
     }
 }
 
+const MSYS_COMPANIONS: [&str; 5] = if cfg!(target_arch = "aarch64") {
+    ["clangarm64", "ucrt64", "mingw64", "mingw32", "clang64"]
+} else {
+    ["ucrt64", "mingw64", "mingw32", "clang64", "clangarm64"]
+};
+
 fn infer_git_root_from_git_exe(git_exe: &Path) -> Option<PathBuf> {
     if let Some(parent) = git_exe.parent()
         && dir_name_eq_ci(parent, "shims")
@@ -139,19 +145,15 @@ fn infer_git_root_from_git_exe(git_exe: &Path) -> Option<PathBuf> {
         return Some(scoop_root.join("apps").join("git").join("current"));
     }
     let two_up = git_exe.parent()?.parent()?;
-    const MSYS_SUBDIRS: [&str; 7] = [
-        "usr",
-        "ucrt64",
-        "mingw64",
-        "mingw32",
-        "clang64",
-        "clangarm64",
-        "clang32",
-    ];
     if two_up
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|name| MSYS_SUBDIRS.iter().any(|s| name.eq_ignore_ascii_case(s)))
+        .is_some_and(|name| {
+            ["usr", "clang32"]
+                .into_iter()
+                .chain(MSYS_COMPANIONS)
+                .any(|s| name.eq_ignore_ascii_case(s))
+        })
     {
         return two_up.parent().map(Path::to_path_buf);
     }
@@ -545,7 +547,7 @@ pub fn windows_git_bash_path_env(bash_path: &Path) -> Option<String> {
         {
             if dir_name_eq_ci(usr_or_root, "usr") {
                 if let Some(root) = usr_or_root.parent() {
-                    for sub in ["ucrt64", "mingw64", "mingw32", "clang64"] {
+                    for sub in MSYS_COMPANIONS {
                         let bin = root.join(sub).join("bin");
                         if bin.is_dir() {
                             bash_extras.push(bin);
@@ -676,6 +678,31 @@ mod tests {
             found4,
             Some(PathBuf::from(r"D:\Tools\Git\usr\bin\bash.exe"))
         );
+    }
+
+    #[test]
+    fn git_bash_path_includes_arm64_tools_and_prefers_the_native_subsystem() {
+        let root = std::env::temp_dir().join(format!("agyrs-git-msys-{}", std::process::id()));
+        let usr = root.join("usr/bin");
+        let arm = root.join("clangarm64/bin");
+        let x64 = root.join("ucrt64/bin");
+        for dir in [&usr, &arm, &x64] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let path = windows_git_bash_path_env(&usr.join("bash.exe")).unwrap();
+        let tools: Vec<_> = std::env::split_paths(&path)
+            .filter(|dir| dir.starts_with(&root))
+            .collect();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            infer_git_root_from_git_exe(&arm.join("git.exe")),
+            Some(root)
+        );
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(tools, [usr, arm, x64]);
+        } else {
+            assert_eq!(tools, [usr, x64, arm]);
+        }
     }
 
     #[test]
