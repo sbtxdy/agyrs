@@ -62,6 +62,7 @@ pub(crate) struct FuzzyScore {
     pub(crate) basename_len: Reverse<usize>,
 }
 
+#[derive(Default)]
 struct MatchText {
     folded: String,
     word_starts: Vec<usize>,
@@ -91,20 +92,60 @@ pub(super) fn starts_word(previous: char, current: char, next: Option<char>) -> 
             || (previous.is_alphabetic() && current.is_ascii_digit()))
 }
 
+// Keep the ASCII cases in sync with starts_word, including the split in XMLParser.
+fn starts_ascii_word(previous: u8, current: u8, next: Option<&u8>) -> bool {
+    current.is_ascii_alphanumeric()
+        && (!previous.is_ascii_alphanumeric()
+            || (previous.is_ascii_lowercase() && current.is_ascii_uppercase())
+            || (previous.is_ascii_uppercase()
+                && current.is_ascii_uppercase()
+                && next.is_some_and(u8::is_ascii_lowercase))
+            || (previous.is_ascii_digit() && current.is_ascii_alphabetic())
+            || (previous.is_ascii_alphabetic() && current.is_ascii_digit()))
+}
+
 impl MatchText {
+    #[cfg(test)]
     fn new(text: &str) -> Self {
-        Self::with_options(text, true)
+        let mut value = Self::default();
+        value.reset(text, true);
+        value
     }
 
     fn new_dir_segment(text: &str) -> Self {
-        Self::with_options(text, false)
+        let mut value = Self::default();
+        value.reset(text, false);
+        value
     }
 
-    fn with_options(text: &str, exclude_extension: bool) -> Self {
+    fn reset(&mut self, text: &str, exclude_extension: bool) {
         let initials_limit = initials_byte_limit(text, exclude_extension);
-        let mut folded = String::with_capacity(text.len());
-        let mut word_starts = Vec::new();
-        let mut initials = String::new();
+        let Self {
+            folded,
+            word_starts,
+            initials,
+        } = self;
+        folded.clear();
+        folded.reserve(text.len());
+        word_starts.clear();
+        initials.clear();
+        if text.is_ascii() {
+            let bytes = text.as_bytes();
+            let mut previous = b' ';
+            for (idx, &ch) in bytes.iter().enumerate() {
+                let lower = char::from(ch.to_ascii_lowercase());
+                if starts_ascii_word(previous, ch, bytes.get(idx + 1)) {
+                    // ASCII case folding preserves byte offsets.
+                    word_starts.push(idx);
+                    if idx < initials_limit {
+                        initials.push(lower);
+                    }
+                }
+                folded.push(lower);
+                previous = ch;
+            }
+            return;
+        }
         let mut previous = ' ';
         let mut chars = text.char_indices().peekable();
         while let Some((raw_idx, ch)) = chars.next() {
@@ -117,11 +158,6 @@ impl MatchText {
             }
             folded.extend(ch.to_lowercase());
             previous = ch;
-        }
-        Self {
-            folded,
-            word_starts,
-            initials,
         }
     }
 
@@ -459,9 +495,34 @@ pub(crate) fn rank_fuzzy_path_with_rel(
     rel_from_search: &str,
     terms: &[String],
 ) -> Option<FuzzyScore> {
+    rank_fuzzy_path_with_scratch(path, rel_from_search, terms, &mut FuzzyScratch::default())
+}
+
+// Owned by one sequential accumulator or Rayon fold, never shared across queries.
+#[derive(Default)]
+struct FuzzyScratch {
+    name: MatchText,
+    full_path: MatchText,
+}
+
+fn rank_fuzzy_path_with_scratch(
+    path: &str,
+    rel_from_search: &str,
+    terms: &[String],
+    scratch: &mut FuzzyScratch,
+) -> Option<FuzzyScore> {
     let basename = path.rsplit('/').next().unwrap_or(path);
-    let name = MatchText::new(basename);
-    let mut full_path = None;
+    let FuzzyScratch { name, full_path } = scratch;
+    name.reset(basename, true);
+    // Keep full-path preparation lazy. Validity belongs to this candidate only.
+    let mut full_path_ready = false;
+    let mut full_score = |term: &str| {
+        if !full_path_ready {
+            full_path.reset(path, true);
+            full_path_ready = true;
+        }
+        full_path.detailed_score(term, false)
+    };
     let mut basename_hits = 0usize;
     let mut quality = 0u32;
 
@@ -476,7 +537,7 @@ pub(crate) fn rank_fuzzy_path_with_rel(
         } else if term.contains('/') {
             let q_segs: Vec<&str> = term.split('/').filter(|s| !s.is_empty()).collect();
             if q_segs.len() >= 2
-                && let Some((hit_basename, seg_score)) = score_segmented_term(path, &name, &q_segs)
+                && let Some((hit_basename, seg_score)) = score_segmented_term(path, name, &q_segs)
             {
                 if hit_basename {
                     basename_hits += 1;
@@ -484,18 +545,12 @@ pub(crate) fn rank_fuzzy_path_with_rel(
                 quality = quality.saturating_add(seg_score);
                 continue;
             }
-            let fp_score = full_path
-                .get_or_insert_with(|| MatchText::new(path))
-                .detailed_score(term, false)?;
-            quality = quality.saturating_add(fp_score);
+            quality = quality.saturating_add(full_score(term)?);
         } else if let Some(score) = name.detailed_score(term, true) {
             basename_hits += 1;
             quality = quality.saturating_add(score);
         } else {
-            let fp_score = full_path
-                .get_or_insert_with(|| MatchText::new(path))
-                .detailed_score(term, false)?;
-            quality = quality.saturating_add(fp_score);
+            quality = quality.saturating_add(full_score(term)?);
         }
     }
 
@@ -542,6 +597,7 @@ type FuzzyMatch = (Reverse<FuzzyScore>, String);
 #[derive(Default)]
 pub(super) struct FuzzyCandidates {
     by_basename_hits: BTreeMap<usize, BinaryHeap<FuzzyMatch>>,
+    scratch: FuzzyScratch,
 }
 
 impl FuzzyCandidates {
@@ -564,12 +620,26 @@ impl FuzzyCandidates {
         terms: &[String],
         limit: usize,
     ) {
-        if let Some(score) = rank_fuzzy_path_with_rel(&display, rel_from_search, terms) {
+        self.push_display(display, Some(rel_from_search), terms, limit);
+    }
+
+    /// The search-relative path can be omitted only when it is the display path.
+    pub(super) fn push_display(
+        &mut self,
+        display: String,
+        relative: Option<&str>,
+        terms: &[String],
+        limit: usize,
+    ) {
+        let rel_from_search = relative.unwrap_or(&display);
+        if let Some(score) =
+            rank_fuzzy_path_with_scratch(&display, rel_from_search, terms, &mut self.scratch)
+        {
             self.push_ranked((Reverse(score), display), limit);
         }
     }
 
-    fn merge(mut self, other: Self, limit: usize) -> Self {
+    pub(super) fn merge(mut self, other: Self, limit: usize) -> Self {
         for candidate in other.by_basename_hits.into_values().flatten() {
             self.push_ranked(candidate, limit);
         }
@@ -637,6 +707,8 @@ fn format_fuzzy_matches(ranked: &[FuzzyMatch], max_line_chars: usize) -> String 
     }
 }
 
+pub(super) const PARALLEL_SCORE_THRESHOLD: usize = 1_024;
+
 fn collect_fuzzy_matches<F>(
     rels: &[String],
     format_display: &F,
@@ -646,7 +718,6 @@ fn collect_fuzzy_matches<F>(
 where
     F: Fn(&str) -> String + Sync,
 {
-    const PARALLEL_SCORE_THRESHOLD: usize = 1_024;
     let score = |mut top: FuzzyCandidates, rel: &String| {
         top.push(format_display(rel), rel, terms, limit);
         top
@@ -829,6 +900,39 @@ mod cutoff_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_boundaries_agree_with_character_rules() {
+        for prev in 0..=127u8 {
+            for ch in 0..=127u8 {
+                // Only a lowercase lookahead can change an acronym boundary.
+                for next in [None, Some(b'a'), Some(b'A'), Some(b'0'), Some(b'_')] {
+                    assert_eq!(
+                        starts_ascii_word(prev, ch, next.as_ref()),
+                        starts_word(char::from(prev), char::from(ch), next.map(char::from)),
+                        "{prev:?} {ch:?} {next:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn folding_tracks_byte_offsets_and_extension_boundaries() {
+        let path = MatchText::new("src/XMLHttp2DB_foo.rs");
+        assert_eq!(path.folded, "src/xmlhttp2db_foo.rs");
+        assert_eq!(path.word_starts, [0, 4, 7, 11, 12, 15, 19]);
+        assert_eq!(path.initials, "sxh2df");
+        assert_eq!(
+            MatchText::new_dir_segment("XMLHttp2DB_foo.rs").initials,
+            "xh2dfr"
+        );
+
+        let expanded = MatchText::new("src/\u{130}D2Zip.RS");
+        assert_eq!(expanded.folded, "src/i\u{307}d2zip.rs");
+        assert_eq!(expanded.word_starts, [0, 4, 8, 9, 13]);
+        assert_eq!(expanded.initials, "si\u{307}2z");
+    }
 
     #[test]
     fn recognizes_acronym_and_digit_word_boundaries() {

@@ -1,6 +1,8 @@
 //! In-memory `type: "fuzzy"` file path ranking backed by `WorkspaceEngine`.
 
-use super::fuzzy::{FuzzyCandidates, finish_fuzzy_matches, parse_fuzzy_terms};
+use super::fuzzy::{
+    FuzzyCandidates, PARALLEL_SCORE_THRESHOLD, finish_fuzzy_matches, parse_fuzzy_terms,
+};
 use super::glob_filter::parse_glob_filter;
 use super::indexed_glob::{
     align_indexed_sub_prefix, has_blind_spot_scope_mismatch, resolve_indexed_repo,
@@ -12,6 +14,7 @@ use crate::parse::types::{
     QueryBudget, SearchBody, SearchQuery, abs_posix_display, relative_prefix_with_index,
 };
 use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
+use rayon::prelude::*;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -60,7 +63,11 @@ pub(crate) fn try_run_indexed_fuzzy(
 
     let rel_prefix = relative_prefix_with_index(base_cwd, search_root, Some(&sub_prefix));
     let display_prefix = rel_prefix.as_deref().filter(|s| !s.is_empty());
+    let limit = query.max_results.saturating_add(1);
     let mut top = FuzzyCandidates::default();
+    // Keep filtering and traversal evidence on the same catalog generation.
+    // Own the selected paths so Rayon never runs under the repository read lock.
+    let mut pending = (state.files.len() >= PARALLEL_SCORE_THRESHOLD).then(Vec::new);
 
     for (idx, file) in state.files.iter().enumerate() {
         if (idx & 255) == 0 && budget.is_cancelled() {
@@ -97,12 +104,13 @@ pub(crate) fn try_run_indexed_fuzzy(
             Some(p) => format!("{p}/{rel_from_search}"),
             None => abs_posix_display(&file.abs_path),
         };
-        top.push(
-            display,
-            rel_from_search,
-            &terms,
-            query.max_results.saturating_add(1),
-        );
+        if let Some(rows) = &mut pending {
+            // Root-anchored terms use the path relative to the search directory.
+            let relative = (rel_prefix.as_deref() != Some("")).then(|| rel_from_search.to_owned());
+            rows.push((display, relative));
+        } else {
+            top.push(display, rel_from_search, &terms, limit);
+        }
     }
 
     let walked = WalkResult {
@@ -114,6 +122,26 @@ pub(crate) fn try_run_indexed_fuzzy(
     };
     drop(state);
 
+    if let Some(mut rows) = pending {
+        // Poll before every bounded chunk, even when shards run out of order.
+        let scored = rows
+            .par_chunks_mut(128)
+            .map(|chunk| {
+                if budget.is_cancelled() {
+                    return None;
+                }
+                let mut local = FuzzyCandidates::default();
+                for (display, relative) in chunk {
+                    local.push_display(std::mem::take(display), relative.as_deref(), &terms, limit);
+                }
+                Some(local)
+            })
+            .try_reduce(FuzzyCandidates::default, |a, b| Some(a.merge(b, limit)));
+        let Some(scored) = scored else {
+            return Some(Err("Search cancelled.".to_string()));
+        };
+        top = scored;
+    }
     if budget.is_cancelled() {
         return Some(Err("Search cancelled.".to_string()));
     }
