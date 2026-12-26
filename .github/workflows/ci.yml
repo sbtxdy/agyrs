@@ -18,9 +18,19 @@ env:
 
 jobs:
   check-and-test:
-    name: Windows (x86_64)
-    runs-on: windows-latest
-    timeout-minutes: 30
+    name: Windows (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.arch == 'aarch64' && 45 || 30 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+          - arch: aarch64
+            runner: windows-11-arm
+    env:
+      TARGET: ${{ matrix.arch }}-pc-windows-msvc
 
     steps:
       - name: Checkout repository
@@ -37,11 +47,12 @@ jobs:
           rustup show active-toolchain
           rustc -vV
           cargo -V
+          if ((rustc -vV) -notcontains "host: $env:TARGET") { throw "Expected native $env:TARGET toolchain" }
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: windows-x86_64-msvc
+          shared-key: windows-${{ matrix.arch }}-msvc
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup Node.js

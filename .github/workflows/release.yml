@@ -19,11 +19,19 @@ env:
 
 jobs:
   build:
-    name: Build windows-x86_64
-    runs-on: windows-latest
-    timeout-minutes: 30
+    name: Build windows-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.arch == 'aarch64' && 45 || 30 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+          - arch: aarch64
+            runner: windows-11-arm
     env:
-      TARGET: x86_64-pc-windows-msvc
+      TARGET: ${{ matrix.arch }}-pc-windows-msvc
 
     steps:
       - name: Checkout repository
@@ -67,25 +75,24 @@ jobs:
           rustup show active-toolchain
           rustc -vV
           cargo -V
+          if ((rustc -vV) -notcontains "host: $env:TARGET") { throw "Expected native $env:TARGET toolchain" }
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: windows-x86_64-msvc
+          shared-key: windows-${{ matrix.arch }}-msvc
           save-if: "false"
 
       - name: Build release binaries
         shell: pwsh
-        run: |
-          if ((rustc -vV) -notcontains "host: $env:TARGET") { throw "Expected native $env:TARGET toolchain" }
-          cargo build --locked --release -p agyrs-app
+        run: cargo build --locked --release -p agyrs-app
 
       - name: Package release archive
         shell: bash
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          PKG_DIR="dist/agyrs-${RELEASE_TAG}-windows-x86_64"
+          PKG_DIR="dist/agyrs-${RELEASE_TAG}-windows-${{ matrix.arch }}"
           mkdir -p "$PKG_DIR/scripts"
           cp "target/release/agyrs.exe" "$PKG_DIR/agyrs.exe"
           cp LICENSE AGENTS.md CHANGELOG.md CONTRIBUTING.md SECURITY.md "$PKG_DIR/"
@@ -119,13 +126,13 @@ jobs:
           '
           unpacked="$UNPACK_DIR/${PKG_DIR##*/}"
           python -X utf8 .github/check-release-docs.py "$unpacked"
-          pwsh -NoProfile -File "$unpacked/scripts/verify-release.ps1" -PackageDir "$unpacked" -ChecksumsFile "dist/SHA256SUMS.txt" -ExpectedVersion "$RELEASE_TAG"
+          pwsh -NoProfile -File "$unpacked/scripts/verify-release.ps1" -PackageDir "$unpacked" -ChecksumsFile "dist/SHA256SUMS.txt" -ExpectedVersion "$RELEASE_TAG" -ExpectedTarget "$TARGET"
           rm -f dist/SHA256SUMS.txt
 
       - name: Upload archive artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-windows-x86_64
+          name: release-windows-${{ matrix.arch }}
           path: dist/*.zip
           if-no-files-found: error
 

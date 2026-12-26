@@ -4,6 +4,7 @@
 .DESCRIPTION
     Use -ListScripts to get the script filenames for packaging. With -PackageDir, check
     the extracted installer files, exact scripts directory contents, PE FileVersionInfo,
+    PE machine and --build-info target when -ExpectedTarget is supplied,
     embedded RT_MANIFEST XML (longPathAware, asInvoker, version),
     optional SHA256SUMS.txt formatting and digests, and sandboxed CLI/MCP black-box execution.
 #>
@@ -17,6 +18,10 @@ param(
 
     [Parameter(ParameterSetName = "Verify")]
     [string]$ExpectedVersion = "",
+
+    [Parameter(ParameterSetName = "Verify")]
+    [ValidateSet("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")]
+    [string]$ExpectedTarget,
 
     [Parameter(Mandatory, ParameterSetName = "ListScripts")]
     [switch]$ListScripts
@@ -101,7 +106,7 @@ function Find-PeRsrcEntry {
 }
 
 function Get-EmbeddedManifestXml {
-    param([string]$ExePath)
+    param([string]$ExePath, [string]$ExpectedTarget)
     [byte[]]$bytes = [System.IO.File]::ReadAllBytes($ExePath)
     if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
         throw "Invalid PE DOS header (missing MZ) in $ExePath"
@@ -113,6 +118,14 @@ function Get-EmbeddedManifestXml {
     }
 
     $coffOff = $peOff + 4
+    if ($ExpectedTarget) {
+        # Windows on ARM can run x64 executables, so a successful launch alone is insufficient.
+        $machine = Read-PeUInt16 -Bytes $bytes -Offset $coffOff
+        $expectedMachine = if ($ExpectedTarget -eq "aarch64-pc-windows-msvc") { 0xAA64 } else { 0x8664 }
+        if ($machine -ne $expectedMachine) {
+            throw ("PE machine mismatch for {0}: got 0x{1:X4}, expected 0x{2:X4}" -f $ExpectedTarget, $machine, $expectedMachine)
+        }
+    }
     $numSections = Read-PeUInt16 -Bytes $bytes -Offset ($coffOff + 2)
     $optHeaderSize = Read-PeUInt16 -Bytes $bytes -Offset ($coffOff + 16)
     $optOff = $coffOff + 20
@@ -332,7 +345,7 @@ if ($fvi.FileMajorPart -ne $maj -or $fvi.FileMinorPart -ne $min -or $fvi.FileBui
 }
 
 # 2. Verify embedded PE RT_MANIFEST XML
-$manifestXml = Get-EmbeddedManifestXml -ExePath $exePath
+$manifestXml = Get-EmbeddedManifestXml -ExePath $exePath -ExpectedTarget $ExpectedTarget
 if ($manifestXml -notmatch '<longPathAware\b[^>]*>true</longPathAware>') {
     throw "Embedded RT_MANIFEST missing <longPathAware ...>true</longPathAware>"
 }
@@ -418,6 +431,10 @@ try {
     }
     if ([string]$biJson.version -cne $resolvedVersion) {
         throw "agyrs --build-info version mismatch: got '$($biJson.version)', expected '$resolvedVersion'"
+    }
+
+    if ($ExpectedTarget -and [string]$biJson.target -cne $ExpectedTarget) {
+        throw "agyrs --build-info target mismatch: got '$($biJson.target)', expected '$ExpectedTarget'"
     }
 
     $mcpWire = @(
