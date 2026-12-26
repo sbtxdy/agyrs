@@ -164,6 +164,19 @@ mod tests {
                 .into_iter()
                 .map(|name| dir.join(name))
                 .find(|p| p.symlink_metadata().is_ok())
+                .or_else(|| {
+                    // Windows 11 ARM images can ship a different set of inbox apps.
+                    // Accept only a real AppExecLink, never an ordinary file or symlink.
+                    std::fs::read_dir(dir)
+                        .ok()?
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .find(|path| {
+                            path.extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                                && matches!(read_app_exec_link_target(path), Ok(Some(_)))
+                        })
+                })
         });
         let Some(alias) = alias else {
             let required = ["CI", "AGYRS_REQUIRE_ENV_TESTS"].iter().any(|name| {
@@ -181,8 +194,13 @@ mod tests {
             eprintln!("[SKIP] no WindowsApps execution alias in {dir:?}");
             return;
         };
-        let target =
-            read_link_or_app_exec_target(&alias).expect("WindowsApps alias should resolve");
+        let target = read_app_exec_link_target(&alias)
+            .expect("read WindowsApps reparse data")
+            .expect("expected an AppExecLink");
+        assert_eq!(
+            read_link_or_app_exec_target(&alias).expect("WindowsApps alias should resolve"),
+            target
+        );
         assert!(
             target
                 .to_string_lossy()

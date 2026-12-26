@@ -65,6 +65,21 @@ jobs:
         with:
           tool: cargo-deny,cargo-nextest,cargo-machete
 
+      - name: Prepare WindowsApps alias for reparse tests
+        if: matrix.arch == 'aarch64'
+        shell: powershell
+        run: |
+          # A fresh runner profile may not have registered App Installer yet.
+          $apps = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps'
+          if (Test-Path -LiteralPath $apps) {
+            $aliases = Get-ChildItem -LiteralPath $apps -File -Filter '*.exe' -Attributes ReparsePoint -Force
+            if ($aliases) {
+              $aliases | Select-Object -ExpandProperty Name
+              return
+            }
+          }
+          Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe
+
       - name: Run unified L3 + E2E verification gate
         shell: pwsh
         env:
