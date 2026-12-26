@@ -88,6 +88,7 @@ test("required Node steps reject skipped-only or missing summaries and report pa
 
   const env = { ...process.env, TEMP: dir, TMP: dir, TMPDIR: dir, AGYRS_BIN: process.execPath };
   delete env.NODE_TEST_CONTEXT; // Start an independent test runner inside check.ps1.
+  delete env.CARGO_BUILD_TARGET; // Each mock build below selects its own output layout.
   function check(args, expectedStatus, message) {
     const run = spawnSync("pwsh", ["-NoProfile", ...args], { cwd: dir, env, encoding: "utf8" });
     if (run.error) throw run.error;
@@ -102,14 +103,17 @@ test("required Node steps reject skipped-only or missing summaries and report pa
   check(["-File", runner, "hygiene", "-Compact"], 0, /SKIPPED: Offline hygiene gate self-tests: 1 skipped/);
 
   // Exercise first checkout and CI ordering with a mocked build and a path containing spaces.
-  for (const [level, profile, build] of [
+  for (const [level, profile, build, target = ""] of [
     ["hygiene", "debug", "build --locked -p agyrs-app"],
     ["l3 -WithE2e -E2eProfile drill", "drill", "build --locked --profile drill -p agyrs-app"],
+    ["hygiene", "debug", "build --locked -p agyrs-app", "aarch64-pc-windows-msvc"],
   ]) {
+    const relative = path.join("target with spaces", target, profile, "agyrs.exe");
     check(["-Command", `
       $env:AGYRS_BIN = $null
       $env:CARGO_TARGET_DIR = 'target with spaces'
-      $expected = Join-Path $PWD 'target with spaces/${profile}/agyrs.exe'
+      $env:CARGO_BUILD_TARGET = '${target}'
+      $expected = Join-Path $PWD '${relative}'
       function cargo {
         if (($args -join ' ') -ne '${build}' -or (Test-Path -LiteralPath $expected)) { throw 'unexpected build' }
         New-Item -ItemType File -Path $expected -Force | Out-Null
@@ -125,6 +129,10 @@ test("required Node steps reject skipped-only or missing summaries and report pa
       & ./scripts/check.ps1 ${level}
       exit $LASTEXITCODE
     `], 23, /checked manifest provider/);
+    if (target) {
+      const env = { CARGO_TARGET_DIR: "target with spaces", CARGO_BUILD_TARGET: target };
+      assert.equal(resolveToolManifestBinary(undefined, { root: dir, env }), path.join(dir, relative));
+    }
   }
   const explicit = path.join(dir, "supplied engine.exe");
   fs.writeFileSync(explicit, "fixture");

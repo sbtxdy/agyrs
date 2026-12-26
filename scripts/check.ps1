@@ -27,9 +27,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "test-guards.ps1")
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 if ($AgyrsBin) { $AgyrsBin = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AgyrsBin) }
-$targetDir = if ($env:CARGO_TARGET_DIR) {
-    [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $RepoRoot.Path)
-} else { Join-Path $RepoRoot 'target' }
+$targetDir = Get-AgyrsCargoOutputDir $RepoRoot.Path
 Push-Location $RepoRoot
 
 $TotalWatch = [System.Diagnostics.Stopwatch]::StartNew()

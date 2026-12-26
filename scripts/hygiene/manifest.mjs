@@ -1,15 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { buildRegistrationEnv } from "../child-env.mjs";
+import { buildRegistrationEnv, resolveCargoOutputDir } from "../child-env.mjs";
 import { ROOT } from "./source.mjs";
 
 export function resolveToolManifestBinary(binary, { root = ROOT, env = process.env } = {}) {
   const explicit = binary ?? env.AGYRS_BIN;
   const executable = process.platform === "win32" ? "agyrs.exe" : "agyrs";
-  const targetDir = env.CARGO_TARGET_DIR
-    ? path.resolve(root, env.CARGO_TARGET_DIR)
-    : path.join(root, "target");
+  const targetDir = resolveCargoOutputDir(root, env);
   if (explicit) {
     const resolved = path.resolve(explicit);
     try {

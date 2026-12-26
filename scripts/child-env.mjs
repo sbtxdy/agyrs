@@ -1,3 +1,12 @@
+import path from "node:path";
+
+// Match Get-AgyrsCargoOutputDir in build-snapshot.ps1 without invoking Cargo.
+export function resolveCargoOutputDir(root, env = process.env) {
+  const dir = path.resolve(root, env.CARGO_TARGET_DIR || "target");
+  const target = env.CARGO_BUILD_TARGET;
+  return /^(aarch64|x86_64)-pc-windows-msvc$/.test(target) ? path.join(dir, target) : dir;
+}
+
 // Windows looks up environment variables case-insensitively, even when Node
 // receives a plain object containing several spellings of the same name.
 export const clearDirectIpc = { AGYRS_IPC_ENDPOINT: null, AGYRS_IPC_TOKEN: null };

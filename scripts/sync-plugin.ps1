@@ -139,9 +139,7 @@ if ($BinaryPath) {
     $ReleaseExe = $SiblingReleaseExe
     $AutoDetectedSiblingBinary = $true
 } else {
-    $targetDir = if ($env:CARGO_TARGET_DIR) {
-        Resolve-CallerAbsolutePath $env:CARGO_TARGET_DIR $RepoRoot
-    } else { Join-Path $RepoRoot 'target' }
+    $targetDir = Get-AgyrsCargoOutputDir $RepoRoot
     $ReleaseExe = Join-Path $targetDir 'release\agyrs.exe'
 }
 
@@ -426,8 +424,8 @@ function Test-AntigravityInstall {
         throw "Node.js (`node`) is required for -Verify."
     }
     $verifyArgs = @($VerifyScriptPath, "--plugin-dir", $PluginDir)
-    if ($BinaryPath) {
-        $verifyArgs += @("--binary-path", $BinaryPath)
+    if ($BinaryPath -or $AutoDetectedSiblingBinary) {
+        $verifyArgs += @("--binary-path", $ReleaseExe)
     }
     if ($HasCargoToml) {
         $verifyArgs += "--check-source"

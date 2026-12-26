@@ -18,7 +18,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildRegistrationEnv } from "./child-env.mjs";
+import { buildRegistrationEnv, resolveCargoOutputDir } from "./child-env.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -544,9 +544,7 @@ function verifyBinaryEntry({
 // Always compare an explicit file, including when verifying a release ZIP. A source checkout may have no local build.
 function compareSelectedBinary(opts, installedSha, errors, warnings) {
   if (!installedSha || (!opts.binaryPath && !opts.checkSource)) return;
-  const binary = opts.binaryPath ?? path.resolve(
-    REPO_ROOT, process.env.CARGO_TARGET_DIR || "target", "release", "agyrs.exe",
-  );
+  const binary = opts.binaryPath ?? path.join(resolveCargoOutputDir(REPO_ROOT), "release", "agyrs.exe");
   try {
     const stat = fs.statSync(binary, { throwIfNoEntry: false });
     if (!stat && !opts.binaryPath) return;
@@ -584,7 +582,8 @@ function main() {
         "  --mode <MODE>         auto (default) | unified | code-only",
         "  --binary-path <FILE>  Require the installed engine to match this file's SHA-256",
         "  --check-source        Compare with this checkout. Without --binary-path, also compare",
-        "                        release/agyrs.exe under CARGO_TARGET_DIR (default: target) if built.",
+        "                        the local release build under CARGO_TARGET_DIR (default: target),",
+        "                        including the CARGO_BUILD_TARGET subdirectory when set for Windows MSVC.",
         "  --strict-source       Run --check-source and fail on git_sha or local build SHA-256 drift",
         "  --json                Output machine-readable JSON report",
         "  -h, --help            Show this help",

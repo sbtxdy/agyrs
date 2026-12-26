@@ -1,3 +1,13 @@
+# Cargo adds a target subdirectory for explicit triples, even for the host architecture.
+function Get-AgyrsCargoOutputDir([string]$RootDir) {
+    $dir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+    if (-not [IO.Path]::IsPathRooted($dir)) { $dir = Join-Path $RootDir $dir }
+    if ($env:CARGO_BUILD_TARGET -cmatch '^(aarch64|x86_64)-pc-windows-msvc$') {
+        $dir = Join-Path $dir $env:CARGO_BUILD_TARGET
+    }
+    return [IO.Path]::GetFullPath($dir)
+}
+
 function Get-SourceGitInfo {
     param(
         [string]$RootDir,
