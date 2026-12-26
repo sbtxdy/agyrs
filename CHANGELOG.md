@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [6.1.0] - 2026-12-27
+
+### Added
+- Native Windows ARM64 support. Choose the `windows-aarch64` ZIP for ARM64 or `windows-x86_64` for x64. ARM64 builds prefer native Git Bash tools and the native TypeScript language server when both architectures are installed.
+- CI and release checks run on both architectures. Each release ZIP has a provenance attestation and is checked against its PE machine type and Rust target.
+
+### Changed
+- MCP validation errors identify the failing field or array entry without echoing submitted values.
+- Indexed searches distribute large scans and fuzzy ranking across workers. Fuzzy scoring reuses buffers, and verification reuses templates when folding repeated log lines.
+
+### Fixed
+- Source checks and plugin sync honor the Windows MSVC target selected by `CARGO_BUILD_TARGET`. Antigravity verification from a ZIP compares the installed engine with the bundled binary, including for same-version architecture changes.
+- Rollback preserves concurrent saves and case-only renames. Canceled checkpoint restores stop before writing, and edit size limits account for encoded output.
+- Verification detects failed test summaries even when a pipeline exits successfully. Filtered reruns no longer mark skipped tests as fixed.
+- Windows workspace operations handle 8.3 short paths consistently. Searches through directory junctions apply Git ignore rules at the requested path.
+- Shell commands finish draining idle output when a process outside the job holds a pipe open. Port waits clear stale owner details when a listener exits.
+
 ## [6.0.0] - 2026-12-25
 
 ### Added
