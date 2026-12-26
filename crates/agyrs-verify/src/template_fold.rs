@@ -110,9 +110,14 @@ fn total_chars(lines: &[String]) -> usize {
     lines.iter().map(|l| l.chars().count()).sum::<usize>() + lines.len().saturating_sub(1)
 }
 
-fn fold_repeating_blocks(lines: &[String], templates: &[Option<String>]) -> Vec<String> {
+// Record only the spans replaced by a protected marker. Every remaining span
+// still has a one-to-one correspondence with the original window templates.
+fn fold_repeating_blocks(
+    lines: &[String],
+    templates: &[Option<String>],
+) -> Vec<(std::ops::Range<usize>, String)> {
     let n = lines.len();
-    let mut out = Vec::with_capacity(n);
+    let mut replacements = Vec::new();
     let mut i = 0usize;
 
     while i < n {
@@ -155,36 +160,23 @@ fn fold_repeating_blocks(lines: &[String], templates: &[Option<String>]) -> Vec<
             );
             let skipped_chars = total_chars(&lines[i + period..i + reps * period]);
             if placeholder.chars().count() < skipped_chars {
-                out.extend_from_slice(&lines[i..i + period]);
-                out.push(placeholder);
-            } else {
-                out.extend_from_slice(&lines[i..i + reps * period]);
+                replacements.push((i + period..i + reps * period, placeholder));
             }
             i += reps * period;
         } else {
-            out.push(lines[i].clone());
             i += 1;
         }
     }
 
-    out
+    replacements
 }
 
-fn fold_repeating_single_lines(lines: &[String]) -> Vec<String> {
+fn fold_repeating_single_lines(
+    lines: &[String],
+    templates: &[Option<String>],
+    out: &mut Vec<String>,
+) {
     let n = lines.len();
-    let templates: Vec<Option<String>> = lines
-        .iter()
-        .map(|line| {
-            if is_protected_from_template_fold(line) {
-                None
-            } else {
-                let tpl = normalize_log_template(line);
-                (!tpl.is_empty()).then_some(tpl)
-            }
-        })
-        .collect();
-
-    let mut out = Vec::with_capacity(n);
     let mut i = 0usize;
     while i < n {
         let Some(ref tpl) = templates[i] else {
@@ -215,7 +207,6 @@ fn fold_repeating_single_lines(lines: &[String]) -> Vec<String> {
         }
         i = j;
     }
-    out
 }
 
 fn fold_window(lines: &[String]) -> Vec<String> {
@@ -231,8 +222,17 @@ fn fold_window(lines: &[String]) -> Vec<String> {
         })
         .collect();
 
-    let after_blocks = fold_repeating_blocks(lines, &templates);
-    fold_repeating_single_lines(&after_blocks)
+    let mut out = Vec::with_capacity(lines.len());
+    let mut start = 0;
+    for (skipped, marker) in fold_repeating_blocks(lines, &templates) {
+        let keep = start..skipped.start;
+        fold_repeating_single_lines(&lines[keep.clone()], &templates[keep], &mut out);
+        // A generated marker is protected and always breaks a single-line run.
+        out.push(marker);
+        start = skipped.end;
+    }
+    fold_repeating_single_lines(&lines[start..], &templates[start..], &mut out);
+    out
 }
 
 pub(crate) fn fold_repetitive_log_templates(mut lines: Vec<String>) -> Vec<String> {
