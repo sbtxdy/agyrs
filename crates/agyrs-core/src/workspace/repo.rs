@@ -55,6 +55,9 @@ pub struct IndexedFile {
     pub abs_path: PathBuf,
     pub fingerprint: FileFingerprint,
     pub stamp: super::FileChangeStamp,
+    /// True only when both clocks were stable before reading the indexed text.
+    /// A later query must not promote an ambiguous snapshot based on its age.
+    pub stamp_stable_at_read: bool,
     /// Monotonic per-repo revision incremented whenever this entry is created or refreshed.
     pub version: u64,
     pub decode_kind: IndexedDecodeKind,
@@ -925,6 +928,7 @@ mod invariant_tests {
                 mtime_ns: 1,
             },
             stamp: Default::default(),
+            stamp_stable_at_read: false,
             version: 1,
             decode_kind: IndexedDecodeKind::Unloaded,
             text: None,

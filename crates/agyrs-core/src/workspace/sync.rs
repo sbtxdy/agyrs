@@ -206,6 +206,8 @@ fn load_with_cache(
                     let item = LoadedFileContent {
                         fingerprint: Some(entry.fingerprint),
                         stamp: entry.stamp,
+                        // The on-disk schema does not record the original read time.
+                        stamp_stable_at_read: false,
                         decode_kind: entry.decode_kind,
                         trigrams: match (entry.text.as_ref(), entry.derived) {
                             (Some(text), Some(derived)) => derived.restore(
@@ -444,6 +446,7 @@ impl RepoHandle {
                         abs_path: wf.abs_path,
                         fingerprint: wf.fingerprint,
                         stamp: FileChangeStamp::default(),
+                        stamp_stable_at_read: false,
                         version,
                         decode_kind: IndexedDecodeKind::Unloaded,
                         text: None,
@@ -472,6 +475,7 @@ impl RepoHandle {
                     abs_path: wf.abs_path,
                     fingerprint: wf.fingerprint,
                     stamp: FileChangeStamp::default(),
+                    stamp_stable_at_read: false,
                     version,
                     decode_kind: IndexedDecodeKind::Unloaded,
                     text: None,
@@ -547,6 +551,7 @@ impl RepoHandle {
                         }
                         f.decode_kind = item.decode_kind;
                         f.stamp = item.stamp;
+                        f.stamp_stable_at_read = item.stamp_stable_at_read;
                         if let Some(text) = item.text {
                             let file_budget = estimate_file_index_bytes(
                                 text.len(),
@@ -971,6 +976,7 @@ impl RepoHandle {
                 }
                 file.decode_kind = item.decode_kind;
                 file.stamp = item.stamp;
+                file.stamp_stable_at_read = item.stamp_stable_at_read;
                 if let Some(ref t) = item.text {
                     applied_bytes += t.len();
                 }

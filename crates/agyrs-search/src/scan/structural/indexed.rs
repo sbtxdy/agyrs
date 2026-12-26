@@ -70,6 +70,7 @@ fn strict_snapshot(
         text: Arc::clone(text),
         fingerprint: file.fingerprint,
         stamp: file.stamp,
+        stamp_stable_at_read: file.stamp_stable_at_read,
         candidates,
     })
 }

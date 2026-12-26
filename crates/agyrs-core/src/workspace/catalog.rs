@@ -148,6 +148,7 @@ fn read_stamped_text_inner(
 pub(super) struct LoadedFileContent {
     pub(super) fingerprint: Option<FileFingerprint>,
     pub(super) stamp: FileChangeStamp,
+    pub(super) stamp_stable_at_read: bool,
     pub(super) decode_kind: IndexedDecodeKind,
     pub(super) text: Option<Arc<str>>,
     pub(super) trigrams: Option<Vec<u32>>,
@@ -158,6 +159,7 @@ impl LoadedFileContent {
         Self {
             fingerprint: None,
             stamp: FileChangeStamp::default(),
+            stamp_stable_at_read: false,
             decode_kind,
             text: None,
             trigrams: None,
@@ -185,6 +187,7 @@ pub(super) fn decode_indexed_file(
     if size_hint > MAX_INDEXED_FILE_BYTES {
         return LoadedFileContent::empty(IndexedDecodeKind::TooLarge);
     }
+    let read_started = std::time::SystemTime::now();
     let (raw, fingerprint, stamp) = match read_stamped_bytes(abs_path, MAX_INDEXED_FILE_BYTES) {
         Ok((BoundedBytesRead::Ok(buf, meta), stamp)) => {
             (buf, Some(FileFingerprint::from_metadata(&meta)), stamp)
@@ -213,6 +216,8 @@ pub(super) fn decode_indexed_file(
             LoadedFileContent {
                 fingerprint,
                 stamp,
+                stamp_stable_at_read: fingerprint
+                    .is_some_and(|fp| stamp.is_stable_at(fp, read_started)),
                 decode_kind,
                 text: Some(Arc::from(decoded.raw_content)),
                 trigrams: None,

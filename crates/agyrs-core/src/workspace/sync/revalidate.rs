@@ -467,6 +467,7 @@ pub(super) fn retained_files(
                 &file.rel_posix,
                 FileFingerprint::INVALID,
                 FileChangeStamp::default(),
+                false,
             );
             if old.fingerprint == file.fingerprint && old.stamp != FileChangeStamp::default() {
                 // A matching length and mtime alone cannot detect a restored timestamp.
@@ -486,16 +487,22 @@ pub(super) fn retained_files(
                 && current.decode_kind == old.decode_kind
                 && current.text == old.text
             {
-                Some((&file.rel_posix, file.fingerprint, current.stamp))
+                Some((
+                    &file.rel_posix,
+                    file.fingerprint,
+                    current.stamp,
+                    current.stamp_stable_at_read,
+                ))
             } else {
                 Some(stale)
             }
         })
         .collect();
-    for (rel, fingerprint, stamp) in updates {
+    for (rel, fingerprint, stamp, stamp_stable_at_read) in updates {
         if let Some((old, _)) = previous.get_mut(rel) {
             old.fingerprint = fingerprint;
             old.stamp = stamp;
+            old.stamp_stable_at_read = stamp_stable_at_read;
         }
     }
     reads.into_inner()

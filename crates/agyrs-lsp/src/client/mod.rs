@@ -30,17 +30,6 @@ use tokio::sync::Mutex as AsyncMutex;
 const MAX_SYNC_DOC_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_OPEN_DOCS: usize = 64;
 
-// Two equal-length writes in one Windows clock tick can share both mtime
-// and ChangeTime. Check age at capture: a later probe could be much older
-// and still match the stale snapshot. Use the same margin as edit CAS.
-fn can_cache_sync_stamp(mtime_ns: i128, read_started: SystemTime) -> bool {
-    const WINDOW: Duration = Duration::from_secs(2);
-    mtime_ns > 0
-        && read_started
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .is_ok_and(|t| t.as_nanos() as i128 - mtime_ns >= WINDOW.as_nanos() as i128)
-}
-
 fn sync_read_error(path: &Path) -> LspError {
     let message = match std::fs::metadata(path) {
         Ok(meta) if meta.len() > MAX_SYNC_DOC_BYTES => format!(
@@ -532,7 +521,7 @@ impl LspClient {
         let read_started = SystemTime::now();
         let (content, fingerprint, stamp) = read_stamped_text_auto_gb(&canon, MAX_SYNC_DOC_BYTES)
             .ok_or_else(|| sync_read_error(&canon))?;
-        let stamp = if can_cache_sync_stamp(fingerprint.mtime_ns, read_started) {
+        let stamp = if stamp.is_stable_at(fingerprint, read_started) {
             stamp
         } else {
             FileChangeStamp::default()
@@ -956,21 +945,5 @@ impl LspClient {
             )
             .await?;
         WorkspaceEdit::parse(&value, allowed_roots)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sync_stamp_requires_a_stable_mtime_at_capture() {
-        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
-        let ns = |ms| Duration::from_millis(ms).as_nanos() as i128;
-        assert!(!can_cache_sync_stamp(0, start));
-        assert!(!can_cache_sync_stamp(ns(10_001), start));
-        assert!(!can_cache_sync_stamp(ns(10_000), start));
-        assert!(!can_cache_sync_stamp(ns(9_990), start));
-        assert!(can_cache_sync_stamp(ns(8_000), start));
     }
 }

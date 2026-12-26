@@ -64,7 +64,7 @@ fn ast_batch_rechecks_stale_postings_and_verdicts_before_watcher_delivery() {
         shared_revs: None,
     };
     let pattern = compile(&query, &TreeSitterAstAnalyzer).unwrap();
-    let scope = snapshot(&params, &[pattern.required_literal()]).unwrap();
+    let mut scope = snapshot(&params, &[pattern.required_literal()]).unwrap();
     assert_eq!(scope.targets.len(), 2);
     assert_eq!(scope.targets[0].snapshot.as_ref().unwrap().candidates, 0);
     let selected = scope.targets[1].snapshot.as_ref().unwrap();
@@ -91,15 +91,30 @@ fn ast_batch_rechecks_stale_postings_and_verdicts_before_watcher_delivery() {
     // Both files retain their size and mtime, and both change candidate class.
     assert_eq!(rewrite("a.js", "needle(3);\n"), first);
     assert_eq!(rewrite("b.js", "absent(2(;\n"), last);
-    let mut scan = Scan::new(&query, "ast".into(), pattern.as_ref(), &scope);
-    scan_files(std::slice::from_mut(&mut scan), &budget, &scope).unwrap();
-    let new = scan.finish().unwrap();
-    assert!(
-        new.text.contains("a.js") && new.text.contains("b.js: AST source syntax error"),
-        "{}",
-        new.text
-    );
-    assert!(!new.coverage.scan_complete());
+    let check_changes = |scope: &super::Scope| {
+        let mut scan = Scan::new(&query, "ast".into(), pattern.as_ref(), scope);
+        scan_files(std::slice::from_mut(&mut scan), &budget, scope).unwrap();
+        let new = scan.finish().unwrap();
+        assert!(
+            new.text.contains("a.js") && new.text.contains("b.js: AST source syntax error"),
+            "{}",
+            new.text
+        );
+        assert!(!new.coverage.scan_complete());
+    };
+    check_changes(&scope);
+
+    // Emulate two writes in one Windows tick even on high-resolution hosts.
+    // Retain the old postings and text but make the metadata probe match.
+    for target in &mut scope.targets {
+        let old = target.snapshot.as_mut().unwrap();
+        let (fp, stamp) =
+            agyrs_core::workspace::FileChangeStamp::probe_regular_file(&target.file.abs)
+                .expect("probe current file");
+        assert_eq!(fp, old.fingerprint);
+        old.stamp = stamp;
+    }
+    check_changes(&scope);
     // An old non-candidate can itself become corrupt, and the prior invalid
     // verdict for the other path must not survive the same-size repair.
     assert_eq!(rewrite("a.js", "absent(3(;\n"), first);

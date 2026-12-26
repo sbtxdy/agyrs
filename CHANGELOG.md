@@ -21,7 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Rollback preserves concurrent saves and case-only renames. Canceled checkpoint restores stop before writing, and edit size limits account for encoded output.
 - Verification detects failed test summaries even when a pipeline exits successfully. Filtered reruns no longer mark skipped tests as fixed.
 - Windows workspace operations handle 8.3 short paths consistently. Searches through directory junctions apply Git ignore rules at the requested path.
-- LSP diagnostics pick up rapid, equal-length edits even when Windows reports the same file timestamps for both writes.
+- LSP diagnostics and structural search pick up rapid, equal-length edits when Windows reports the same timestamps for both writes. Structural search verifies the current content before reusing a syntax error from an uncertain snapshot.
 - Shell commands finish draining idle output when a process outside the job holds a pipe open. Port waits clear stale owner details when a listener exits.
 
 ## [6.0.0] - 2026-12-25

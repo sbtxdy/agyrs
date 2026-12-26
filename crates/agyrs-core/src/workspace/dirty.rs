@@ -344,6 +344,7 @@ impl RepoHandle {
                         abs_path: new.abs_path.clone(),
                         fingerprint: new.new_fp,
                         stamp: Default::default(),
+                        stamp_stable_at_read: false,
                         version: 0,
                         decode_kind: IndexedDecodeKind::Unloaded,
                         text: None,
@@ -406,6 +407,7 @@ impl RepoHandle {
                 }
                 let old_bytes = file.text.as_ref().map_or(0, |t| t.len());
                 file.stamp = Default::default();
+                file.stamp_stable_at_read = false;
                 let version = state.next_file_version;
                 state.next_file_version = version.wrapping_add(1).max(1);
                 state.files[upd.idx].version = version;
@@ -433,6 +435,7 @@ impl RepoHandle {
                     resolved_paths.push(upd.abs_path);
                     state.files[upd.idx].fingerprint = loaded.fingerprint.unwrap_or(upd.new_fp);
                     state.files[upd.idx].stamp = loaded.stamp;
+                    state.files[upd.idx].stamp_stable_at_read = loaded.stamp_stable_at_read;
                     state.files[upd.idx].decode_kind = loaded.decode_kind;
                     if let Some(text) = loaded.text {
                         let file_tri_est = loaded

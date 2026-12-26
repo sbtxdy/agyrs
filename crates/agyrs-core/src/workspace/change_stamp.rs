@@ -2,6 +2,9 @@
 use super::FileFingerprint;
 use std::fs::File;
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const WINDOWS_EPOCH_100NS: i128 = 116_444_736_000_000_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileChangeStamp(pub(super) [u64; 3]);
@@ -9,6 +12,20 @@ pub struct FileChangeStamp(pub(super) [u64; 3]);
 impl FileChangeStamp {
     pub const fn has_probe() -> bool {
         true
+    }
+
+    /// Equal-length writes in one Windows clock tick can share both timestamps.
+    /// Use the edit CAS margin on both clocks, since mtime can be restored.
+    /// Pass the start of the read when deciding whether to cache a new snapshot.
+    pub fn is_stable_at(self, fingerprint: FileFingerprint, at: SystemTime) -> bool {
+        const WINDOW: Duration = Duration::from_secs(2);
+        let change_ns = (i128::from(self.0[2]) - WINDOWS_EPOCH_100NS) * 100;
+        if change_ns <= 0 || fingerprint.mtime_ns <= 0 {
+            return false;
+        }
+        let newest = change_ns.max(fingerprint.mtime_ns);
+        at.duration_since(UNIX_EPOCH)
+            .is_ok_and(|t| t.as_nanos() as i128 - newest >= WINDOW.as_nanos() as i128)
     }
 
     /// Capture the change clock on the same handle used to read a snapshot.
@@ -36,7 +53,6 @@ impl FileChangeStamp {
         if !snapshot.is_file {
             return None;
         }
-        const WINDOWS_EPOCH_100NS: i128 = 116_444_736_000_000_000;
         let unix_100ns = i128::from(snapshot.modified_100ns) - WINDOWS_EPOCH_100NS;
         let mtime_ns = if unix_100ns > 0 { unix_100ns * 100 } else { 0 };
         let fingerprint = FileFingerprint {
@@ -72,7 +88,23 @@ impl FileChangeStamp {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn metadata_reuse_requires_both_clocks_to_be_stable() {
+        let at = UNIX_EPOCH + Duration::from_secs(10);
+        let stamp = |ms: u64| FileChangeStamp([1, 2, WINDOWS_EPOCH_100NS as u64 + ms * 10_000]);
+        let file = |ms| FileFingerprint {
+            len: 11,
+            mtime_ns: Duration::from_millis(ms).as_nanos() as i128,
+        };
+        assert!(stamp(8_000).is_stable_at(file(8_000), at));
+        assert!(!FileChangeStamp::default().is_stable_at(file(1), at));
+        assert!(!stamp(1).is_stable_at(file(0), at));
+        assert!(!stamp(9_990).is_stable_at(file(1), at));
+        assert!(!stamp(1).is_stable_at(file(9_990), at));
+        assert!(!stamp(10_000).is_stable_at(file(10_000), at));
+        assert!(!stamp(1).is_stable_at(file(10_001), at));
+    }
 
     #[test]
     fn metadata_identity_matches_a_full_live_stamp_probe() {

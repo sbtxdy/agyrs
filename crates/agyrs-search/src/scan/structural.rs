@@ -29,6 +29,7 @@ struct Snapshot {
     text: Arc<str>,
     fingerprint: FileFingerprint,
     stamp: FileChangeStamp,
+    stamp_stable_at_read: bool,
     candidates: u32,
 }
 
@@ -63,7 +64,7 @@ impl Target {
         // The watcher can lag an external write. Probe outside the repo lock.
         // Accept a posting only for the exact version that supplied its text.
         let (raw, version, candidates) = if let Some(snapshot) = &self.snapshot
-            && snapshot.stamp != FileChangeStamp::default()
+            && snapshot.stamp_stable_at_read
             && FileChangeStamp::probe_regular_file(&self.file.abs)
                 == Some((snapshot.fingerprint, snapshot.stamp))
         {
@@ -73,18 +74,20 @@ impl Target {
                 snapshot.candidates,
             )
         } else {
-            let (text, fingerprint, stamp) =
+            let (text, fingerprint, _) =
                 read_structural_file(&self.file.abs, DIR_SEARCH_MAX_FILE_BYTES as u64, encoding)?;
-            // Without a change clock, compare the bytes themselves. A stale
-            // posting must never suppress a match in freshly read text.
+            // A fresh read may share a stamp with an earlier syntax error. Key
+            // the verdict by content and reuse postings only for identical text.
             let candidates = self
                 .snapshot
                 .as_ref()
-                .filter(|snapshot| {
-                    stamp == FileChangeStamp::default() && snapshot.text.as_ref() == text
-                })
+                .filter(|snapshot| snapshot.text.as_ref() == text)
                 .map_or(u32::MAX, |snapshot| snapshot.candidates);
-            (Cow::Owned(text), (fingerprint, stamp), candidates)
+            (
+                Cow::Owned(text),
+                (fingerprint, FileChangeStamp::default()),
+                candidates,
+            )
         };
         let source = StructuralSource::new(&self.file.abs, &raw, version);
         let mut results = Vec::with_capacity(scans.len());
