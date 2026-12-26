@@ -26,7 +26,7 @@ After rebuilding, run `node scripts/prefix-budget.mjs --bin target/debug/agyrs.e
 
 ## Installing the Plugin
 
-Run the installer in PowerShell from the repository root or an extracted Windows Release ZIP. The ZIP uses its bundled `agyrs.exe`. A source checkout builds once with Rust and a C compiler. The default source checks require Node.js even for a single host. Installing or verifying the Codex cache also requires the Codex CLI.
+Run the installer in PowerShell from the repository root or an extracted Windows Release ZIP. Choose `windows-aarch64` for ARM64 or `windows-x86_64` for x64. The ZIP uses its bundled `agyrs.exe`. A source checkout builds once with Rust and MSVC for the selected architecture. The default source checks require Node.js even for a single host. Installing or verifying the Codex cache also requires the Codex CLI.
 
 ```powershell
 # Install and verify both hosts, including an engine hash comparison
@@ -67,11 +67,11 @@ The installer preserves unrelated Antigravity MCP entries and custom hooks in th
 
 ### Verify an existing installation
 
-`-Verify` checks the selected installations without updating them. Use `-BinaryPath <exe>` to reuse an existing engine for installation or require an exact SHA-256 match during verification. Relative binary paths resolve from the caller's directory.
+`-Verify` checks the selected installations without updating them. From an extracted ZIP, it compares the installed engine with the bundled `agyrs.exe` unless you specify another file. Use `-BinaryPath <exe>` to reuse an existing engine for installation or require an exact SHA-256 match during verification. Relative binary paths resolve from the caller's directory.
 
 Custom Codex hooks are compared separately. A missing or different cached hook produces a warning. Review both copies before reinstalling to preserve local edits.
 
-For Antigravity alone, `node scripts/verify-install.mjs --binary-path <exe>` checks the installed engine against a specific file, including from a ZIP. In a source checkout, `--check-source` also checks managed files and reports Git revision drift. Without an explicit binary, it compares the local `release/agyrs.exe` if present under `CARGO_TARGET_DIR` (default `target`, relative to the repository root). `--strict-source` makes Git revision and local build hash differences fail verification.
+For Antigravity alone, `node scripts/verify-install.mjs --binary-path <exe>` checks the installed engine against a specific file, including from a ZIP. In a source checkout, `--check-source` also checks managed files and reports Git revision drift. Without an explicit binary, it compares the local `release/agyrs.exe` if present under `CARGO_TARGET_DIR` (default `target`, relative to the repository root). For an explicit `CARGO_BUILD_TARGET` of `aarch64-pc-windows-msvc` or `x86_64-pc-windows-msvc`, the build, sync and verification scripts use the matching target subdirectory before `release`. `--strict-source` makes Git revision and local build hash differences fail verification.
 
 ### Upgrades
 

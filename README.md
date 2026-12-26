@@ -20,7 +20,7 @@ Static analysis is built in. Semantic tools start local language servers on dema
 
 ## Quick start
 
-1. Download the Windows x86_64 ZIP from [Releases](https://github.com/sbtxdy/agyrs/releases) and extract it. No Rust installation is needed.
+1. Download and extract the [release ZIP](https://github.com/sbtxdy/agyrs/releases) for your Windows system type. Choose `windows-aarch64` for ARM64 or `windows-x86_64` for x64. No Rust installation is needed.
 2. Open PowerShell 7 in the extracted folder. If installing both plugins, first install Node.js 20+ and the Codex CLI.
 3. Choose **one** command below. Use the README bundled with your version if it differs from this checkout.
 
@@ -58,7 +58,8 @@ Full Antigravity verification requires Node.js. The Antigravity-only install run
 
 ### Build from source
 
-Install Git, Rust 1.96+, a C compiler for the Tree-sitter grammars and Node.js 20+ for the default source checks.
+Install Git, Rust 1.96+, the MSVC C++ build tools for your architecture and the Windows SDK. The default source checks also use Node.js 20+.
+On ARM64, check that `rustc -vV` reports `host: aarch64-pc-windows-msvc`. The ARM64 build tools compile the bundled Tree-sitter grammars.
 
 ```powershell
 git clone https://github.com/sbtxdy/agyrs.git

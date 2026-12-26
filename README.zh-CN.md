@@ -20,7 +20,7 @@
 
 ## 快速开始
 
-1. 从[发布页](https://github.com/sbtxdy/agyrs/releases)下载 Windows x86_64 ZIP 并解压，无需安装 Rust。
+1. 按 Windows 的系统类型从[发布页](https://github.com/sbtxdy/agyrs/releases)下载 ZIP 并解压。ARM64 选 `windows-aarch64`，x64 选 `windows-x86_64`。无需安装 Rust。
 2. 在解压目录打开 PowerShell 7。如果要同时安装两端插件，请先装好 Node.js 20+ 和 Codex CLI。
 3. 根据宿主**只选一条**命令。若下载的版本与当前源码有差异，请以压缩包内的 README 为准。
 
@@ -58,7 +58,8 @@ pwsh -File scripts/sync-plugin.ps1 -HostTarget Codex
 
 ### 从源码构建
 
-需要 Git、Rust 1.96+ 和用于编译 Tree-sitter 语法的 C 编译器。默认的源码检查还需 Node.js 20+。
+需要 Git、Rust 1.96+、与本机架构匹配的 MSVC C++ 生成工具和 Windows SDK。默认的源码检查还需 Node.js 20+。
+在 ARM64 电脑上，请确认 `rustc -vV` 显示 `host: aarch64-pc-windows-msvc`，并安装用于编译 Tree-sitter 语法的 ARM64 生成工具。
 
 ```powershell
 git clone https://github.com/sbtxdy/agyrs.git
