@@ -52,6 +52,7 @@ function writeMockServer(state, events) {
     ...(events ? [
       '  const log = line => fs.appendFileSync(' + JSON.stringify(events) + ', line + "\\n");',
       '  log(process.pid + " " + m.method);',
+      '  if (m.method === "initialize") log("parent " + process.ppid);',
       '  if (m.method === "workspace/didChangeWatchedFiles") {',
       '    log("watched " + JSON.stringify(m.params.changes));',
       '    for (const change of m.params.changes.filter(c => c.uri.endsWith("/dep.ts"))) {',
@@ -489,8 +490,11 @@ async function checkBroker(t) {
   assert.match(await status(first), /pid=None/)
   assert.equal(history(), '')
   assert.match(await warm(first), /Ready/)
-  const pid = Number(history().split(' ')[0])
+  const startup = history()
+  const pid = Number(startup.split(' ')[0])
+  const brokerPid = Number(startup.match(/^parent (\d+)$/m)?.[1])
   assert.ok(pid > 0 && pidAlive(pid))
+  assert.ok(brokerPid > 0 && pidAlive(brokerPid))
   await checkCaseRename({ dir, src: nested, client: first, changes: () => watchedChanges(events) })
   const peer = await open(peerProfile)
   for (const overrides of [
@@ -527,6 +531,8 @@ async function checkBroker(t) {
   await checkBrokerIpcWrites(peer, peerProfile, dir, state, history, pid)
   await peer.close()
   await until(() => !pidAlive(pid), 5000, 'broker leaked the shared language server')
+  // The broker inherits the workspace as its cwd and can outlive its LSP child on Windows.
+  await until(() => !pidAlive(brokerPid), 5000, 'workspace broker did not exit after its last client')
 }
 
 async function checkBrokerIpcWrites(peer, profile, dir, state, history, pid) {
