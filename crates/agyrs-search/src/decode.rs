@@ -5,9 +5,21 @@ use agyrs_core::encoding::{
     detect_utf16_bom, has_utf8_bom, is_likely_binary, is_likely_binary_text_buffer,
 };
 use std::borrow::Cow;
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use std::io::{Cursor, Read};
+
+pub(crate) fn read_after_stat(
+    reader: impl Read,
+    observed: usize,
+    limit: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::with_capacity(observed.min(limit).saturating_add(1));
+    // Metadata is only a preflight. Probe one extra byte on the same handle
+    // so a growing file cannot yield either an unbounded read or a partial hit.
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= limit).then_some(bytes))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DecodeSkip {
@@ -15,18 +27,26 @@ pub(crate) enum DecodeSkip {
     Unreadable(String),
 }
 
-pub(crate) fn is_single_file_binary(
-    path: &Path,
+/// Return the sample followed by the unread tail, or stop at a binary sample.
+/// Replaying the prefix through the bounded reader counts it against the limit.
+pub(crate) fn probe_text_reader(
+    mut reader: impl Read,
     file_size: usize,
     encoding: RequestedEncoding,
-) -> Result<bool, String> {
-    let mut file =
-        File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
-    let mut head = vec![0u8; file_size.min(8192)];
-    let n = file
-        .read(&mut head)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    let sample = &head[..n];
+) -> std::io::Result<Option<impl Read>> {
+    const SAMPLE_BYTES: usize = 8192;
+    let mut head = Vec::with_capacity(file_size.min(SAMPLE_BYTES));
+    // A short read need not be EOF, and even an empty file can grow after stat.
+    reader
+        .by_ref()
+        .take(SAMPLE_BYTES as u64)
+        .read_to_end(&mut head)?;
+    let total_len = if head.len() < SAMPLE_BYTES {
+        head.len()
+    } else {
+        file_size.max(head.len())
+    };
+    let sample = &head[..];
     let effective_encoding = if detect_utf16_bom(sample).is_some() {
         RequestedEncoding::Auto
     } else if has_utf8_bom(sample)
@@ -39,11 +59,10 @@ pub(crate) fn is_single_file_binary(
     } else {
         encoding
     };
-    Ok(is_likely_binary_text_buffer(
-        sample,
-        Some(effective_encoding),
-        Some(file_size),
-    ))
+    if is_likely_binary_text_buffer(sample, Some(effective_encoding), Some(total_len)) {
+        return Ok(None);
+    }
+    Ok(Some(Cursor::new(head).chain(reader)))
 }
 
 fn map_decode_result<'a>(

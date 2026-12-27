@@ -3,19 +3,18 @@
 use super::accumulator::{DefinitionScan, ScanStats};
 pub(crate) use super::accumulator::{FileScanOutcome, MatchedFileOutcome, QueryAccumulator};
 use super::discover::{
-    DiscoveryParams, SingleFileDiscovery, TargetFile, discover_target_files,
-    prepare_single_file_target,
+    SingleFileDiscovery, TargetFile, binary_single_file, discover_targets, open_explicit_file,
+    oversized_single_file,
 };
-use super::glob_filter::parse_glob_filter;
 use super::matcher::{
-    CompiledMatcher, FileTypeMatcher, LineCollectSink, MultilineScanParams, build_searcher,
-    compile_matcher, scan_multiline_content, trim_lines_to_matches,
+    CompiledMatcher, LineCollectSink, MultilineScanParams, build_searcher, compile_matcher,
+    scan_multiline_content, trim_lines_to_matches,
 };
 use crate::ast::ast_filter::{
     AstBatchFilter, AstCaches, annotate_enclosing_postpass, count_defs_and_refs_in_lines,
 };
 use crate::ast::{AstFileEntry, AstSourceVersion};
-use crate::decode::{DecodeSkip, decode_bytes_for_search};
+use crate::decode::{DecodeSkip, decode_bytes_for_search, probe_text_reader, read_after_stat};
 use crate::parse::types::{
     DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, ExecutedQuerySection, OutputMode, QueryBudget,
     SINGLE_FILE_SEARCH_MAX_BYTES, SearchQuery, SkipTracker, TextCost, TextSearchResult,
@@ -88,6 +87,28 @@ pub(crate) struct ScanContext<'a> {
 }
 
 impl<'a> ScanContext<'a> {
+    fn interruption(&self) -> Option<FileScanOutcome> {
+        if self.budget.is_cancelled() {
+            Some(FileScanOutcome::Cancelled)
+        } else if self.budget.is_expired() {
+            Some(FileScanOutcome::TimedOut)
+        } else {
+            None
+        }
+    }
+
+    fn needs_ast(&self) -> bool {
+        !self.probe_files_only && (self.ast_filter.is_some() || self.query.enclosing)
+    }
+
+    fn read_cache(&self) -> Option<&FileAstCache> {
+        if self.needs_ast() {
+            self.ast_caches.file_cache()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn for_query(
         query: &'a SearchQuery,
         compiled: &'a CompiledMatcher,
@@ -292,8 +313,8 @@ pub(crate) fn read_file_bytes_bounded(
     max_file_bytes: usize,
     cache: Option<&FileAstCache>,
 ) -> RawReadResult {
-    let token = cache.map_or(0, FileAstCache::read_token);
-    let mut file = match File::open(abs) {
+    let token = cache.map(FileAstCache::read_token);
+    let file = match File::open(abs) {
         Ok(f) => f,
         Err(e) => {
             if e.kind() == std::io::ErrorKind::PermissionDenied
@@ -304,28 +325,48 @@ pub(crate) fn read_file_bytes_bounded(
             return classify_raw_io_error(rel, &e);
         }
     };
-    let meta = match file.metadata() {
-        Ok(m) => m,
-        Err(e) => return classify_raw_io_error(rel, &e),
+    let version = match read_version(&file, rel, max_file_bytes, token) {
+        Ok(version) => version,
+        Err(skip) => return skip,
     };
+    read_versioned(file, rel, max_file_bytes, version)
+}
+
+fn read_version(
+    file: &File,
+    rel: &str,
+    max_file_bytes: usize,
+    token: Option<u64>,
+) -> Result<AstSourceVersion, RawReadResult> {
+    let meta = file
+        .metadata()
+        .map_err(|e| classify_raw_io_error(rel, &e))?;
     if !meta.is_file() {
-        return RawReadResult::NoMatch;
+        return Err(RawReadResult::NoMatch);
     }
     if meta.len() > max_file_bytes as u64 {
-        return RawReadResult::Oversized(rel.to_string());
+        return Err(RawReadResult::Oversized(rel.to_string()));
     }
-    let version = AstSourceVersion {
+    Ok(AstSourceVersion {
         fingerprint: FileFingerprint::from_metadata(&meta),
-        token,
-        stamp: cache
-            .map(|_| FileChangeStamp::capture(&file))
+        token: token.unwrap_or_default(),
+        stamp: token
+            .map(|_| FileChangeStamp::capture(file))
             .unwrap_or_default(),
-    };
-    let mut raw_bytes = Vec::with_capacity((meta.len() as usize).saturating_add(1));
-    if let Err(e) = file.read_to_end(&mut raw_bytes) {
-        return classify_raw_io_error(rel, &e);
+    })
+}
+
+fn read_versioned(
+    reader: impl Read,
+    rel: &str,
+    max_file_bytes: usize,
+    version: AstSourceVersion,
+) -> RawReadResult {
+    match read_after_stat(reader, version.fingerprint.len as usize, max_file_bytes) {
+        Ok(Some(bytes)) => RawReadResult::Bytes(bytes, version),
+        Ok(None) => RawReadResult::Oversized(rel.to_string()),
+        Err(e) => classify_raw_io_error(rel, &e),
     }
-    RawReadResult::Bytes(raw_bytes, version)
 }
 
 pub(crate) fn scan_decoded_content(
@@ -549,26 +590,51 @@ pub(crate) fn scan_decoded_content(
     }))
 }
 
-fn scan_single_file(target: &TargetFile, ctx: &ScanContext<'_>) -> FileScanOutcome {
-    if ctx.budget.is_cancelled() {
-        return FileScanOutcome::Cancelled;
+fn scan_directory_file(target: &TargetFile, ctx: &ScanContext<'_>) -> FileScanOutcome {
+    if let Some(outcome) = ctx.interruption() {
+        return outcome;
     }
-    if ctx.budget.is_expired() {
-        return FileScanOutcome::TimedOut;
-    }
-    let needs_ast = !ctx.probe_files_only && (ctx.ast_filter.is_some() || ctx.query.enclosing);
-    let cache = if needs_ast {
-        ctx.ast_caches.file_cache()
-    } else {
-        None
+    let raw = read_file_bytes_bounded(
+        &target.abs,
+        &target.rel,
+        ctx.max_file_bytes,
+        ctx.read_cache(),
+    );
+    scan_raw(target, ctx, raw)
+}
+
+/// Explicit paths report a binary header separately from a later decode skip.
+fn scan_explicit_file(
+    target: &TargetFile,
+    ctx: &ScanContext<'_>,
+) -> Result<Option<FileScanOutcome>, String> {
+    let token = ctx.read_cache().map(FileAstCache::read_token);
+    let file = open_explicit_file(&target.abs)?;
+    let raw = match read_version(&file, &target.rel, ctx.max_file_bytes, token) {
+        Err(skip) => skip,
+        Ok(version) => {
+            let reader =
+                probe_text_reader(file, version.fingerprint.len as usize, ctx.query.encoding)
+                    .map_err(|e| format!("Failed to read {}: {e}", target.abs.display()))?;
+            let Some(reader) = reader else {
+                return Ok(None);
+            };
+            if let Some(outcome) = ctx.interruption() {
+                return Ok(Some(outcome));
+            }
+            read_versioned(reader, &target.rel, ctx.max_file_bytes, version)
+        }
     };
-    let (raw_bytes, version) =
-        match read_file_bytes_bounded(&target.abs, &target.rel, ctx.max_file_bytes, cache) {
-            RawReadResult::Bytes(b, version) => (b, version),
-            RawReadResult::NoMatch => return FileScanOutcome::NoMatch,
-            RawReadResult::Oversized(rel) => return FileScanOutcome::Oversized(rel),
-            RawReadResult::Unreadable(s) => return FileScanOutcome::Unreadable(s),
-        };
+    Ok(Some(scan_raw(target, ctx, raw)))
+}
+
+fn scan_raw(target: &TargetFile, ctx: &ScanContext<'_>, raw: RawReadResult) -> FileScanOutcome {
+    let (raw_bytes, version) = match raw {
+        RawReadResult::Bytes(b, version) => (b, version),
+        RawReadResult::NoMatch => return FileScanOutcome::NoMatch,
+        RawReadResult::Oversized(rel) => return FileScanOutcome::Oversized(rel),
+        RawReadResult::Unreadable(s) => return FileScanOutcome::Unreadable(s),
+    };
 
     let content = match decode_bytes_for_search(&raw_bytes, &target.rel, ctx.query.encoding) {
         Ok(Some(text)) => text,
@@ -577,7 +643,7 @@ fn scan_single_file(target: &TargetFile, ctx: &ScanContext<'_>) -> FileScanOutco
         Err(DecodeSkip::Unreadable(s)) => return FileScanOutcome::Unreadable(s),
     };
 
-    let src_arc: Option<std::sync::Arc<str>> = (needs_ast
+    let src_arc: Option<std::sync::Arc<str>> = (ctx.needs_ast()
         && ctx.ast_analyzer.is_supported_path(&target.abs))
     .then(|| std::sync::Arc::from(content.as_ref()));
     with_pooled_searcher(ctx.query.context_lines, ctx.query.output_mode, |searcher| {
@@ -618,7 +684,7 @@ fn probe_omitted_content_files(
         }
         let outcomes: Vec<FileScanOutcome> = probe_chunk
             .par_iter()
-            .map(|target| scan_single_file(target, &probe_ctx))
+            .map(|target| scan_directory_file(target, &probe_ctx))
             .collect();
         for outcome in outcomes {
             acc.fold_probe_outcome(outcome);
@@ -642,45 +708,16 @@ pub struct TextSearchParams<'a> {
 pub fn run_text_or_regex_search(
     params: &TextSearchParams<'_>,
 ) -> Result<(TextSearchResult, ScanStats), String> {
-    let (query, search_root, base_cwd, target_meta, budget) = (
-        params.query,
-        params.search_root,
-        params.base_cwd,
-        params.target_meta,
-        params.budget,
-    );
+    let (query, budget) = (params.query, params.budget);
 
     if budget.is_cancelled() {
         return Err("Search cancelled.".to_string());
     }
     let compiled = compile_matcher(query)?;
-    let type_matcher = FileTypeMatcher::build(query.file_type.as_deref())?;
-    let glob_filter = parse_glob_filter(query.glob.as_deref(), false)?;
-    let is_file_target = target_meta.is_file();
-
-    let discovery = if is_file_target {
-        match prepare_single_file_target(
-            query,
-            search_root,
-            base_cwd,
-            target_meta,
-            &type_matcher,
-            glob_filter.as_ref(),
-        )? {
-            SingleFileDiscovery::Ready(outcome) => outcome,
-            SingleFileDiscovery::EarlyReturn(res) => {
-                return Ok((res, ScanStats::default()));
-            }
-        }
-    } else {
-        discover_target_files(&DiscoveryParams {
-            query,
-            search_root,
-            base_cwd,
-            type_matcher: &type_matcher,
-            glob_filter: glob_filter.as_ref(),
-            budget,
-        })
+    let is_file_target = params.target_meta.is_file();
+    let discovery = match discover_targets(params)? {
+        SingleFileDiscovery::Ready(outcome) => outcome,
+        SingleFileDiscovery::EarlyReturn(res) => return Ok((res, ScanStats::default())),
     };
 
     if discovery.cancelled || budget.is_cancelled() {
@@ -733,10 +770,20 @@ pub fn run_text_or_regex_search(
             break;
         }
 
-        let outcomes: Vec<FileScanOutcome> = chunk
-            .par_iter()
-            .map(|target| scan_single_file(target, &scan_ctx))
-            .collect();
+        let outcomes: Vec<FileScanOutcome> = if is_file_target {
+            match scan_explicit_file(&chunk[0], &scan_ctx)? {
+                None => return Ok((binary_single_file(), ScanStats::default())),
+                Some(FileScanOutcome::Oversized(_)) => {
+                    return Ok((oversized_single_file(), ScanStats::default()));
+                }
+                Some(outcome) => vec![outcome],
+            }
+        } else {
+            chunk
+                .par_iter()
+                .map(|target| scan_directory_file(target, &scan_ctx))
+                .collect()
+        };
 
         for outcome in outcomes {
             if acc.fold_outcome(outcome, (chunk_idx + 1) * SCAN_BATCH_SIZE) {

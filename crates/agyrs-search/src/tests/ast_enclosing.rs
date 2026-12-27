@@ -7,6 +7,48 @@ use serde_json::json;
 use std::sync::Arc;
 
 #[tokio::test]
+async fn oversized_ast_requires_an_explicit_single_file_snapshot() {
+    use crate::ast::AstCaches;
+    use crate::parse::types::DIR_SEARCH_MAX_FILE_BYTES;
+    use agyrs_core::encoding::RequestedEncoding;
+
+    let ws = TempWorkspace::new("unseeded-oversized");
+    let source = format!(
+        "fn needle() {{}}\n//{}",
+        "x".repeat(DIR_SEARCH_MAX_FILE_BYTES)
+    );
+    let path = ws.write_file("huge.rs", &source);
+    let encoding = RequestedEncoding::Auto;
+    let entry = AstCaches::new().entry(&path, encoding);
+    assert!(
+        entry
+            .symbols(&path, encoding, &MockAstAnalyzer::new())
+            .is_none()
+    );
+    assert!(entry.snapshot().is_none());
+
+    let out = run_batch_search(
+        json!({"queries": [
+            {"type":"text", "pattern":"needle", "enclosing":true},
+            {"type":"text", "pattern":"needle", "path":"huge.rs", "enclosing":true},
+            {"type":"text", "pattern":"needle", "path":"huge.rs", "enclosing_role":"def"}
+        ]}),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::new(MockAstAnalyzer::new()),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("1 oversized"), "{}", out.text);
+    assert_eq!(
+        out.text.matches("[def fn needle").count(),
+        2,
+        "{}",
+        out.text
+    );
+}
+
+#[tokio::test]
 async fn exclude_tests_checks_the_same_path_for_external_directory_file_and_nested_cwd() {
     let ws = TempWorkspace::new("test-path-bases");
     let external = TempWorkspace::new("external-test-paths");

@@ -10,6 +10,124 @@ use agyrs_core::{AstAnalyzer, NoopAstAnalyzer, ToolRuntimeConfig};
 use serde_json::json;
 use std::sync::Arc;
 
+#[test]
+fn read_after_stat_limits_growth_and_propagates_errors() {
+    use crate::decode::read_after_stat;
+    use std::io::{Cursor, ErrorKind, Read};
+
+    for len in [7, 8, 9, 100] {
+        let data = vec![b'x'; len];
+        let mut reader = Cursor::new(&data);
+        let result = read_after_stat(&mut reader, 3, 8).unwrap();
+        assert_eq!(reader.position(), len.min(9) as u64);
+        assert_eq!(result, (len <= 8).then_some(data));
+    }
+
+    struct Failed;
+    impl Read for Failed {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::PermissionDenied.into())
+        }
+    }
+    let mut prefix = Cursor::new(b"short");
+    let err = read_after_stat((&mut prefix).chain(Failed), 3, 8).unwrap_err();
+    assert_eq!(prefix.position(), 5);
+    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn explicit_binary_probe_is_part_of_the_read_budget() {
+    use crate::decode::{probe_text_reader, read_after_stat};
+    use agyrs_core::encoding::RequestedEncoding;
+    use std::io::Cursor;
+
+    // A file can grow after the handle was measured. Count the original
+    // reader, including the 8 KiB binary sample, and check its bytes exactly.
+    const LIMIT: usize = 10_000;
+    for len in [3, 8192, LIMIT, LIMIT + 1, LIMIT * 2] {
+        let data: Vec<_> = (0..len).map(|i| b'a' + (i % 23) as u8).collect();
+        let mut source = Cursor::new(&data);
+        let reader = probe_text_reader(&mut source, len.min(9000), RequestedEncoding::Auto)
+            .unwrap()
+            .unwrap();
+        let result = read_after_stat(reader, len.min(9000), LIMIT).unwrap();
+        assert_eq!(source.position() as usize, len.min(LIMIT + 1));
+        assert_eq!(result, (len <= LIMIT).then_some(data));
+    }
+    for observed in [0, LIMIT] {
+        let mut binary = Cursor::new(vec![0; LIMIT]);
+        assert!(
+            probe_text_reader(&mut binary, observed, RequestedEncoding::Auto)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(binary.position(), 8192);
+    }
+}
+
+#[test]
+fn explicit_probe_handles_short_and_interrupted_reads() {
+    use crate::decode::probe_text_reader;
+    use agyrs_core::encoding::RequestedEncoding;
+    use std::io::{ErrorKind, Read};
+
+    struct InterruptedOnce(bool);
+    impl Read for InterruptedOnce {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            if std::mem::take(&mut self.0) {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            Ok(0)
+        }
+    }
+    let short = InterruptedOnce(true).chain(&b"x"[..]).chain(&b"\0\0\0"[..]);
+    assert!(
+        probe_text_reader(short, 4, RequestedEncoding::Utf8)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn explicit_file_reports_binary_and_late_oversize_separately() {
+    use crate::ast::AstCaches;
+    use crate::parse::types::{QueryBudget, SINGLE_FILE_SEARCH_MAX_BYTES};
+    use crate::scan::engine::{TextSearchParams, run_text_or_regex_search};
+
+    let ws = TempWorkspace::new("oversized-direct");
+    let path = ws.write_file("growing.txt", "needle\n");
+    let before = path.metadata().unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(SINGLE_FILE_SEARCH_MAX_BYTES as u64 + 1)
+        .unwrap();
+    let scan = |target_meta: &std::fs::Metadata| {
+        let (result, _) = run_text_or_regex_search(&TextSearchParams {
+            query: &SearchQuery::new(SearchQueryType::Text, "needle"),
+            search_root: &path,
+            base_cwd: &ws.root,
+            target_meta,
+            budget: &QueryBudget::from_timeout_secs(10),
+            ast_analyzer: &NoopAstAnalyzer,
+            ast_caches: &AstCaches::new(),
+        })
+        .unwrap();
+        assert!(result.files.is_empty());
+        result.single_file_skip_note
+    };
+    assert_eq!(
+        scan(&before).as_deref(),
+        Some("[skipped: file exceeds 50 MiB limit]")
+    );
+    std::fs::write(&path, [0; 1024]).unwrap();
+    assert_eq!(
+        scan(&path.metadata().unwrap()).as_deref(),
+        Some("[skipped: binary file]")
+    );
+}
+
 #[tokio::test]
 async fn oversized_file_reports_incomplete_scan_banner_and_skip_note() {
     let ws = TempWorkspace::new("oversized-skip");

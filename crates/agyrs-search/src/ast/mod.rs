@@ -3,7 +3,8 @@
 pub mod ast_filter;
 pub mod enclosing;
 
-use crate::decode::decode_bytes_for_search;
+use crate::decode::{decode_bytes_for_search, read_after_stat};
+use crate::parse::types::DIR_SEARCH_MAX_FILE_BYTES;
 use agyrs_core::encoding::{RequestedEncoding, normalize_crlf_cow};
 use agyrs_core::workspace::{FileChangeStamp, FileFingerprint, RepoHandle, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, NoiseSpan};
@@ -115,10 +116,12 @@ impl AstFileEntry {
                 if !analyzer.is_supported_path(abs_path) {
                     return None;
                 }
+                // Explicit single-file scans already pin their (possibly larger)
+                // decoded snapshot. Never reread an unseeded path without a cap.
                 let token = self.workspace_engine.map(|e| e.ast_cache().read_token());
-                let mut file = std::fs::File::open(abs_path).ok()?;
+                let file = std::fs::File::open(abs_path).ok()?;
                 let meta = file.metadata().ok()?;
-                if !meta.is_file() {
+                if !meta.is_file() || meta.len() > DIR_SEARCH_MAX_FILE_BYTES as u64 {
                     return None;
                 }
                 let version = token.map(|token| AstSourceVersion {
@@ -126,11 +129,9 @@ impl AstFileEntry {
                     token,
                     stamp: FileChangeStamp::capture(&file),
                 });
-                let cap = usize::try_from(meta.len())
-                    .unwrap_or(0)
-                    .min(16 * 1024 * 1024);
-                let mut raw_bytes = Vec::with_capacity(cap.saturating_add(1));
-                std::io::Read::read_to_end(&mut file, &mut raw_bytes).ok()?;
+                let raw_bytes =
+                    read_after_stat(file, meta.len() as usize, DIR_SEARCH_MAX_FILE_BYTES)
+                        .ok()??;
                 let decoded =
                     decode_bytes_for_search(&raw_bytes, &abs_path.display().to_string(), encoding)
                         .ok()

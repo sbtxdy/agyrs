@@ -6,13 +6,13 @@ use super::glob_filter::{
 };
 use super::matcher::FileTypeMatcher;
 use super::walk::{WalkOptions, walk_files};
-use crate::decode::is_single_file_binary;
+use crate::decode::probe_text_reader;
 use crate::parse::types::{
     GlobKind, QueryBudget, SINGLE_FILE_SEARCH_MAX_BYTES, SearchQuery, SortBy, TextSearchResult,
     abs_posix_display, display_path_for_file_target, relative_prefix, sort_by_mtime_desc,
 };
 use agyrs_core::paths::rel_posix_under;
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -54,18 +54,41 @@ pub(crate) enum SingleFileDiscovery {
 pub(crate) fn discover_static_targets(
     params: &super::engine::TextSearchParams<'_>,
 ) -> Result<SingleFileDiscovery, String> {
+    let discovery = discover_targets(params)?;
+    if params.target_meta.is_file() && matches!(discovery, SingleFileDiscovery::Ready(_)) {
+        let file = open_explicit_file(params.search_root)?;
+        let text = probe_text_reader(
+            file,
+            params.target_meta.len() as usize,
+            params.query.encoding,
+        )
+        .map_err(|e| format!("Failed to read {}: {e}", params.search_root.display()))?;
+        if text.is_none() {
+            return Ok(SingleFileDiscovery::EarlyReturn(binary_single_file()));
+        }
+    }
+    Ok(discovery)
+}
+
+pub(super) fn open_explicit_file(path: &Path) -> Result<File, String> {
+    File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))
+}
+
+pub(super) fn discover_targets(
+    params: &super::engine::TextSearchParams<'_>,
+) -> Result<SingleFileDiscovery, String> {
     let query = params.query;
     let type_matcher = FileTypeMatcher::build(query.file_type.as_deref())?;
     let glob = super::glob_filter::parse_glob_filter(query.glob.as_deref(), false)?;
     if params.target_meta.is_file() {
-        return prepare_single_file_target(
+        return Ok(prepare_single_file_target(
             query,
             params.search_root,
             params.base_cwd,
             params.target_meta,
             &type_matcher,
             glob.as_ref(),
-        );
+        ));
     }
     Ok(SingleFileDiscovery::Ready(discover_target_files(
         &DiscoveryParams {
@@ -138,34 +161,38 @@ pub(crate) fn map_walked_display_path(
     (display, abs)
 }
 
-pub(crate) fn prepare_single_file_target(
+pub(super) fn oversized_single_file() -> TextSearchResult {
+    TextSearchResult {
+        single_file_skip_note: Some("[skipped: file exceeds 50 MiB limit]".to_string()),
+        ..TextSearchResult::default()
+    }
+}
+
+pub(super) fn binary_single_file() -> TextSearchResult {
+    TextSearchResult {
+        single_file_skip_note: Some("[skipped: binary file]".to_string()),
+        ..TextSearchResult::default()
+    }
+}
+
+fn prepare_single_file_target(
     query: &SearchQuery,
     search_root: &Path,
     base_cwd: &Path,
     target_meta: &Metadata,
     type_matcher: &FileTypeMatcher,
     glob_filter: Option<&ParsedGlobFilter>,
-) -> Result<SingleFileDiscovery, String> {
+) -> SingleFileDiscovery {
     let rel = display_path_for_file_target(base_cwd, search_root);
     let matches_filters =
         type_matcher.matches(&rel) && glob_filter.is_none_or(|gf| gf.matches(&rel));
     if !matches_filters || !query.includes_test_path(&rel) {
-        return Ok(SingleFileDiscovery::EarlyReturn(TextSearchResult::default()));
+        return SingleFileDiscovery::EarlyReturn(TextSearchResult::default());
     }
-    let file_size = target_meta.len() as usize;
-    if file_size > SINGLE_FILE_SEARCH_MAX_BYTES {
-        return Ok(SingleFileDiscovery::EarlyReturn(TextSearchResult {
-            single_file_skip_note: Some("[skipped: file exceeds 50 MiB limit]".to_string()),
-            ..TextSearchResult::default()
-        }));
+    if target_meta.len() > SINGLE_FILE_SEARCH_MAX_BYTES as u64 {
+        return SingleFileDiscovery::EarlyReturn(oversized_single_file());
     }
-    if is_single_file_binary(search_root, file_size, query.encoding)? {
-        return Ok(SingleFileDiscovery::EarlyReturn(TextSearchResult {
-            single_file_skip_note: Some("[skipped: binary file]".to_string()),
-            ..TextSearchResult::default()
-        }));
-    }
-    Ok(SingleFileDiscovery::Ready(DiscoveryOutcome {
+    SingleFileDiscovery::Ready(DiscoveryOutcome {
         target_files: vec![TargetFile {
             abs: search_root.to_path_buf(),
             rel,
@@ -180,7 +207,7 @@ pub(crate) fn prepare_single_file_target(
         external_base: None,
         empty_hint: None,
         skipped_default_noise: 0,
-    }))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
