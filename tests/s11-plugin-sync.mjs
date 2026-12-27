@@ -7,6 +7,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { buildIsolatedEnv } from "./sandbox-env.mjs";
+import { NativeStdioMcpClient, toolText } from "./shell-blackbox/client.mjs";
 import { checkSyncDestinations, checkSyncRecovery } from "./s11-sync-recovery.mjs";
 
 function findWindowsShell() {
@@ -290,6 +291,59 @@ function stopChild(child) {
   });
 }
 
+export async function workspaceProtectionSync({ repoRoot, binPath, baseTmp }) {
+  const host = path.join(baseTmp, "workspace protection");
+  const pluginDir = path.join(host, "plugin");
+  const config = path.join(pluginDir, "mcp_config.json");
+  const workspace = path.join(host, "configured root");
+  const override = path.join(host, "explicit root");
+  const env = buildIsolatedEnv(path.join(host, "state"), {
+    HOME: host, USERPROFILE: host, CODEX_HOME: path.join(host, "codex"),
+    AGYRS_WORKSPACE: null, AGYRS_READ_ONLY_DIRS: null, AGYRS_WRITABLE_DIRS: null,
+  });
+  const runSync = createSyncRunner(env);
+  fs.mkdirSync(pluginDir);
+  fs.copyFileSync(path.join(repoRoot, "plugin/plugin.json"), path.join(pluginDir, "plugin.json"));
+  // Both the host and the project contain this directory. A lost root still allows startup.
+  for (const dir of [host, workspace, override]) {
+    fs.mkdirSync(path.join(dir, "protected"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "protected/subject.txt"), "original");
+    fs.writeFileSync(path.join(dir, "subject.txt"), "original");
+  }
+  for (const { forceTemplates, cliRoot, cwd } of [
+    { forceTemplates: false },
+    { forceTemplates: true, cliRoot: override },
+    { forceTemplates: true },
+    { forceTemplates: true, cwd: workspace },
+  ]) {
+    const args = ["--ipc", "--read-only-dir", "protected"];
+    if (cliRoot) args.push("--workspace", cliRoot);
+    const agyrs = {
+      command: path.join(pluginDir, "bin/agyrs.exe"), args, cwd,
+      env: cwd ? {} : { AGYRS_WORKSPACE: workspace },
+    };
+    fs.writeFileSync(config, JSON.stringify({ mcpServers: { agyrs } }));
+    runSync({ repoRoot, pluginDir, binPath, forceTemplates });
+    const server = readJsonNoBom(config).parsed.mcpServers.agyrs;
+    const client = new NativeStdioMcpClient({ name: "Antigravity", version: "1" }, { timeoutMs: 15_000 });
+    try {
+      await client.connect({ cwd: host, ...server, env: { ...env, ...server.env } });
+      const preview = file => client.callTool({ name: "apply_edits", arguments: {
+        cwd: cliRoot ?? workspace, dry_run: true,
+        edits: [{ path: file, hunks: [{ target: "original", replacement: "edited" }] }],
+      } });
+      const scenario = `forceTemplates=${forceTemplates}, root=${cliRoot ?? workspace}, cwd=${cwd ?? host}`;
+      const allowed = await preview("subject.txt");
+      assert.ok(!allowed.isError, `${scenario}: ${toolText(allowed)}`);
+      const denied = await preview("protected/subject.txt");
+      assert.equal(denied.isError, true, `${scenario}: ${toolText(denied)}`);
+      assert.match(toolText(denied), /read-only directory/);
+    } finally {
+      await client.close();
+    }
+  }
+}
+
 export function readPreviewSync({ repoRoot, binPath, baseTmp, runVerifyInstall }) {
   const root = path.join(baseTmp, "read preview");
   const state = path.join(root, "state");
@@ -448,6 +502,7 @@ export async function s11PluginPackagingAndSync({
     }
     checkSyncDestinations({ repoRoot: releasePkgDir, baseTmp, runSync, sha256File });
 
+    await workspaceProtectionSync({ repoRoot, binPath, baseTmp });
     readPreviewSync({ repoRoot, binPath, baseTmp, runVerifyInstall });
     // 1. Dry-run (code-only via -SkipShell) must not mutate disk.
     const dryOut = runSync({

@@ -1014,8 +1014,12 @@ function Render-McpConfigJson {
         }
     }
     if ($ReplaceTemplates) {
-        $existingDirs = Get-ConfigField (Get-ConfigField $unified env) AGYRS_READ_ONLY_DIRS
-        if ($null -ne $existingDirs) { $envMap["AGYRS_READ_ONLY_DIRS"] = $existingDirs }
+        # Relative --read-only-dir values use AGYRS_WORKSPACE unless --workspace overrides it.
+        $existingEnv = Get-ConfigField $unified env
+        foreach ($name in @("AGYRS_WORKSPACE", "AGYRS_READ_ONLY_DIRS")) {
+            $value = Get-ConfigField $existingEnv $name
+            if ($null -ne $value) { $envMap[$name] = $value }
+        }
     }
     if ($ShellBashPath) { $envMap["AGYRS_BASH"] = $ShellBashPath }
     elseif ($hasEnabledShell -and -not $envMap.Contains("AGYRS_BASH") -and (Test-Path -LiteralPath $DefaultGitBash -PathType Leaf)) {
@@ -1068,6 +1072,10 @@ function Render-McpConfigJson {
         foreach ($property in $sourceEntry.PSObject.Properties) {
             if ($property.Name -notin @("command", "args", "env", "tools")) { $server[$property.Name] = $property.Value }
         }
+    } elseif ($ReplaceTemplates) {
+        # Relative workspace paths and unanchored --read-only-dir values use the launch directory.
+        $workingDirectory = Get-ConfigField $unified cwd
+        if ($null -ne $workingDirectory) { $server["cwd"] = $workingDirectory }
     }
     $toolMap = [ordered]@{}
     if ($null -ne (Get-ConfigField $sourceEntry tools)) {
