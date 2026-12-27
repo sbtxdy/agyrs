@@ -7,7 +7,9 @@ use crate::plan::diagnostics::{
     format_ambiguous_match_snippets, get_content_line_count, offset_to_line,
 };
 use crate::plan::matcher::{HunkMatchContext, SingleHunkOutcome, get_line_info};
-use crate::plan::reindent::{get_leading_whitespace, measure_indent_cols, reindent_replacement};
+use crate::plan::reindent::{
+    get_leading_whitespace, matched_indent_levels, measure_indent_cols, reindent_replacement,
+};
 use crate::types::{MatchSpan, PatchAnchor};
 
 pub(crate) enum PatchMatchOutcome {
@@ -236,9 +238,21 @@ fn build_line_mapped_patch_changes(
     target_lines: &[&str],
     reindent: bool,
 ) -> Result<(Vec<MatchSpan>, bool), String> {
+    // Validate nesting across the whole old side, including context. Only
+    // the replaced rows supply the indentation pattern for each new chunk.
+    if reindent {
+        matched_indent_levels(ctx, hit.start_row, target_lines)?;
+    }
     let mut out = Vec::with_capacity(anchor.changes.len());
     let mut adjusted = false;
     for change in &anchor.changes {
+        if change.old_lines.end > target_lines.len() {
+            return Err(format!(
+                "{} hunk #{}: patch change exceeds matched lines",
+                ctx.display_path,
+                ctx.idx + 1
+            ));
+        }
         let start = if change.old_lines.start < target_lines.len() {
             get_line_info(
                 ctx.normalized_content,
@@ -278,6 +292,8 @@ fn build_line_mapped_patch_changes(
                 target_base_indent,
                 file_base_indent,
                 start == end,
+                hit.start_row + change.old_lines.start,
+                &target_lines[change.old_lines.clone()],
             )?;
             adjusted |= reindented != raw_new || file_base_indent != target_base_indent;
             reindented.into_owned()

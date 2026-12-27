@@ -1,11 +1,13 @@
 //! Indentation detection and replacement re-indentation for `ignore_indentation: true`.
 
-use super::matcher::HunkMatchContext;
+use super::matcher::{HunkMatchContext, get_line_info};
 use super::planner::HunkSource;
 use crate::types::{EditHunk, InsertMode, MatchSpan};
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::{FileLang, detect_file_lang};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileIndentStyle {
@@ -144,6 +146,93 @@ fn unsafe_indent(path: &str, idx: usize, reason: &str) -> String {
     )
 }
 
+/// Shifting a block may change its base and step, but must not merge or reverse
+/// nesting levels. A flattened Python block can still parse after changing scope.
+pub(super) fn matched_indent_levels<'a>(
+    ctx: &HunkMatchContext<'a>,
+    first_row: usize,
+    target: &[&str],
+) -> Result<BTreeMap<usize, &'a str>, String> {
+    let mut levels = BTreeMap::new();
+    if target.len() < 2
+        || ctx.norm_replacement.is_empty()
+        || !matches!(
+            detect_file_lang(Path::new(ctx.display_path)),
+            Some(FileLang::Python | FileLang::Yaml | FileLang::GdScript)
+        )
+    {
+        return Ok(levels);
+    }
+    let mismatch = || {
+        unsafe_indent(
+            ctx.display_path,
+            ctx.idx,
+            "target nesting differs from file",
+        )
+    };
+    for (offset, line) in target.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let file = get_line_info(ctx.normalized_content, ctx.line_starts, first_row + offset);
+        let depth = measure_indent_cols(get_leading_whitespace(line), 4);
+        let actual = get_leading_whitespace(file.text);
+        if levels
+            .insert(depth, actual)
+            .is_some_and(|prev| prev != actual)
+        {
+            return Err(mismatch());
+        }
+    }
+    if !levels
+        .values()
+        .map(|ws| measure_indent_cols(ws, 4))
+        .is_sorted_by(|left, right| left < right)
+    {
+        return Err(mismatch());
+    }
+    Ok(levels)
+}
+
+fn indent_runs<'a>(lines: impl Iterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
+    let mut last = None;
+    lines
+        .filter(|line| !line.trim().is_empty())
+        .map(get_leading_whitespace)
+        .filter(move |&prefix| last.replace(prefix) != Some(prefix))
+}
+
+// A dedent can cross several scopes at once. Reuse each matched prefix when
+// the replacement keeps the same nesting, including repeated sibling lines.
+fn map_existing_indents(
+    raw: &str,
+    target: &[&str],
+    levels: &BTreeMap<usize, &str>,
+) -> Option<String> {
+    if levels.len() < 2 || !indent_runs(raw.lines()).eq(indent_runs(target.iter().copied())) {
+        return None;
+    }
+    // A closing delimiter can anchor a hanging continuation rather than
+    // an outer scope. Keep the file's existing continuation formatting rule.
+    if levels.len() == 2
+        && target.last()?.trim_start().starts_with([')', ']', '}'])
+        && !raw.split_terminator('\n').eq(target.iter().copied())
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.split_inclusive('\n') {
+        if line.trim().is_empty() {
+            out.push_str(line);
+            continue;
+        }
+        let prefix = get_leading_whitespace(line);
+        out.push_str(levels.get(&measure_indent_cols(prefix, 4))?);
+        out.push_str(&line[prefix.len()..]);
+    }
+    Some(out)
+}
+
 /// Match the base against the entire block. An already aligned block can include
 /// deeper lines, and a relative block can begin with a continuation or a closer.
 pub(super) fn reindent_replacement<'a>(
@@ -152,7 +241,13 @@ pub(super) fn reindent_replacement<'a>(
     target_base: &str,
     file_base: &str,
     insertion: bool,
+    first_row: usize,
+    target: &[&str],
 ) -> Result<Cow<'a, str>, String> {
+    let levels = matched_indent_levels(ctx, first_row, target)?;
+    if !insertion && let Some(mapped) = map_existing_indents(raw, target, &levels) {
+        return Ok(Cow::Owned(mapped));
+    }
     let file_cols = measure_indent_cols(file_base, 4);
     let mut at_file_base = false;
     let mut under_file_base = true;

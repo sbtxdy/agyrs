@@ -455,6 +455,8 @@ pub(crate) fn match_ignore_indent_fallback(ctx: &HunkMatchContext<'_>) -> Ignore
                 m.target_base_indent,
                 m.file_base_indent,
                 ctx.hunk.insert.is_some(),
+                m.line_num,
+                &target_lines,
             ) {
                 Ok(value) => value,
                 Err(error) => return IgnoreIndentOutcome::Error(error),

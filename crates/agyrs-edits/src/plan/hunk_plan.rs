@@ -1,6 +1,9 @@
 //! Multi-hunk planning, overlap guard, and prior-hunk diagnostics.
 
-use crate::plan::anchored::{convert_spans_to_line_insertions, match_anchored_range_hunk};
+use crate::plan::anchored::{
+    convert_spans_to_line_insertions, match_anchored_range_hunk, reindent_anchored_replacement,
+    split_anchor_lines,
+};
 use crate::plan::closest_region::{
     TargetMissHintContext, build_target_miss_hint, find_closest_region_inline_diff,
 };
@@ -11,7 +14,7 @@ use crate::plan::diagnostics::{
 };
 use crate::plan::matcher::{
     HunkMatchContext, IgnoreIndentOutcome, SingleHunkOutcome, disambiguate_by_start_line_only,
-    match_ignore_indent_fallback, match_trailing_ws_fallback,
+    get_line_info, match_ignore_indent_fallback, match_trailing_ws_fallback,
 };
 use crate::plan::planner::HunkSource;
 use crate::plan::regex_match::{build_regex, match_regex_hunk, parse_regex_flags};
@@ -204,6 +207,39 @@ fn match_literal_hunk(ctx: &HunkMatchContext<'_>, strict_rev: bool) -> SingleHun
         }
     }
 
+    let mut outcome = match_literal_text(ctx, strict_rev);
+    // A partial anchor is matched as a substring, but insertion still adds whole lines.
+    if ctx.hunk.ignore_indentation
+        && ctx.hunk.insert.is_some()
+        && let SingleHunkOutcome::Matched { spans, notes } = &mut outcome
+    {
+        let mut anchor = split_anchor_lines(ctx.norm_target);
+        let first = anchor[0];
+        let mut adjusted = false;
+        for span in spans {
+            let row = offset_to_line(ctx.line_starts, span.start);
+            let line = get_line_info(ctx.normalized_content, ctx.line_starts, row);
+            let prefix = &ctx.normalized_content[line.start..span.start];
+            // Continuation lines matched with their file indentation. Restore
+            // any omitted first-line prefix, even if it was only whitespace.
+            let inline = !prefix.is_empty() && (anchor.len() > 1 || !prefix.trim().is_empty());
+            anchor[0] = if inline { line.text } else { first };
+            match reindent_anchored_replacement(ctx, row, &anchor, inline) {
+                Ok((text, changed)) => {
+                    span.replacement = text;
+                    adjusted |= changed;
+                }
+                Err(error) => return SingleHunkOutcome::Error(error),
+            }
+        }
+        if adjusted {
+            notes.push("indent-adjusted".to_string());
+        }
+    }
+    outcome
+}
+
+fn match_literal_text(ctx: &HunkMatchContext<'_>, strict_rev: bool) -> SingleHunkOutcome {
     let mut found_offsets = Vec::new();
     let mut pos = ctx.window_start;
     while pos + ctx.norm_target.len() <= ctx.window_end {

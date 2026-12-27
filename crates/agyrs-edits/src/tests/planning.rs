@@ -554,6 +554,287 @@ async fn reindent_preserves_aligned_replacements_and_adjusts_new_nesting_once() 
     }
 }
 
+const WALK_PY: &str =
+    "def walk(xs):\n    for x in xs:\n        if not x:\n            continue\n        emit(x)\n";
+
+#[tokio::test]
+async fn reindent_scope_rejects_flattened_python_target() {
+    let dir = TestDir::new("reindent-scope");
+    let file = dir.path().join("walk.py");
+    fs::write(&file, WALK_PY).unwrap();
+    for replacement in ["continue\nemit(x)", "continue\nrecord(x)"] {
+        let out = run_with_ast(
+            &dir,
+            json!({"strict_rev":true, "syntax_check":"strict", "edits":[{
+                "path":"walk.py", "target":"continue\nemit(x)", "replacement":replacement,
+                "ignore_indentation":true
+            }]}),
+        )
+        .await;
+        assert!(
+            out.is_error && out.text.contains("cannot safely reindent"),
+            "{}",
+            out.text
+        );
+        assert_eq!(fs::read(&file).unwrap(), WALK_PY.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn reindent_scope_rejects_flattened_patch_run() {
+    let dir = TestDir::new("reindent-patch-scope");
+    let file = dir.path().join("walk.py");
+    fs::write(&file, WALK_PY).unwrap();
+    let out = run_with_ast(
+        &dir,
+        json!({"strict_rev":true, "syntax_check":"strict", "edits":[{
+            "path":"walk.py", "patch":"@@\n-continue\n-emit(x)\n+continue\n+record(x)\n",
+            "ignore_indentation":true
+        }]}),
+    )
+    .await;
+    assert!(
+        out.is_error && out.text.contains("cannot safely reindent"),
+        "{}",
+        out.text
+    );
+    assert_eq!(fs::read(&file).unwrap(), WALK_PY.as_bytes());
+}
+
+async fn assert_preserves_python_scope(before: &str, target: &str, supplied: &str) {
+    let dir = TestDir::new("reindent-preserve-scope");
+    let file = dir.path().join("walk.py");
+    for name in ["emit", "record"] {
+        let replacement = supplied.replace("emit", name);
+        let patch = format!(
+            "@@\n-{}\n+{}\n",
+            target.replace('\n', "\n-"),
+            replacement.replace('\n', "\n+")
+        );
+        for edit in [
+            json!({"path":"walk.py", "ignore_indentation":true, "target":target, "replacement":replacement}),
+            json!({"path":"walk.py", "ignore_indentation":true, "patch":patch}),
+        ] {
+            fs::write(&file, before).unwrap();
+            let out = run_with_ast(
+                &dir,
+                json!({"strict_rev":true, "syntax_check":"strict", "edits":[edit]}),
+            )
+            .await;
+            assert!(!out.is_error, "{}", out.text);
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                before.replace("emit", name),
+                "{edit}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn reindent_scope_keeps_multiple_existing_levels_without_intermediate_lines() {
+    let before = "def f(xs):\n    for x in xs:\n        if x:\n            prep(x)\n            emit(x)\n    done()\n";
+    let relative = "        emit(x)\ndone()";
+    let common_base = "        emit(x)\n    done()";
+    assert_preserves_python_scope(before, relative, relative).await;
+    assert_preserves_python_scope(before, common_base, common_base).await;
+    assert_preserves_python_scope(before, common_base, "            emit(x)\n    done()").await;
+}
+
+#[tokio::test]
+async fn reindent_scope_maps_nonuniform_dedents() {
+    let before = "def f(a, b, c):\n    if a:\n        if b:\n            if c:\n                prepare()\n                emit()\n        post()\n    done()\n";
+    let target = "        emit()\n    post()\ndone()";
+    assert_preserves_python_scope(before, target, target).await;
+}
+
+#[tokio::test]
+async fn reindent_scope_patch_rejects_flattened_context_around_changes() {
+    let dir = TestDir::new("reindent-patch-context");
+    let file = dir.path().join("walk.py");
+    let before = format!("{WALK_PY}        keep(x)\n");
+    fs::write(&file, &before).unwrap();
+    for patch in [
+        "@@\n continue\n+record(x)\n emit(x)\n",
+        "@@\n+record(x)\n continue\n emit(x)\n",
+        "@@\n continue\n emit(x)\n+record(x)\n",
+        "@@\n continue\n-emit(x)\n+record(x)\n",
+        "@@\n continue\n-emit(x)\n-keep(x)\n+record(x)\n",
+    ] {
+        let out = run_with_ast(
+            &dir,
+            json!({"strict_rev":true, "syntax_check":"strict", "edits":[{
+                "path":"walk.py", "patch":patch, "ignore_indentation":true
+            }]}),
+        )
+        .await;
+        assert!(
+            out.is_error && out.text.contains("target nesting differs from file"),
+            "{patch}: {}",
+            out.text
+        );
+        assert_eq!(fs::read(&file).unwrap(), before.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn reindent_scope_patch_run_must_fit_matched_lines() {
+    let dir = TestDir::new("reindent-patch-bounds");
+    let file = dir.path().join("walk.py");
+    let before = format!("{WALK_PY}        keep(x)\n");
+    fs::write(&file, &before).unwrap();
+    let patch =
+        "@@\n-    continue\n-emit(x)\n-\n\\ No newline at end of file\n+    continue\n+record(x)\n";
+    let out = run_with_ast(
+        &dir,
+        json!({"syntax_check":"strict", "edits":[{
+            "path":"walk.py", "patch":patch, "ignore_indentation":true
+        }]}),
+    )
+    .await;
+    assert!(out.is_error && out.text.contains("patch"), "{}", out.text);
+    assert_eq!(fs::read(&file).unwrap(), before.as_bytes());
+}
+
+#[tokio::test]
+async fn reindent_scope_preserves_relative_dedent_and_noop() {
+    let target = "    continue\nemit(x)";
+    assert_preserves_python_scope(WALK_PY, target, target).await;
+}
+
+#[tokio::test]
+async fn reindent_scope_partial_and_full_anchors_insert_at_the_same_depth() {
+    let dir = TestDir::new("reindent-partial-anchor");
+    let file = dir.path().join("main.py");
+    let before = "if __name__ == '__main__':\n    result = run()\n";
+    for target in ["result = run()", "result = r", " run()"] {
+        for (mode, expected) in [
+            ("after", "    result = run()\n    print(root)"),
+            ("before", "    print(root)\n    result = run()"),
+        ] {
+            fs::write(&file, before).unwrap();
+            let out = run_with_ast(
+                &dir,
+                json!({"strict_rev":true, "syntax_check":"strict", "edits":[{
+                    "path":"main.py", "target":target, "replacement":"print(root)",
+                    "ignore_indentation":true, "insert":mode
+                }]}),
+            )
+            .await;
+            assert!(!out.is_error, "{}", out.text);
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                before.replace("    result = run()", expected)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn reindent_scope_multiline_infix_inserts_at_the_statement_depth() {
+    let dir = TestDir::new("reindent-multiline-infix");
+    for (path, header, statement, target, add) in [
+        (
+            "demo.py",
+            "def f():",
+            "x = call(\n        a,\n    )",
+            " call(\n        a,\n    )",
+            "use(x)",
+        ),
+        (
+            "demo.yml",
+            "root:",
+            "x: [\n        a,\n    ]",
+            "[\n        a,\n    ]",
+            "y: 1",
+        ),
+        (
+            "demo.gd",
+            "func f():",
+            "var x = call(\n        a,\n    )",
+            "call(\n        a,\n    )",
+            "use(x)",
+        ),
+    ] {
+        let file = dir.path().join(path);
+        for mode in ["before", "after"] {
+            fs::write(&file, format!("{header}\n    {statement}\n")).unwrap();
+            let out = run_with_ast(
+                &dir,
+                json!({"strict_rev":true, "edits":[{
+                    "path":path, "target":target, "replacement":add,
+                    "ignore_indentation":true, "insert":mode
+                }]}),
+            )
+            .await;
+            assert!(!out.is_error, "{path} {mode}: {}", out.text);
+            let (first, last) = if mode == "before" {
+                (add, statement)
+            } else {
+                (statement, add)
+            };
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                format!("{header}\n    {first}\n    {last}\n")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn reindent_scope_multiline_infix_can_span_a_dedent() {
+    let dir = TestDir::new("reindent-infix-dedent");
+    for (path, body, tail, target, add) in [
+        (
+            "demo.py",
+            "def f():\n    if ready:\n        x = call()\n    finish()\n",
+            "",
+            "call()\n    finish()",
+            "log()",
+        ),
+        (
+            "demo.py",
+            "def f():\n    if a:\n        x = 1\n    y = 2\n",
+            "",
+            "x = 1\n    y",
+            "z = 3",
+        ),
+        (
+            "demo.js",
+            "function f() {\n    if (a) {\n        x = 1\n    }\n    y = 2\n",
+            "}\n",
+            "x = 1\n    }\n    y",
+            "z = 3",
+        ),
+    ] {
+        let file = dir.path().join(path);
+        let before = format!("{body}{tail}");
+        for (mode, expected) in [
+            (
+                "before",
+                before.replace("x =", &format!("{add}\n        x =")),
+            ),
+            ("after", format!("{body}    {add}\n{tail}")),
+        ] {
+            fs::write(&file, &before).unwrap();
+            let out = run_with_ast(
+                &dir,
+                json!({"strict_rev":true, "syntax_check":"strict", "edits":[{
+                    "path":path, "target":target, "replacement":add,
+                    "ignore_indentation":true, "insert":mode
+                }]}),
+            )
+            .await;
+            assert!(!out.is_error, "{path} {mode}: {}", out.text);
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                expected,
+                "{path} {mode}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn reindent_rejects_ambiguous_offsets_and_literals_opened_by_other_hunks() {
     let dir = TestDir::new("reindent-hunks");

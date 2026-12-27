@@ -21,7 +21,7 @@ struct AnchoredDoc<'a> {
     has_symbol: bool,
 }
 
-fn split_anchor_lines(norm_anchor: &str) -> Vec<&str> {
+pub(super) fn split_anchor_lines(norm_anchor: &str) -> Vec<&str> {
     norm_anchor
         .strip_suffix('\n')
         .unwrap_or(norm_anchor)
@@ -208,10 +208,11 @@ fn build_anchored_range_span(
     }
 }
 
-fn reindent_anchored_replacement(
+pub(super) fn reindent_anchored_replacement(
     ctx: &HunkMatchContext<'_>,
     s_line: usize,
     start_anchor_lines: &[&str],
+    starts_inline: bool,
 ) -> Result<(String, bool), String> {
     if !ctx.hunk.ignore_indentation || ctx.norm_replacement.is_empty() {
         return Ok((ctx.norm_replacement.to_string(), false));
@@ -226,7 +227,19 @@ fn reindent_anchored_replacement(
     else {
         return Ok((ctx.norm_replacement.to_string(), false));
     };
-    let target_base_indent = get_leading_whitespace(start_anchor_lines[base_line_idx]);
+    // Inline targets supply no relative indentation. Insert before the
+    // opening line at its own depth, even if the anchor later dedents.
+    let (base_line_idx, target_base_indent) = if starts_inline {
+        match ctx.hunk.insert {
+            Some(InsertMode::Before) => (0, ""),
+            _ => (base_line_idx, ""),
+        }
+    } else {
+        (
+            base_line_idx,
+            get_leading_whitespace(start_anchor_lines[base_line_idx]),
+        )
+    };
     let file_base_line = get_line_info(
         ctx.normalized_content,
         ctx.line_starts,
@@ -238,7 +251,9 @@ fn reindent_anchored_replacement(
         ctx.norm_replacement,
         target_base_indent,
         file_base_indent,
-        false,
+        ctx.hunk.insert.is_some(),
+        s_line,
+        start_anchor_lines,
     )?;
     let adjusted = replacement != ctx.norm_replacement || target_base_indent != file_base_indent;
     Ok((replacement.into_owned(), adjusted))
@@ -252,7 +267,7 @@ fn finish_anchored_range_match(
     extra_note: Option<String>,
 ) -> SingleHunkOutcome {
     let (replacement, indent_adjusted) =
-        match reindent_anchored_replacement(ctx, s_line, start_anchor_lines) {
+        match reindent_anchored_replacement(ctx, s_line, start_anchor_lines, false) {
             Ok(value) => value,
             Err(error) => return SingleHunkOutcome::Error(error),
         };
