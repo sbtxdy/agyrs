@@ -219,6 +219,8 @@ fn main() {
         .unwrap_or_else(|err| panic!("failed to write {}: {err}", res_path.display()));
 
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Resolve this executable's static imports with LOAD_LIBRARY_SEARCH_SYSTEM32.
+        println!("cargo:rustc-link-arg-bin=agyrs=/DEPENDENTLOADFLAG:0x800");
         println!("cargo:rustc-link-arg-bin=agyrs=/MANIFEST:NO");
         println!("cargo:rustc-link-arg-bin=agyrs={}", res_path.display());
     }
