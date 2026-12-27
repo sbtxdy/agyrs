@@ -1,13 +1,15 @@
 //! Selected page rendering and compact default-snapshot screen fitting for `log_read` / `job_wait`.
 
 use crate::jobs::read::{PreparedRead, ReadBody, ReadJobRequest, ReadResume};
+use crate::jobs::registry::JobStateSnapshot;
 use crate::jobs::service::{
     PayloadRenderOptions, ReadOptions, ReadTarget, SelectedPages, SelectedStreamPage,
-    StreamSelection, build_target_payload, suggested_log_page_bytes_with_encoding,
+    StreamSelection, UnselectedStream, build_target_payload,
+    suggested_log_page_bytes_with_encoding,
 };
 use crate::output::{
-    LineSelectParams, OutputChannel, ReadHintArgs, ReadHintHandle, TailSelectionSnapshot,
-    select_log_lines_from, select_log_lines_with_snapshot,
+    LineSelectParams, LineSelectResult, OutputChannel, ReadHintArgs, ReadHintHandle,
+    TailSelectionSnapshot, select_log_lines_from, select_log_lines_with_snapshot,
 };
 use crate::shared::present::{
     FIT_SEARCH_TOLERANCE, ShellWireBudget, binary_search_budget, compact_wire_len,
@@ -115,26 +117,34 @@ pub(super) fn continuation(req: &ReadJobRequest, target: &ReadTarget, body: &Rea
 
 struct StreamFitSnapshot {
     snapshot: TailSelectionSnapshot,
-    bytes_total: u64,
-    readable_bytes: u64,
-    log_truncated: bool,
     has_filter: bool,
 }
 
 impl StreamFitSnapshot {
     fn render(&self, tail_bytes: usize) -> SelectedStreamPage {
         let res = self.snapshot.render_for_tail_bytes(tail_bytes);
-        SelectedStreamPage {
-            clipped_line_start: self.snapshot.replay_start(&res),
+        SelectedStreamPage::from_lines(res, Some(&self.snapshot), self.has_filter)
+    }
+}
+
+impl SelectedStreamPage {
+    fn from_lines(
+        res: LineSelectResult,
+        snapshot: Option<&TailSelectionSnapshot>,
+        has_filter: bool,
+    ) -> Self {
+        Self {
+            clipped_line_start: snapshot
+                .map_or(res.clipped_line_start, |snap| snap.replay_start(&res)),
             text: res.text,
             offset: res.offset,
             next_offset: res.next_offset,
             next_visible_offset: res.next_visible_offset,
-            bytes_total: self.bytes_total,
-            readable_bytes: self.readable_bytes,
-            log_truncated: self.log_truncated || res.spill_error.is_some(),
+            bytes_total: res.total_bytes,
+            readable_bytes: res.readable_bytes,
+            log_truncated: res.log_truncated || res.spill_error.is_some(),
             error: res.spill_error,
-            match_count: self.has_filter.then_some(res.match_count),
+            match_count: has_filter.then_some(res.match_count),
             selection_truncated: res.selection_truncated,
             long_lines_skipped: res.long_lines_skipped,
         }
@@ -144,6 +154,8 @@ impl StreamFitSnapshot {
 /// Captured per-stream tail lines from the initial `select_pages` scan so `fit_default_snapshot_in_place`
 /// can shrink `tail_bytes` in memory without re-scanning full spilled logs on each bisection step.
 pub(crate) struct SelectedPagesSnapshot {
+    job_state: Option<JobStateSnapshot>,
+    unselected: Option<UnselectedStream>,
     stdout: Option<StreamFitSnapshot>,
     stderr: Option<StreamFitSnapshot>,
 }
@@ -151,6 +163,8 @@ pub(crate) struct SelectedPagesSnapshot {
 impl SelectedPagesSnapshot {
     pub(super) fn render(&self, tail_bytes: usize) -> SelectedPages {
         SelectedPages {
+            job_state: self.job_state.clone(),
+            unselected: self.unselected.clone(),
             stdout: self.stdout.as_ref().map(|s| s.render(tail_bytes)),
             stderr: self.stderr.as_ref().map(|s| s.render(tail_bytes)),
         }
@@ -174,8 +188,10 @@ pub(crate) fn select_pages_with_snapshot(
         return (None, None);
     };
     let sel = req.stream.unwrap_or(StreamSelection::Both);
-    let mut pages = SelectedPages::default();
+    let mut pages = target.begin_selection(sel);
     let mut snap = SelectedPagesSnapshot {
+        job_state: pages.job_state.clone(),
+        unselected: pages.unselected.clone(),
         stdout: None,
         stderr: None,
     };
@@ -202,31 +218,11 @@ pub(crate) fn select_pages_with_snapshot(
                 None,
             )
         };
-        let readable = ch.readable_bytes();
-        let bytes_total = ch.total_bytes();
-        let base_log_truncated = ch.log_truncated();
-        let page = SelectedStreamPage {
-            clipped_line_start: tail_snap
-                .as_ref()
-                .map_or(res.clipped_line_start, |snap| snap.replay_start(&res)),
-            text: res.text,
-            offset: res.offset,
-            next_offset: res.next_offset,
-            next_visible_offset: res.next_visible_offset,
-            bytes_total,
-            readable_bytes: readable,
-            log_truncated: base_log_truncated || res.spill_error.is_some(),
-            error: res.spill_error,
-            match_count: filter_pattern.map(|_| res.match_count),
-            selection_truncated: res.selection_truncated,
-            long_lines_skipped: res.long_lines_skipped,
-        };
+        let has_filter = filter_pattern.is_some();
+        let page = SelectedStreamPage::from_lines(res, tail_snap.as_ref(), has_filter);
         let fit_snap = tail_snap.map(|snapshot| StreamFitSnapshot {
             snapshot,
-            bytes_total,
-            readable_bytes: readable,
-            log_truncated: base_log_truncated,
-            has_filter: filter_pattern.is_some(),
+            has_filter,
         });
         (page, fit_snap)
     };
@@ -439,25 +435,23 @@ pub(super) fn attach_job_read_hint(
     }
 
     let mut streams = Vec::new();
-    if let Some((stdout_ch, stderr_ch)) = target.channels() {
-        for (stream, ch, offset_key) in [
-            ("stdout", stdout_ch, "stdout_offset"),
-            ("stderr", stderr_ch, "stderr_offset"),
-        ] {
-            let readable = result
-                .get(format!("{stream}_readable_bytes"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let Some(offset) = result.get(offset_key).and_then(Value::as_u64) else {
-                continue;
-            };
-            let pending = !ch.is_finished()
-                && (result["still_running"] == true || result["status"] == "running")
-                && req.stream.unwrap_or_default().includes_name(stream)
-                && !(stream == "stderr" && target.merge_stderr());
-            if pending || (readable > 0 && !(paging && ch.is_finished() && offset >= readable)) {
-                streams.push(stream);
-            }
+    // The job may have exited since selection. Fit the streams from this page's snapshot.
+    let running = result["still_running"] == true || result["status"] == "running";
+    for (stream, offset_key) in [("stdout", "stdout_offset"), ("stderr", "stderr_offset")] {
+        if !req.stream.unwrap_or_default().includes_name(stream)
+            || (stream == "stderr" && target.merge_stderr())
+        {
+            continue;
+        }
+        let Some(offset) = result.get(offset_key).and_then(Value::as_u64) else {
+            continue;
+        };
+        let readable = result
+            .get(format!("{stream}_readable_bytes"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if running || (readable > 0 && (!paging || offset < readable)) {
+            streams.push(stream);
         }
     }
     if streams.is_empty() {

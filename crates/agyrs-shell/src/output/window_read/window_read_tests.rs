@@ -1277,6 +1277,38 @@ impl Drop for SpillDirGuard {
 }
 
 #[test]
+fn live_rendered_window_keeps_a_single_capture_boundary() {
+    for first_byte in [b'x', 0] {
+        let prefix = vec![first_byte; OUTPUT_CAP_BYTES / 2];
+        let ch = OutputChannel::new(StreamEncoding::Auto, true);
+        ch.push(&prefix);
+        let barrier = std::sync::Barrier::new(2);
+        let page = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..1024 {
+                    ch.push(b"x");
+                }
+                ch.finish_interrupted();
+            });
+            barrier.wait();
+            read_rendered_log_window(&ch, 0, OUTPUT_CAP_BYTES, None, 0)
+        });
+        assert_eq!(page.readable_bytes, page.total_bytes);
+        assert_eq!(page.next_offset, page.total_bytes);
+        if page.total_bytes < ch.total_bytes() {
+            assert!(!page.log_truncated);
+        }
+        if first_byte == 0 {
+            assert!(page.text.starts_with("[binary output omitted:"));
+        } else {
+            assert_eq!(page.text.len() as u64, page.total_bytes);
+            assert_eq!(page.truncated, page.log_truncated);
+        }
+    }
+}
+
+#[test]
 fn concurrent_push_and_finish_across_multibyte_boundaries_never_emits_spurious_fffd() {
     let utf8_expected = "head-你好世界-🚀-READY\n";
     let utf8_raw = utf8_expected.as_bytes().to_vec();
@@ -1366,7 +1398,10 @@ fn concurrent_push_and_finish_across_multibyte_boundaries_never_emits_spurious_f
                                 !page.text.contains('\u{FFFD}'),
                                 "spurious U+FFFD under concurrent push+finish (enc={encoding:?}, spilled={spilled}, split={split_at}, round={round}): {page:?}"
                             );
-                            assert!(page.readable_bytes <= page.total_bytes);
+                            assert_eq!(
+                                page.readable_bytes, page.total_bytes,
+                                "uncapped page mixed two capture states (spilled={spilled}): {page:?}"
+                            );
                             assert!(page.next_offset <= page.readable_bytes);
                             assert_eq!(page.offset, cursor);
                             out.push_str(&page.text);

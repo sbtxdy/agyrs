@@ -56,6 +56,13 @@ pub struct LineSelectResult {
     pub long_lines_skipped: usize,
     pub clipped_line_start: Option<u64>,
     pub spill_error: Option<String>,
+    // Preserve the bytes and capture state that produced this selection across wire fits.
+    #[serde(skip)]
+    pub(crate) total_bytes: u64,
+    #[serde(skip)]
+    pub(crate) readable_bytes: u64,
+    #[serde(skip)]
+    pub(crate) log_truncated: bool,
 }
 
 /// Validate and compile a log filter regular expression (linear-time Rust `regex`).
@@ -526,7 +533,6 @@ pub(super) struct SnapshotMeta {
     pub(super) from_end: bool,
     pub(super) has_filter: bool,
     pub(super) strip_ansi: bool,
-    pub(super) total_bytes: u64,
 }
 
 /// Retained lines for in-memory `tail_bytes` re-rendering without rescanning the log.
@@ -539,7 +545,6 @@ pub struct TailSelectionSnapshot {
     from_end: bool,
     has_filter: bool,
     strip_ansi: bool,
-    total_bytes: u64,
 }
 
 impl TailSelectionSnapshot {
@@ -557,7 +562,6 @@ impl TailSelectionSnapshot {
             from_end: meta.from_end,
             has_filter: meta.has_filter,
             strip_ansi: meta.strip_ansi,
-            total_bytes: meta.total_bytes,
         }
     }
 
@@ -638,7 +642,7 @@ impl TailSelectionSnapshot {
         if self.strip_ansi
             && let Some(report) = detect_binary_decoded_text(&text)
         {
-            text = format_binary_placeholder(self.total_bytes, report);
+            text = format_binary_placeholder(self.base.total_bytes, report);
             selection_truncated = true;
         }
         LineSelectResult {

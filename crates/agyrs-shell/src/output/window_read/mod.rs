@@ -8,7 +8,7 @@ mod rendered;
 pub use preview::preview_head_and_tail;
 
 use crate::output::ansi::{AnsiMode, AnsiState, scan_ansi};
-use crate::output::channel::OutputChannel;
+use crate::output::channel::{ChannelReadState, OutputChannel};
 use crate::output::encoding::StreamEncoding;
 use crate::output::line_scan::RawReader;
 use crate::output::log_lines_fast::DecodeSpec;
@@ -59,45 +59,24 @@ impl RawWindowPage {
     }
 }
 
-fn read_channel_raw_page_with_fallback(
-    channel: &OutputChannel,
-    offset: Option<u64>,
-    max_bytes: usize,
-    from_tail: bool,
-    fallback: &'static Encoding,
-    encoding: StreamEncoding,
-) -> (RawWindowPage, u64, bool, Option<String>) {
-    let (page, readable, log_trunc, err, _) = read_channel_raw_page_inner(
-        channel,
-        offset,
-        max_bytes,
-        from_tail,
-        fallback,
-        Some(encoding),
-        false,
-    );
-    (page, readable, log_trunc, err)
-}
-
 fn read_channel_raw_page_inner(
     channel: &OutputChannel,
     offset: Option<u64>,
     max_bytes: usize,
     from_tail: bool,
     fallback: &'static Encoding,
-    encoding_override: Option<StreamEncoding>,
+    state: &ChannelReadState,
     capture_raw: bool,
 ) -> (RawWindowPage, u64, bool, Option<String>, Option<Vec<u8>>) {
     let cap = max_bytes.clamp(1, OUTPUT_CAP_BYTES);
     let tail = from_tail || offset.is_none();
 
     let mut reader = RawReader::new(channel);
-    // A split BOM can finish while opening a spill reader. Resolve it after
-    // establishing the readable watermark, including for a nonzero seek.
-    let encoding = channel.read_encoding(encoding_override);
+    // A split BOM can finish while opening a spill. Use bytes and decoder
+    // from the same capture boundary, even when seeking to a nonzero offset.
+    let encoding = state.encoding;
     let had_spill = reader.has_spill();
-    let readable = reader.readable();
-    let (finished, total_bytes) = channel.finish_and_total_bytes();
+    let readable = reader.readable().min(state.total_bytes);
     let requested = if tail {
         offset.unwrap_or_else(|| readable.saturating_sub(cap as u64))
     } else {
@@ -105,7 +84,7 @@ fn read_channel_raw_page_inner(
     };
     let opts = WindowSliceOpts {
         tail,
-        is_final: finished && readable == total_bytes && reader.error().is_none(),
+        is_final: state.finished && readable == state.total_bytes && reader.error().is_none(),
         min_offset: 0,
         fallback,
     };
@@ -129,14 +108,14 @@ fn read_channel_raw_page_inner(
     };
 
     if had_spill && !reader.has_spill() {
-        let mem_len = reader.readable();
+        let mem_len = reader.readable().min(readable);
         let fallback_req = if tail {
             offset.unwrap_or_else(|| mem_len.saturating_sub(cap as u64))
         } else {
             offset.unwrap_or(0)
         };
         let fb_opts = WindowSliceOpts {
-            is_final: channel.is_finished() && !channel.is_head_truncated(),
+            is_final: state.finished && !state.head_truncated,
             ..opts
         };
         let mut mem_read = |pos: u64, len: usize| channel.memory_head_range(pos as usize, len);
@@ -152,13 +131,7 @@ fn read_channel_raw_page_inner(
             let raw_len = fb_page.next_offset.saturating_sub(fb_page.offset) as usize;
             channel.memory_head_range(fb_page.offset as usize, raw_len)
         });
-        return (
-            fb_page,
-            mem_len,
-            true,
-            channel.spill_error().or_else(|| reader.into_error()),
-            raw_bytes,
-        );
+        return (fb_page, mem_len, true, reader.into_error(), raw_bytes);
     }
 
     let raw_bytes = if capture_raw {
@@ -186,20 +159,17 @@ fn read_channel_raw_page_inner(
         None
     };
 
+    let readable = reader.readable().min(readable);
     let mut lost_spill = reader.into_error();
-    let past_head =
-        !had_spill && offset.is_some_and(|o| o > readable) && channel.is_head_truncated();
-    let log_truncated = channel.log_truncated() || lost_spill.is_some() || past_head;
+    let past_head = !had_spill && offset.is_some_and(|o| o > readable) && state.head_truncated;
+    let log_truncated = state.capture_truncated
+        || readable < state.total_bytes
+        || lost_spill.is_some()
+        || past_head;
     if past_head && lost_spill.is_none() {
         lost_spill = Some("requested offset is past the retained in-memory head".to_string());
     }
-    (
-        page,
-        readable,
-        log_truncated,
-        channel.spill_error().or(lost_spill),
-        raw_bytes,
-    )
+    (page, readable, log_truncated, lost_spill, raw_bytes)
 }
 
 fn scan_ansi_range<F>(start: u64, target: u64, mut read_page: F) -> AnsiState
@@ -262,8 +232,9 @@ pub(crate) fn ansi_state_at_with_fallback_encoding(
     let start = target_offset
         .saturating_sub(ANSI_RECOVERY_LOOKBACK_BYTES)
         .max(first_ansi);
+    let state = channel.read_state(Some(encoding));
     scan_ansi_range(start, target_offset, |pos, chunk| {
-        read_channel_raw_page_with_fallback(channel, Some(pos), chunk, false, fallback, encoding).0
+        read_channel_raw_page_inner(channel, Some(pos), chunk, false, fallback, &state, false).0
     })
 }
 
@@ -276,6 +247,7 @@ pub fn read_window_with_raw(
     max_bytes: usize,
     fallback: &'static Encoding,
 ) -> (WindowPage, Option<Vec<u8>>) {
+    let state = channel.read_state(None);
     let (raw_page, readable_bytes, log_truncated, spill_error, raw_bytes) =
         read_channel_raw_page_inner(
             channel,
@@ -283,10 +255,10 @@ pub fn read_window_with_raw(
             max_bytes,
             false,
             fallback,
-            None,
+            &state,
             true,
         );
-    let total_bytes = channel.total_bytes();
+    let total_bytes = state.total_bytes;
     let truncated = raw_page.offset > 0 || raw_page.next_offset < total_bytes || log_truncated;
     let page = WindowPage {
         text: raw_page.text,
@@ -337,7 +309,7 @@ pub fn read_window_with_encoding(
         max_bytes,
         from_tail,
         RenderMode::Window { strip_ansi },
-        channel.read_encoding(encoding_override).fallback_encoding(),
+        None,
         encoding_override,
     )
 }
@@ -357,7 +329,7 @@ pub fn read_window_with_fallback(
         max_bytes,
         from_tail,
         RenderMode::Window { strip_ansi },
-        fallback,
+        Some(fallback),
         None,
     )
 }
@@ -381,7 +353,7 @@ pub(crate) fn read_rendered_log_window(
         max_bytes,
         false,
         RenderMode::ForwardLog { visible_offset },
-        channel.read_encoding(encoding).fallback_encoding(),
+        None,
         encoding,
     )
 }
@@ -392,47 +364,40 @@ fn read_window_with_fallback_encoding(
     max_bytes: usize,
     from_tail: bool,
     mode: RenderMode,
-    fallback: &'static Encoding,
+    fallback: Option<&'static Encoding>,
     encoding_override: Option<StreamEncoding>,
 ) -> WindowPage {
     let strip_ansi = !matches!(mode, RenderMode::Window { strip_ansi: false });
-    let total_bytes = channel.total_bytes();
+    let capture = channel.read_state(encoding_override);
+    let total_bytes = capture.total_bytes;
+    let encoding = capture.encoding;
     if strip_ansi
         && total_bytes > 0
         && !from_tail
         && offset == Some(0)
         && let Some(report) = detect_binary_stream(
-            &channel.memory_head_range(0, BINARY_PROBE_BYTES),
-            channel.read_encoding(encoding_override),
+            &channel.memory_head_range(0, total_bytes.min(BINARY_PROBE_BYTES as u64) as usize),
+            encoding,
         )
     {
-        let readable_bytes = channel.readable_bytes();
-        let total_bytes = channel.total_bytes();
         return WindowPage {
             text: format_binary_placeholder(total_bytes, report),
             offset: 0,
             next_offset: total_bytes,
             next_visible_offset: None,
             total_bytes,
-            readable_bytes,
+            readable_bytes: capture.readable_bytes,
             truncated: true,
-            log_truncated: channel.log_truncated(),
-            spill_error: channel.spill_error(),
+            log_truncated: capture.capture_truncated || capture.spill_error.is_some(),
+            spill_error: capture.spill_error,
         };
     }
 
+    let fallback = fallback.unwrap_or_else(|| encoding.fallback_encoding());
     let (raw_page, readable_bytes, log_truncated, spill_error, raw_bytes) =
         read_channel_raw_page_inner(
-            channel,
-            offset,
-            max_bytes,
-            from_tail,
-            fallback,
-            encoding_override,
-            strip_ansi,
+            channel, offset, max_bytes, from_tail, fallback, &capture, strip_ansi,
         );
-    let encoding = channel.read_encoding(encoding_override);
-    let total_bytes = channel.total_bytes();
     if strip_ansi
         && let Some(report) = raw_bytes
             .as_deref()

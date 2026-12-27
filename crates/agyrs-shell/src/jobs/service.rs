@@ -133,6 +133,22 @@ impl ReadTarget {
         }
     }
 
+    // Capture before selecting either stream. A later exit must not close an older page's cursor.
+    pub(super) fn begin_selection(&self, streams: StreamSelection) -> SelectedPages {
+        let job_state = match self {
+            Self::Job(job) => Some(job.state_snapshot()),
+            Self::Log(_) | Self::Missing => None,
+        };
+        SelectedPages {
+            job_state,
+            unselected: self
+                .channels()
+                .and_then(|(stdout, stderr)| UnselectedStream::capture(streams, stdout, stderr)),
+            stdout: None,
+            stderr: None,
+        }
+    }
+
     pub(crate) fn channels(&self) -> Option<(&OutputChannel, &OutputChannel)> {
         match self {
             Self::Job(job) => Some((job.handle.stdout(), job.handle.stderr())),
@@ -190,8 +206,34 @@ pub(crate) struct SelectedStreamPage {
     pub(crate) clipped_line_start: Option<u64>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone)]
+pub(super) struct UnselectedStream {
+    name: &'static str,
+    stats: (u64, u64, Option<String>, bool),
+}
+
+impl UnselectedStream {
+    fn capture(
+        streams: StreamSelection,
+        stdout: &OutputChannel,
+        stderr: &OutputChannel,
+    ) -> Option<Self> {
+        let (name, channel) = match streams {
+            StreamSelection::Stdout => ("stderr", stderr),
+            StreamSelection::Stderr => ("stdout", stdout),
+            StreamSelection::Both => return None,
+        };
+        Some(Self {
+            name,
+            stats: channel.read_stats(false),
+        })
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct SelectedPages {
+    pub(super) job_state: Option<JobStateSnapshot>,
+    pub(super) unselected: Option<UnselectedStream>,
     pub(crate) stdout: Option<SelectedStreamPage>,
     pub(crate) stderr: Option<SelectedStreamPage>,
 }
@@ -206,7 +248,11 @@ pub(crate) fn job_payload_with_snapshot(
     opts: &PayloadRenderOptions,
     pages: Option<&SelectedPages>,
 ) -> (Map<String, Value>, JobStateSnapshot) {
-    let (mut map, snap) = job_metadata(job, opts.include_command);
+    let pages = pages.filter(|_| !opts.summary);
+    let snap = pages
+        .and_then(|pages| pages.job_state.clone())
+        .unwrap_or_else(|| job.state_snapshot());
+    let mut map = job_metadata_at(job, opts.include_command, &snap);
     let channel_map = channel_payload_inner(
         job.handle.stdout(),
         job.handle.stderr(),
@@ -224,6 +270,14 @@ pub(super) fn job_metadata(
     include_command: bool,
 ) -> (Map<String, Value>, JobStateSnapshot) {
     let snap = job.state_snapshot();
+    (job_metadata_at(job, include_command, &snap), snap)
+}
+
+fn job_metadata_at(
+    job: &JobRecord,
+    include_command: bool,
+    snap: &JobStateSnapshot,
+) -> Map<String, Value> {
     let running = snap.status == JobStatus::Running;
 
     let redacted_command =
@@ -252,11 +306,11 @@ pub(super) fn job_metadata(
         audit_id: job.audit_id.as_deref(),
         warnings: &job.warnings,
     });
-    if let Some(receipt) = job.verification.get() {
+    if !running && let Some(receipt) = job.verification.get() {
         map.insert("verify_record".into(), receipt.clone());
     }
 
-    (map, snap)
+    map
 }
 
 fn channel_payload_inner(
@@ -284,6 +338,13 @@ fn channel_payload_inner(
     result.insert("stderr_log_path".to_string(), json!(stderr_log));
 
     let sel = opts.stream.unwrap_or(StreamSelection::Both);
+    let mut unselected = if opts.summary {
+        None
+    } else if let Some(pages) = pages {
+        pages.unselected.clone()
+    } else {
+        UnselectedStream::capture(sel, stdout, stderr)
+    };
     let tail_budget = opts.tail_bytes.unwrap_or_else(configured_preview_bytes);
     let failure_tail =
         !running && failed && opts.offset_bytes.is_none() && opts.stderr_offset_bytes.is_none();
@@ -308,13 +369,8 @@ fn channel_payload_inner(
             opts.stderr_offset_bytes,
         ),
     ] {
-        let selected = sel.includes_name(stream_name);
-        let mut page_bytes_total = None;
-        let mut page_readable = None;
-        let mut page_error = None;
-        let mut page_log_truncated = false;
-
-        if !opts.summary && selected {
+        // Raw windows and preselected pages both own their capture statistics.
+        let stats = if !opts.summary && sel.includes_name(stream_name) {
             let (text, offset, next_offset, bytes_total, readable, error, log_truncated) =
                 if let Some(pre) = preselected {
                     if let Some(visible) = pre.next_visible_offset {
@@ -371,12 +427,7 @@ fn channel_payload_inner(
             result.insert(stream_name.to_string(), json!(text));
             result.insert(format!("{stream_name}_offset"), json!(offset));
             result.insert(next_key.to_string(), json!(next_offset));
-            page_bytes_total = Some(bytes_total);
-            page_readable = Some(readable);
-            page_error = error;
-            page_log_truncated = log_truncated;
-
-            if failure_tail && readable < channel.total_bytes() {
+            if failure_tail && readable < bytes_total {
                 let limit = tail_budget.min(FAILURE_TAIL_BYTES);
                 if let Some(tail) = read_retained_tail_text_with_encoding(
                     channel,
@@ -387,31 +438,15 @@ fn channel_payload_inner(
                     result.insert(format!("{stream_name}_tail"), json!(tail));
                 }
             }
-        }
-
-        let probed = if opts.summary
-            && !opts.skip_spill_stat
-            && !running
-            && channel.spill_path().is_some()
-        {
-            match channel.probe_readable_bytes() {
-                Ok(r) => (Some(r), None),
-                Err(err) => (Some(channel.head_bytes() as u64), Some(err)),
-            }
+            (bytes_total, readable, error, log_truncated)
+        } else if let Some(other) = unselected.take_if(|s| s.name == stream_name) {
+            other.stats
         } else {
-            (None, None)
+            channel.read_stats(opts.summary && !opts.skip_spill_stat && !running)
         };
-
-        let stream_error = page_error.or(probed.1).or_else(|| channel.spill_error());
-        let bytes_total = page_bytes_total.unwrap_or_else(|| channel.total_bytes());
-        let readable_bytes = page_readable
-            .or(probed.0)
-            .unwrap_or_else(|| channel.readable_bytes());
+        let (bytes_total, readable_bytes, stream_error, log_truncated) = stats;
         let missing_bytes = !running && readable_bytes < bytes_total;
-        let stream_truncated = missing_bytes
-            || page_log_truncated
-            || channel.log_truncated()
-            || stream_error.is_some();
+        let stream_truncated = missing_bytes || log_truncated || stream_error.is_some();
 
         result.insert(format!("{stream_name}_bytes"), json!(bytes_total));
         result.insert(
@@ -613,21 +648,28 @@ pub(crate) mod test_support {
         merge_stderr: bool,
         spill_dir: Option<PathBuf>,
     ) -> std::sync::Arc<crate::exec::ProcessHandle> {
-        let cwd = std::env::temp_dir();
         let spec = crate::win32::SpawnSpec {
             executable,
             args,
-            cwd: cwd.clone(),
+            cwd: std::env::temp_dir(),
             env: Vec::new(),
             has_stdin: false,
             merge_stderr,
             use_job: true,
         };
         let spawned = crate::win32::spawn_process(&spec).expect("spawn test process");
+        wrap_test_handle(spawned, merge_stderr, spill_dir)
+    }
+
+    pub(crate) fn wrap_test_handle(
+        spawned: crate::win32::SpawnedProcess,
+        merge_stderr: bool,
+        spill_dir: Option<PathBuf>,
+    ) -> std::sync::Arc<crate::exec::ProcessHandle> {
         crate::exec::ProcessHandle::from_spawned(crate::exec::ProcessHandleArgs {
             spawned,
             runtime: crate::exec::Runtime::Bash,
-            cwd,
+            cwd: std::env::temp_dir(),
             merge_stderr,
             stdout_encoding: crate::output::StreamEncoding::Auto,
             stderr_encoding: crate::output::StreamEncoding::Auto,

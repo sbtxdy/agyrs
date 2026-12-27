@@ -230,9 +230,9 @@ fn sync_read_hint_with_cursor(payload: &mut Map<String, Value>, metadata: &Map<S
         return;
     }
     let Some(cursor) = metadata.get("cursor").and_then(Value::as_object) else {
-        if metadata.get("complete") == Some(&Value::Bool(true)) {
-            payload.shift_remove("read_hint");
-        }
+        // An interrupted capture may be incomplete with no more retained bytes.
+        // Replaying a preview hint would just return the same bytes again.
+        payload.shift_remove("read_hint");
         return;
     };
     let (Some(tool), Some(arguments)) = (
@@ -246,4 +246,82 @@ fn sync_read_hint_with_cursor(payload: &mut Map<String, Value>, metadata: &Map<S
         serde_json::to_string(arguments).unwrap_or_else(|_| "{}".to_string())
     );
     payload.insert("read_hint".to_string(), Value::String(hint));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        ReadJobRequest, ReadPreparedOptions, prepare_read, read_prepared_job_with_wire,
+        tests::finished_log,
+    };
+    use crate::jobs::service::{ReadOptions, test_support::test_registry};
+    use crate::output::{OutputChannel, StreamEncoding};
+    use crate::shared::present::ShellWireBudget;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn noncompact_filtered_wire_pages_stay_forward_from_the_first_hit() {
+        let registry = test_registry();
+        let stdout = OutputChannel::new(StreamEncoding::Auto, true);
+        let mut expected = String::new();
+        for index in 0..80 {
+            let line = format!("ERROR {index:03}: {}\n", "x".repeat(64));
+            stdout.push(b"ignore\n");
+            stdout.push(line.as_bytes());
+            expected.push_str(&line);
+        }
+        stdout.finish();
+        let log = registry.register_log(finished_log(
+            "forward-wire",
+            stdout,
+            OutputChannel::new(StreamEncoding::Auto, true),
+            1,
+        ));
+        // With only a stderr offset, stdout must still start at its first match.
+        for stderr_offset_bytes in [None, Some(0)] {
+            let mut req = ReadJobRequest {
+                stderr_offset_bytes,
+                log_id: Some(log.log_id.clone()),
+                compact: Some(false),
+                options: ReadOptions {
+                    filter_regex: Some("ERROR".to_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let wire = ShellWireBudget::new(2048, false, false);
+            let mut actual = String::new();
+            loop {
+                let page = read_prepared_job_with_wire(
+                    &req,
+                    &registry,
+                    prepare_read(&req, &registry).unwrap(),
+                    CancellationToken::new(),
+                    ReadPreparedOptions {
+                        heartbeat: None,
+                        compact_screen_budget: None,
+                        compactor: None,
+                        wire_budget: Some(wire),
+                    },
+                )
+                .await;
+                assert!(wire.fits(&page, false), "{page}");
+                actual.push_str(page["stdout"].as_str().unwrap());
+                assert!(expected.starts_with(&actual), "{page}");
+                if page["complete"] == true {
+                    assert!(page["cursor"].is_null());
+                    break;
+                }
+                let args = &page["cursor"]["arguments"];
+                assert_eq!(args["options"]["filter_regex"], "ERROR", "{page}");
+                let previous = req.offset_bytes.unwrap_or(0);
+                req = serde_json::from_value(args.clone()).unwrap();
+                assert!(
+                    req.offset_bytes.is_some_and(|next| next > previous),
+                    "{page}"
+                );
+            }
+            assert_eq!(actual, expected);
+        }
+    }
 }

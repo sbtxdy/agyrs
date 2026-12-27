@@ -1,6 +1,10 @@
 //! Thread-safe live output channel retaining a 512 KiB in-memory head, a circular
 //! tail ring, and an optional capped disk spill file with async change notification.
 
+mod read_state;
+
+pub(super) use read_state::ChannelReadState;
+
 use crate::output::ansi::has_ansi_start_bytes;
 use crate::output::encoding::StreamEncoding;
 use crate::output::spill::{SpillReader, SpillSink, spill_root_dir};
@@ -423,12 +427,7 @@ impl OutputChannel {
     }
 
     pub fn readable_bytes(&self) -> u64 {
-        let inner = self.lock();
-        let mem = inner.memory.len() as u64;
-        if inner.spill_read_error.is_some() || inner.spill_write_error.is_some() {
-            return mem;
-        }
-        mem.max(inner.spill_bytes_written)
+        self.lock().readable_bytes()
     }
 
     pub fn is_finished(&self) -> bool {
@@ -467,19 +466,7 @@ impl OutputChannel {
 
     pub fn log_truncated(&self) -> bool {
         let inner = self.lock();
-        if (inner.finished && !inner.reached_eof)
-            || inner.spill_read_error.is_some()
-            || inner.spill_write_error.is_some()
-        {
-            return true;
-        }
-        if inner.spill_path.is_some() || inner.spill_bytes_written > 0 {
-            inner.spill_truncated
-        } else if inner.spill_opening {
-            false
-        } else {
-            inner.head_truncated
-        }
+        inner.capture_truncated() || inner.spill_read_error.is_some()
     }
 
     pub fn spill_path(&self) -> Option<PathBuf> {
@@ -491,15 +478,7 @@ impl OutputChannel {
     }
 
     pub fn spill_error(&self) -> Option<String> {
-        let inner = self.lock();
-        let write_err = inner.spill_write_error.as_deref();
-        let read_err = inner.spill_read_error.as_deref();
-        match (write_err, read_err) {
-            (Some(w), Some(r)) if w != r => Some(format!("{w}; {r}")),
-            (Some(w), _) => Some(w.to_string()),
-            (None, Some(r)) => Some(r.to_string()),
-            (None, None) => None,
-        }
+        self.lock().spill_error()
     }
 
     pub fn last_output_at(&self) -> Option<Instant> {
@@ -761,6 +740,39 @@ mod tests {
     }
 
     #[test]
+    fn line_reader_uses_verified_spill_length_when_the_first_write_is_publishing() {
+        use crate::output::{LineSelectParams, select_log_lines};
+        let dir = std::env::temp_dir().join(format!("agyrs-ch-publish-{}", Uuid::new_v4()));
+        for cap in [8, 32] {
+            let channel = OutputChannel::with_config(ChannelConfig {
+                memory_cap: 4,
+                spill_cap: cap,
+                spill_dir: Some(dir.clone()),
+                ..Default::default()
+            });
+            channel.push(b"one\ntwo\nend\n");
+            // Recreate the narrow interval after the sink writes and before publication.
+            // Opening the reader publishes the real sink metadata under the spill lock.
+            {
+                let mut inner = channel.lock();
+                inner.spill_path = None;
+                inner.spill_opening = true;
+                inner.spill_bytes_written = 0;
+                inner.spill_truncated = false;
+            }
+            assert!(!channel.log_truncated());
+            assert_eq!(channel.read_stats(false), (12, 4, None, false));
+            let page = select_log_lines(&channel, &LineSelectParams::default());
+            channel.finish();
+            channel.remove_spill_file();
+            fs::remove_dir(&dir).unwrap();
+            assert_eq!(page.readable_bytes, cap.min(12));
+            assert_eq!(page.log_truncated, cap < 12);
+            assert_eq!(page.selection_truncated, cap < 12);
+        }
+    }
+
+    #[test]
     fn empty_push_does_not_update_last_output_or_sequence() {
         let ch = OutputChannel::new(StreamEncoding::Auto, true);
         assert!(ch.last_output_at().is_none());
@@ -840,7 +852,16 @@ mod tests {
 
         // Close writer, remove spill file externally, and verify RawReader reports an error.
         ch.finish();
+        ch.record_spill_read_error("transient error".into());
+        assert_eq!(ch.read_stats(true), (26, 26, None, false));
         fs::remove_file(&spill_path).unwrap();
+        assert_eq!(ch.read_stats(false), (26, 26, None, false));
+        let (total, readable, error, truncated) = ch.read_stats(true);
+        assert_eq!((total, readable, truncated), (26, 16, true));
+        assert!(error.is_some_and(|e| e.contains("spill log disappeared")));
+        let page = crate::output::select_log_lines(&ch, &Default::default());
+        assert!(page.log_truncated && page.selection_truncated);
+        assert!(page.spill_error.is_some());
         let failed_reader = crate::output::line_scan::RawReader::new(&ch);
         assert!(
             failed_reader

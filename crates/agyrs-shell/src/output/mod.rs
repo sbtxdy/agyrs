@@ -35,8 +35,8 @@ pub(crate) use encoding::{StreamEncoding, decode_bytes, legacy_fallback_encoding
 pub(crate) use git_bash_path::{failure_detail, git_bash_path_hint};
 pub(crate) use line_scan::{RawReader, strip_line_ending};
 pub(crate) use log_lines::{
-    LineSelectParams, TailSelectionSnapshot, compile_log_pattern, select_log_lines,
-    select_log_lines_from, select_log_lines_with_snapshot,
+    LineSelectParams, LineSelectResult, TailSelectionSnapshot, compile_log_pattern,
+    select_log_lines, select_log_lines_from, select_log_lines_with_snapshot,
 };
 pub(crate) use read_hint::{
     ReadHintArgs, ReadHintHandle, build_read_hint, screen_page_bytes_for_budget_with_encoding,

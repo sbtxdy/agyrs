@@ -651,7 +651,10 @@ impl<'a> SelectionState<'a> {
                         self.clipped = true;
                         self.match_starts.pop_front();
                         if let Some(&keep_from) = self.match_starts.front() {
-                            while self.retained.front().is_some_and(|r| r.start < keep_from) {
+                            // The oldest hit can overlap the next hit's leading context.
+                            while self.retained.front().is_some_and(|r| {
+                                r.start < keep_from || self.match_count > self.max_matches
+                            }) {
                                 self.discard_first();
                             }
                         }

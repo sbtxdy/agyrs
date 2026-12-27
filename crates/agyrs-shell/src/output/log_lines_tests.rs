@@ -32,6 +32,9 @@ fn concurrent_finish_keeps_utf16_lines_and_cursors_intact() {
             });
             let last = read_forward(&channel, first.next_offset);
             assert!(!first.selection_truncated && !last.selection_truncated);
+            assert_eq!(first.readable_bytes, first.total_bytes);
+            assert!(first.total_bytes == split as u64 || first.total_bytes == bytes.len() as u64);
+            assert_eq!(last.readable_bytes, bytes.len() as u64);
             assert_eq!(last.next_offset, bytes.len() as u64);
             assert_eq!(first.text + &last.text, body, "split at {split}");
         }
@@ -244,6 +247,8 @@ fn filters_multi_chunk_spilled_log_preserving_alignment_and_ansi() {
     assert_eq!(res.text, "pre-hit-open\nNEEDLE-FINAL\n");
 
     // 2. Starting mid-line on a non-matching line still aligns `offset` cleanly.
+    // A successful reopen also clears any prior transient spill read error.
+    ch.record_spill_read_error("transient read error".into());
     let mid = select_log_lines(
         &ch,
         &LineSelectParams {
@@ -255,6 +260,8 @@ fn filters_multi_chunk_spilled_log_preserving_alignment_and_ansi() {
     );
     assert_eq!(mid.offset, 3);
     assert_eq!(mid.text, "NEEDLE-FINAL\n");
+    assert!(mid.spill_error.is_none());
+    assert!(!mid.log_truncated && !mid.selection_truncated);
 
     drop(ch);
     let _ = std::fs::remove_dir_all(&dir);
@@ -339,6 +346,39 @@ fn max_matches_with_context_never_leaks_over_quota_match_into_trailing_context()
             !page2.selection_truncated,
             "{name}: page2 must reach EOF cleanly"
         );
+    }
+}
+
+#[test]
+fn tail_max_matches_excludes_older_hits_from_leading_context() {
+    for (log, context_lines, max_matches, expected) in [
+        ("ERR1\nERR2\nafter\n", 1, 1, "ERR2\nafter\n"),
+        (
+            "ERR1\nmid\nERR2\nERR3\nafter\n",
+            2,
+            2,
+            "mid\nERR2\nERR3\nafter\n",
+        ),
+        ("ERR1\nold\npre\nERR2\nafter\n", 1, 1, "pre\nERR2\nafter\n"),
+    ] {
+        let ch = channel_with(log.as_bytes());
+        for (tail_lines, tail_bytes) in [(Some(log.lines().count()), None), (None, Some(128))] {
+            let params = LineSelectParams {
+                filter_regex: Some(compile_log_pattern("ERR", false).unwrap()),
+                tail_lines,
+                tail_bytes,
+                context_lines,
+                max_matches,
+                ..Default::default()
+            };
+            let (tail, snapshot) = select_log_lines_with_snapshot(&ch, &params);
+            assert_eq!(tail.match_count, max_matches, "{tail:?}");
+            assert_eq!(tail.text, expected);
+            assert_eq!(tail.offset, (log.len() - expected.len()) as u64);
+            assert_eq!(tail.next_offset, log.len() as u64);
+            assert!(tail.selection_truncated);
+            assert_eq!(snapshot.unwrap().render_for_tail_bytes(64), tail);
+        }
     }
 }
 

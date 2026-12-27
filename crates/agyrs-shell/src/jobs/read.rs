@@ -321,7 +321,8 @@ pub async fn read_prepared_job_with_wire(
                 req,
                 &prepared,
                 &mut body,
-                compact_screen_budget.is_some() || wire_budget.is_some(),
+                compact_screen_budget,
+                wire_budget,
             );
         }
         attach_job_read_hint(target, req, &prepared, &mut body, raw_budget, wire_budget);
@@ -397,33 +398,37 @@ fn forward_log_pages(
             clipped_line_start: None,
         })
     };
-    Some(SelectedPages {
-        stdout: read(
-            stdout,
-            opts.offset_bytes.filter(|_| streams.includes_stdout()),
-            request.visible_offset_bytes,
-        ),
-        stderr: read(
-            stderr,
-            opts.stderr_offset_bytes
-                .filter(|_| streams.includes_stderr()),
-            request.stderr_visible_offset_bytes,
-        ),
-    })
+    let mut pages = target.begin_selection(streams);
+    pages.stdout = read(
+        stdout,
+        opts.offset_bytes.filter(|_| streams.includes_stdout()),
+        request.visible_offset_bytes,
+    );
+    pages.stderr = read(
+        stderr,
+        opts.stderr_offset_bytes
+            .filter(|_| streams.includes_stderr()),
+        request.stderr_visible_offset_bytes,
+    );
+    Some(pages)
 }
 
 fn populate_raw_window(
     req: &ReadJobRequest,
     prepared: &PreparedRead,
     body: &mut ReadBody,
-    fit_to_budget: bool,
+    compact_screen_budget: Option<usize>,
+    wire_budget: Option<ShellWireBudget>,
 ) {
     let target = &prepared.target;
     let eff_offset = body.render_opts.offset_bytes;
     let eff_stderr_offset = body.render_opts.stderr_offset_bytes;
-    let capture_snapshot = fit_to_budget
+    // The final wire limit applies even with compact:false. Keep the original
+    // selection so a smaller fit cannot turn a forward filter into a tail read.
+    let can_refit =
+        wire_budget.is_some() || (compact_screen_budget.is_some() && req.compact != Some(false));
+    let capture_snapshot = can_refit
         && !body.render_opts.summary
-        && req.compact != Some(false)
         && eff_offset.is_none()
         && eff_stderr_offset.is_none();
     let (pages, pages_snapshot) = if body.render_opts.summary {
@@ -487,6 +492,16 @@ async fn read_target_body(
         if req.stream != Some(StreamSelection::Stdout) && !target.merge_stderr() {
             eff_stderr_offset.get_or_insert_with(|| stderr.readable_bytes());
         }
+    } else if req.has_offsets()
+        && prepared.filter_pattern.is_some()
+        && req.options.tail_bytes.is_none()
+        && req.stream.unwrap_or_default() == StreamSelection::Both
+        && !target.merge_stderr()
+    {
+        // A caller may page just one stream. Pin the other stream's forward
+        // start before a byte limit is added by the screen or wire fitter.
+        eff_offset.get_or_insert(0);
+        eff_stderr_offset.get_or_insert(0);
     }
 
     let paging = req.is_paging();
@@ -606,12 +621,7 @@ async fn read_target_body(
         }
         body.payload = Value::Object(map);
     } else {
-        populate_raw_window(
-            req,
-            prepared,
-            &mut body,
-            compact_screen_budget.is_some() || wire_budget.is_some(),
-        );
+        populate_raw_window(req, prepared, &mut body, compact_screen_budget, wire_budget);
     }
     body
 }

@@ -270,6 +270,37 @@ async fn interrupted_drain_preserves_bytes_and_reports_incomplete_capture() {
     assert_eq!(result["stdout_log_truncated"], true);
     assert_eq!(result["complete"], false, "{result}");
     assert!(result["cursor"].is_null());
+
+    // A smaller preview budget can suggest a retry at zero. The wire page already
+    // contains every retained byte, even though the interrupted log is incomplete.
+    let req = ReadJobRequest {
+        log_id: Some(log.log_id.clone()),
+        offset_bytes: Some(0),
+        stream: Some(StreamSelection::Stdout),
+        options: ReadOptions {
+            tail_bytes: Some(4096),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let prepared = prepare_read(&req, &registry).unwrap();
+    let mut body =
+        read_target_body(&req, &prepared, CancellationToken::new(), None, false, None).await;
+    let wire = Some(ShellWireBudget::new(4096, false, true));
+    attach_job_read_hint(
+        &prepared.target,
+        &req,
+        &prepared,
+        &mut body,
+        Some(128),
+        wire,
+    );
+    assert!(body.payload["read_hint"].is_string());
+    let page = wire_fit::finish_read(&req, &prepared, body, wire, true);
+    assert_eq!(page["stdout"], "retained prefix");
+    assert_eq!(page["complete"], false);
+    assert!(page["cursor"].is_null());
+    assert!(page.get("read_hint").is_none(), "{page}");
 }
 
 #[tokio::test]
@@ -688,6 +719,313 @@ async fn utf16le_stream_read_hint_uses_reasonable_page_size_and_reconstructs_los
     }
 
     assert_eq!(reconstructed, expected);
+}
+
+async fn gated_output_job(
+    registry: &JobRegistry,
+    first: &str,
+) -> (Arc<crate::jobs::registry::JobRecord>, std::fs::File) {
+    use crate::jobs::registry::{JobMode, JobRegistration};
+    use crate::jobs::service::test_support::{system_exe, wrap_test_handle};
+    use crate::win32::{SpawnSpec, spawn_cmd_command};
+    let cwd = std::env::temp_dir();
+    let command = format!("echo {first}&set /p line=&echo FINAL&echo FINAL_ERR>&2");
+    let mut spawned = spawn_cmd_command(
+        &SpawnSpec {
+            executable: system_exe("cmd.exe"),
+            args: Vec::new(),
+            cwd: cwd.clone(),
+            env: Vec::new(),
+            has_stdin: true,
+            merge_stderr: false,
+            use_job: true,
+        },
+        &command,
+    )
+    .unwrap();
+    // Hold the child at set /p until selection is done, before rendering the response.
+    let gate = spawned.stdin.take().unwrap();
+    let handle = wrap_test_handle(spawned, false, None);
+    let job = registry
+        .register_job(JobRegistration {
+            mode: JobMode::Background,
+            audit_id: None,
+            runtime: Runtime::Bash,
+            command,
+            cwd: cwd.display().to_string(),
+            handle,
+            requested_timeout_ms: 0,
+            queued_ms: 0,
+            warnings: Vec::new(),
+            spawn_error: None,
+        })
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let last_byte = first.len() as u64 + 1;
+    assert_eq!(
+        wait_for_new_output(&job, Some(last_byte), None, 5_000, &cancel).await,
+        "output"
+    );
+    (job, gate)
+}
+
+async fn release_output_job(job: &crate::jobs::registry::JobRecord, mut gate: std::fs::File) {
+    use std::io::Write;
+    use std::time::Duration;
+
+    assert!(job.is_running());
+    gate.write_all(b"go\r\n").unwrap();
+    drop(gate);
+    tokio::time::timeout(Duration::from_secs(5), job.wait_finished())
+        .await
+        .unwrap();
+    assert_eq!(job.exit_code(), Some(0));
+}
+
+#[tokio::test]
+async fn compact_filter_keeps_empty_stderr_if_job_exits_before_fitting() {
+    let registry = test_registry();
+    let first = "progress".repeat(384);
+    let (job, gate) = gated_output_job(&registry, &first).await;
+    let req = ReadJobRequest {
+        job_id: Some(job.job_id.clone()),
+        compact: Some(true),
+        options: ReadOptions {
+            filter_regex: Some("progress|FINAL".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let prepared = prepare_read(&req, &registry).unwrap();
+    let cancel = CancellationToken::new();
+    let budget = Some(2048);
+    let mut body = read_target_body(&req, &prepared, cancel.clone(), budget, false, None).await;
+    assert!(compact_wire_len(&body.payload, true) > 2048);
+    assert_eq!(body.payload["stderr_readable_bytes"], 0);
+    release_output_job(&job, gate).await;
+
+    attach_job_read_hint(&prepared.target, &req, &prepared, &mut body, budget, None);
+    assert!(body.resume.page_bytes.is_some());
+    let mut page = wire_fit::finish_read(&req, &prepared, body, None, true);
+    assert_eq!(
+        page["cursor"]["arguments"]["stderr_offset_bytes"], 0,
+        "{page}"
+    );
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    for _ in 0..16 {
+        stdout.push_str(page["stdout"].as_str().unwrap_or(""));
+        stderr.push_str(page["stderr"].as_str().unwrap_or(""));
+        if page["complete"] == true {
+            break;
+        }
+        let next = serde_json::from_value(page["cursor"]["arguments"].clone()).unwrap();
+        page = read_job(&next, &registry, cancel.clone(), None, budget)
+            .await
+            .unwrap();
+    }
+    assert_eq!(page["complete"], true, "{page}");
+    assert_eq!(stdout, format!("{first}\r\nFINAL\r\n"));
+    assert_eq!(stderr, "FINAL_ERR\r\n");
+}
+
+#[tokio::test]
+async fn raw_window_keeps_its_capture_state_while_a_drain_is_interrupted() {
+    let registry = test_registry();
+    let (job, gate) = gated_output_job(&registry, "first").await;
+    let target = ReadTarget::Job(std::sync::Arc::clone(&job));
+    let stdout = job.handle.stdout();
+    stdout.push(&b"pending\r".repeat(4096));
+    let opts = PayloadRenderOptions {
+        stream: Some(StreamSelection::Stdout),
+        offset_bytes: Some(0),
+        tail_bytes: Some(64 * 1024),
+        ..Default::default()
+    };
+    let barrier = std::sync::Barrier::new(2);
+    let page = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            for _ in 0..4096 {
+                stdout.push(b"x");
+            }
+            stdout.finish_interrupted();
+        });
+        barrier.wait();
+        build_target_payload(&target, &opts, None)
+    });
+    release_output_job(&job, gate).await;
+    assert_eq!(page["next_offset"], page["stdout_bytes"]);
+    if page["stdout_bytes"].as_u64().unwrap() < stdout.total_bytes() {
+        assert_eq!(page["stdout_log_truncated"], false);
+    }
+}
+
+#[tokio::test]
+async fn single_stream_pages_keep_unselected_stats_until_the_next_read() {
+    let registry = test_registry();
+    let (job, gate) = gated_output_job(&registry, "first").await;
+    let req = ReadJobRequest {
+        job_id: Some(job.job_id.clone()),
+        stream: Some(StreamSelection::Stdout),
+        options: ReadOptions {
+            filter_regex: Some("first".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let prepared = prepare_read(&req, &registry).unwrap();
+    let target = &prepared.target;
+    let (pages, snapshot) = select_pages_with_snapshot(
+        target,
+        &req,
+        prepared.filter_pattern.as_ref(),
+        (None, None),
+        None,
+        true,
+        true,
+    );
+    let opts = PayloadRenderOptions {
+        stream: req.stream,
+        offset_bytes: Some(0),
+        ..Default::default()
+    };
+    let forward = forward_log_pages(target, &opts, &ReadOptions::default()).unwrap();
+    job.handle.stderr().push(b"late");
+    job.handle.stderr().finish_interrupted();
+    job.handle
+        .stderr()
+        .record_spill_read_error("late error".into());
+    release_output_job(&job, gate).await;
+    for selected in [pages.unwrap(), snapshot.unwrap().render(64), forward] {
+        let page = build_target_payload(target, &opts, Some(&selected));
+        assert_eq!(page["status"], "running");
+        assert_eq!(page["stderr_bytes"], 0);
+        assert_eq!(page["stderr_readable_bytes"], 0);
+        assert_eq!(page["stderr_log_truncated"], false);
+        assert_eq!(page["log_truncated"], false);
+        assert!(!page.contains_key("spill_error"));
+    }
+    let live = build_target_payload(target, &opts, None);
+    assert_eq!(live["stderr_bytes"], 4);
+    assert_eq!(live["log_truncated"], true);
+    assert_eq!(live["spill_error"]["stderr"], "late error");
+}
+
+#[tokio::test]
+async fn filtered_snapshot_keeps_its_stats_when_a_later_drain_is_interrupted() {
+    let registry = test_registry();
+    let (job, gate) = gated_output_job(&registry, "first").await;
+    let req = ReadJobRequest {
+        job_id: Some(job.job_id.clone()),
+        options: ReadOptions {
+            filter_regex: Some("first".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let prepared = prepare_read(&req, &registry).unwrap();
+    let cancel = CancellationToken::new();
+    let body = read_target_body(&req, &prepared, cancel.clone(), Some(1024), false, None).await;
+    assert_eq!(body.payload["stdout_log_truncated"], false);
+    job.handle.stdout().finish_interrupted();
+    release_output_job(&job, gate).await;
+
+    let pages = body.pages_snapshot.unwrap().render(64);
+    let retry = build_target_payload(&prepared.target, &body.render_opts, Some(&pages));
+    assert_eq!(retry["stdout_log_truncated"], false);
+    assert_eq!(retry["stderr_readable_bytes"], 0);
+    assert_eq!(retry["status"], "running");
+    let current = read_job(&req, &registry, cancel, None, None).await.unwrap();
+    assert_eq!(current["stdout_log_truncated"], true);
+    assert_eq!(current["status"], "exited");
+
+    // Summary reads ignore old pages, including their lack of an error.
+    job.handle
+        .stdout()
+        .record_spill_read_error("late spill error".into());
+    let summary = PayloadRenderOptions {
+        summary: true,
+        ..body.render_opts
+    };
+    let live = build_target_payload(&prepared.target, &summary, Some(&pages));
+    assert_eq!(live["status"], "exited");
+    assert_eq!(live["stdout_log_truncated"], true);
+    assert_eq!(live["spill_error"]["stdout"], "late spill error");
+}
+
+#[tokio::test]
+async fn pages_selected_before_job_exit_keep_a_cursor_to_final_output() {
+    let registry = test_registry();
+    let (job, gate) = gated_output_job(&registry, "first").await;
+    let cancel = CancellationToken::new();
+    let filtered = ReadJobRequest {
+        job_id: Some(job.job_id.clone()),
+        options: ReadOptions {
+            filter_regex: Some("^FINAL".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let wait = ReadJobRequest {
+        job_id: Some(job.job_id.clone()),
+        wait_for_output: true,
+        offset_bytes: Some(0),
+        stderr_offset_bytes: Some(0),
+        ..Default::default()
+    };
+    let prepared = prepare_read(&filtered, &registry).unwrap();
+    let (pages, snapshot) = select_pages_with_snapshot(
+        &prepared.target,
+        &filtered,
+        prepared.filter_pattern.as_ref(),
+        (None, None),
+        None,
+        true,
+        true,
+    );
+    let opts = |req: &ReadJobRequest| PayloadRenderOptions {
+        offset_bytes: req.offset_bytes,
+        stderr_offset_bytes: req.stderr_offset_bytes,
+        ..Default::default()
+    };
+    let forward = forward_log_pages(&prepared.target, &opts(&wait), &wait.options).unwrap();
+    assert_eq!(forward.stdout.as_ref().unwrap().text, "first\r\n");
+    release_output_job(&job, gate).await;
+
+    for (case, req, page) in [
+        ("filtered", &filtered, pages.unwrap()),
+        ("compact", &filtered, snapshot.unwrap().render(512)),
+        ("wait", &wait, forward),
+    ] {
+        let prepared = prepare_read(req, &registry).unwrap();
+        let render_opts = opts(req);
+        let body = ReadBody {
+            payload: Value::Object(build_target_payload(
+                &prepared.target,
+                &render_opts,
+                Some(&page),
+            )),
+            resume: ReadResume::from_pages(Some(&page)),
+            render_opts,
+            observation: Map::new(),
+            pages_snapshot: None,
+            page_tail_bytes: None,
+            replay_page_bytes: None,
+            raw_window_skipped: false,
+        };
+        let response = wire_fit::finish_read(req, &prepared, body, None, true);
+        assert_eq!(response["complete"], false, "{case}: {response}");
+        assert_eq!(response["status"], "running", "{case}: {response}");
+        let next: ReadJobRequest =
+            serde_json::from_value(response["cursor"]["arguments"].clone()).unwrap();
+        let replay = read_job(&next, &registry, cancel.clone(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(replay["stdout"], "FINAL\r\n", "{case}: {replay}");
+        assert_eq!(replay["stderr"], "FINAL_ERR\r\n", "{case}: {replay}");
+        assert_eq!(replay["complete"], true, "{case}: {replay}");
+        assert_eq!(replay["status"], "exited", "{case}: {replay}");
+    }
 }
 
 #[tokio::test]

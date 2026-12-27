@@ -241,13 +241,21 @@ fn select_log_lines_inner(
         usize::MAX
     };
 
-    let (finished, total_bytes) = channel.finish_and_total_bytes();
-    let encoding = channel.read_encoding(params.encoding);
+    let state = channel.read_state(params.encoding);
+    let (finished, total_bytes) = (state.finished, state.total_bytes);
+    let encoding = state.encoding;
     let wide = encoding.is_utf16();
     let unit = encoding.unit_bytes();
     let mut reader = RawReader::new(channel);
     let end = reader.readable().min(total_bytes);
     let is_eof = finished && end == total_bytes;
+    // A spill reader flushes and verifies its length before returning. Only this
+    // verified boundary can expose a cap reached while the first spill was opening.
+    let truncated = |reader: &RawReader<'_>| {
+        state.capture_truncated
+            || reader.error().is_some()
+            || ((finished || reader.has_spill()) && reader.readable() < total_bytes)
+    };
 
     let start = match params.tail_lines {
         Some(n) => find_tail_lines_start(&mut reader, end, n, encoding, 0),
@@ -277,7 +285,10 @@ fn select_log_lines_inner(
                 selection_truncated: true,
                 long_lines_skipped: 0,
                 clipped_line_start: None,
-                spill_error: channel.spill_error(),
+                total_bytes,
+                readable_bytes: end.min(reader.readable()),
+                log_truncated: truncated(&reader),
+                spill_error: reader.into_error(),
             };
             let snap = capture_snapshot.then(|| {
                 TailSelectionSnapshot::new(
@@ -290,7 +301,6 @@ fn select_log_lines_inner(
                         from_end,
                         has_filter,
                         strip_ansi: params.strip_ansi,
-                        total_bytes,
                     },
                 )
             });
@@ -459,7 +469,7 @@ fn select_log_lines_inner(
         sel.limited_match_start
             .map_or(line_start, |lim| sel.last_end.unwrap_or(0).max(lim))
     });
-    let missing_bytes = finished && reader.readable() < total_bytes;
+    let log_truncated = truncated(&reader);
     let clipped_line_start = sel
         .retained
         .front()
@@ -470,11 +480,7 @@ fn select_log_lines_inner(
         0
     };
     let mut text: String = sel.output.into_iter().collect();
-    let mut selection_truncated = sel.clipped
-        || missing_bytes
-        || channel.log_truncated()
-        || long_lines_skipped > 0
-        || reader.error().is_some();
+    let mut selection_truncated = sel.clipped || log_truncated || long_lines_skipped > 0;
     if params.strip_ansi
         && let Some(report) = detect_binary_decoded_text(&text)
     {
@@ -495,6 +501,9 @@ fn select_log_lines_inner(
         selection_truncated,
         long_lines_skipped,
         clipped_line_start,
+        total_bytes,
+        readable_bytes: end.min(reader.readable()),
+        log_truncated,
         spill_error: reader.into_error(),
     };
     let snapshot = capture_snapshot.then(|| {
@@ -515,7 +524,6 @@ fn select_log_lines_inner(
                 from_end,
                 has_filter,
                 strip_ansi: params.strip_ansi,
-                total_bytes,
             },
         )
     });
