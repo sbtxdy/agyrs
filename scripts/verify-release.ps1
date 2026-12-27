@@ -4,7 +4,7 @@
 .DESCRIPTION
     Use -ListScripts to get the script filenames for packaging. With -PackageDir, check
     the extracted installer files, exact scripts directory contents, PE FileVersionInfo,
-    the x64 PE machine type and --build-info target,
+    PE DependentLoadFlags, the x64 PE machine type and --build-info target,
     embedded RT_MANIFEST XML (longPathAware, asInvoker, version),
     optional SHA256SUMS.txt formatting and digests, and sandboxed CLI/MCP black-box execution.
 #>
@@ -33,6 +33,7 @@ $ErrorActionPreference = "Stop"
 $releaseScripts = @(
     "sync-plugin.ps1"
     "sync-codex.ps1"
+    "sync-transaction.ps1"
     "build-snapshot.ps1"
     "test-guards.ps1"
     "verify-install.mjs"
@@ -64,13 +65,14 @@ function Read-PeUInt32 {
 function Convert-RvaToFileOffset {
     param(
         [object[]]$Sections,
-        [int64]$Rva
+        [int64]$Rva,
+        [int]$ByteCount = 1
     )
     foreach ($sec in $Sections) {
         $span = [Math]::Max($sec.VirtualSize, $sec.RawSize)
         if ($Rva -ge $sec.VirtualAddress -and $Rva -lt ($sec.VirtualAddress + $span)) {
             $delta = $Rva - $sec.VirtualAddress
-            if ($delta -ge $sec.RawSize) {
+            if ($delta + $ByteCount -gt $sec.RawSize) {
                 throw ("RVA 0x{0:X} exceeds raw section size" -f $Rva)
             }
             return [int]($sec.RawPtr + $delta)
@@ -130,9 +132,11 @@ function Get-EmbeddedManifestXml {
     if ($magic -eq 0x020B) {
         $numDirsOff = $optOff + 108
         $dataDirOff = $optOff + 112
+        $flagsOffset = 78 # IMAGE_LOAD_CONFIG_DIRECTORY64.DependentLoadFlags
     } elseif ($magic -eq 0x010B) {
         $numDirsOff = $optOff + 92
         $dataDirOff = $optOff + 96
+        $flagsOffset = 54 # IMAGE_LOAD_CONFIG_DIRECTORY32.DependentLoadFlags
     } else {
         throw ("Unsupported PE optional header magic: 0x{0:X}" -f $magic)
     }
@@ -157,6 +161,26 @@ function Get-EmbeddedManifestXml {
             RawSize = Read-PeUInt32 -Bytes $bytes -Offset ($base + 16)
             RawPtr = Read-PeUInt32 -Bytes $bytes -Offset ($base + 20)
         })
+    }
+
+    # IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG is directory 10. Check both sizes before reading the WORD.
+    $loadEntry = $dataDirOff + 10 * 8
+    if ($numDirs -le 10 -or $loadEntry + 8 -gt $secTableOff) {
+        throw "PE binary lacks load configuration directory entry: $ExePath"
+    }
+    $loadRva = Read-PeUInt32 -Bytes $bytes -Offset $loadEntry
+    $loadSize = Read-PeUInt32 -Bytes $bytes -Offset ($loadEntry + 4)
+    $requiredSize = $flagsOffset + 2
+    if ($loadRva -eq 0 -or $loadSize -lt $requiredSize) {
+        throw "PE load configuration directory lacks DependentLoadFlags: $ExePath"
+    }
+    $loadBase = Convert-RvaToFileOffset -Sections $sections.ToArray() -Rva $loadRva -ByteCount $requiredSize
+    if ((Read-PeUInt32 -Bytes $bytes -Offset $loadBase) -lt $requiredSize) {
+        throw "PE load configuration structure lacks DependentLoadFlags: $ExePath"
+    }
+    $flags = Read-PeUInt16 -Bytes $bytes -Offset ($loadBase + $flagsOffset)
+    if ($flags -ne 0x800) {
+        throw ("PE DependentLoadFlags mismatch in {0}: got 0x{1:X}, expected 0x800" -f $ExePath, $flags)
     }
 
     $rsrcBase = Convert-RvaToFileOffset -Sections $sections.ToArray() -Rva $rsrcRva
@@ -221,6 +245,7 @@ function Invoke-SandboxedExe {
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
 
     $psi.Environment["LOCALAPPDATA"] = $LocalAppDataDir
+    $psi.Environment["AGYRS_PLUGIN_DATA"] = Join-Path $LocalAppDataDir "data"
     $psi.Environment["AGYRS_IPC_DIR"] = $IpcDir
     [void]$psi.Environment.Remove("AGYRS_IPC_ENDPOINT")
     [void]$psi.Environment.Remove("AGYRS_IPC_TOKEN")
@@ -340,7 +365,7 @@ if ($fvi.FileMajorPart -ne $maj -or $fvi.FileMinorPart -ne $min -or $fvi.FileBui
     throw "PE numeric file version mismatch: got '$($fvi.FileMajorPart).$($fvi.FileMinorPart).$($fvi.FileBuildPart)', expected '$maj.$min.$pat'"
 }
 
-# 2. Verify embedded PE RT_MANIFEST XML
+# 2. Verify PE load flags and embedded RT_MANIFEST XML
 $manifestXml = Get-EmbeddedManifestXml -ExePath $exePath -ExpectedTarget $ExpectedTarget
 if ($manifestXml -notmatch '<longPathAware\b[^>]*>true</longPathAware>') {
     throw "Embedded RT_MANIFEST missing <longPathAware ...>true</longPathAware>"
@@ -433,15 +458,28 @@ try {
         throw "agyrs --build-info target mismatch: got '$($biJson.target)', expected '$ExpectedTarget'"
     }
 
+    $workspace = Join-Path $sandboxRoot "workspace"
+    [void](New-Item -ItemType Directory -Path $workspace)
+    [System.IO.File]::WriteAllText((Join-Path $workspace "probe.txt"), "agyrs release probe")
+    $readRequest = @{
+        jsonrpc = "2.0"
+        id = 3
+        method = "tools/call"
+        params = @{
+            name = "read_slices"
+            arguments = @{ cwd = $workspace; slices = @(@{ path = "probe.txt"; start_line = 1; end_line = 1 }) }
+        }
+    } | ConvertTo-Json -Compress -Depth 6
     $mcpWire = @(
         '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"verify-release","version":"1.0"}}}'
         '{"jsonrpc":"2.0","method":"notifications/initialized"}'
         '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+        $readRequest
     ) -join "`n"
     $mcpWire += "`n"
 
     $mcpRun = Invoke-SandboxedExe -ExePath $exePath -Arguments "mcp" `
-        -WorkingDir $sandboxRoot -LocalAppDataDir $localAppDataDir `
+        -WorkingDir $workspace -LocalAppDataDir $localAppDataDir `
         -IpcDir $ipcDir -StdinText $mcpWire
     if ($mcpRun.ExitCode -ne 0) {
         throw "agyrs mcp smoke test failed (exit $($mcpRun.ExitCode)): $($mcpRun.Stderr)"
@@ -476,6 +514,14 @@ try {
         if ($toolNames -cnotcontains $requiredTool) {
             throw "MCP tools/list missing required tool '$requiredTool' (got: $($toolNames -join ', '))"
         }
+    }
+
+    $readReply = $replies | Where-Object { $null -ne $_.PSObject.Properties["id"] -and $_.id -eq 3 } | Select-Object -First 1
+    # Hosts can return the text in content or structuredContent.
+    if ($null -eq $readReply -or $null -eq $readReply.PSObject.Properties["result"] -or $null -eq $readReply.result -or
+        ($readReply.result.PSObject.Properties["isError"] -and $readReply.result.isError) -or
+        ($readReply.result | ConvertTo-Json -Compress -Depth 6) -cnotmatch "agyrs release probe") {
+        throw "MCP read_slices failed to return the probe: $($readReply | ConvertTo-Json -Compress -Depth 6)"
     }
 
     $sumNote = if ($checkedSums -gt 0) { ", checksums=$checkedSums" } else { "" }

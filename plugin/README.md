@@ -65,6 +65,12 @@ Keep personal rules and skills outside the agyrs installation. By default, the A
 
 The installer preserves unrelated Antigravity MCP entries and custom hooks in the Antigravity installation and Codex marketplace. `-ForceTemplates` rebuilds the Antigravity registration and replaces hooks for the selected hosts. Codex generates its MCP registration from [codex/mcp.json](../codex/mcp.json) on each sync. Edit the source template to change fixed `env` values such as `AGYRS_SHELL_STRUCTURED_CONTENT`. Settings in `env_vars` can be supplied before starting Codex.
 
+### Recovering from a failed sync
+
+Each local installation commits separately. If a managed file update or local check fails, the installer restores the previous files in reverse order. It leaves later edits in place. If you see `Cannot restore`, close any program locking the affected file and compare it with the reported backup before retrying. Keep the backup until you have reconciled your changes. Power loss and forced termination can interrupt recovery.
+
+With `-HostTarget All`, Antigravity commits first. The Codex marketplace commits before CLI registration and cache installation. A CLI failure leaves the verified local package in place. Retry the failed host with `-HostTarget Codex` or `-HostTarget Antigravity`, reusing the same paths and options, then run `-Verify`. Running MCP processes keep their original engine. After they exit, a later successful sync can clean up retained images.
+
 ### Verify an existing installation
 
 `-Verify` checks the selected installations without updating them. From an extracted ZIP, it compares the installed engine with the bundled `agyrs.exe` unless you specify another file. Use `-BinaryPath <exe>` to reuse an existing engine for installation or require an exact SHA-256 match during verification. Relative binary paths resolve from the caller's directory.

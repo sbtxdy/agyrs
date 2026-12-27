@@ -40,6 +40,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "build-snapshot.ps1")
 . (Join-Path $PSScriptRoot "test-guards.ps1")
+. (Join-Path $PSScriptRoot "sync-transaction.ps1")
 
 $ExplicitReadPreview = $PSBoundParameters.ContainsKey('ReadPreviewLines')
 if ($ExplicitReadPreview) {
@@ -155,6 +156,11 @@ $TargetRulesDir = Join-Path $PluginDir "rules"
 $TargetRulesManifest = Join-Path $PluginDir ".rules-sha256"
 $TargetInstallManifest = Join-Path $PluginDir ".install-manifest.json"
 $VerifyScriptPath = Join-Path $PSScriptRoot "verify-install.mjs"
+
+function Get-FileSha256Hex {
+    param([string]$Path)
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
 
 function Get-ConfigField {
     param($Document, [string]$Name)
@@ -388,6 +394,12 @@ function Test-ReadPreviewEngine {
 }
 
 if ($HostTarget -ne 'Codex' -and ($ExplicitReadPreview -or -not $Verify)) {
+    if (-not $Verify -and -not $DryRun) {
+        $agPlan = New-SyncPlan $PluginDir 'Antigravity local'
+        Watch-SyncPath $agPlan $TargetHooksConfig
+        Watch-SyncPath $agPlan $TargetMcpConfig
+        Watch-SyncPath $agPlan $TargetInstallManifest
+    }
     $hooksPlan = Get-AntigravityHookPlan
 }
 if ($HostTarget -ne "Antigravity") {
@@ -396,6 +408,12 @@ if ($HostTarget -ne "Antigravity") {
     if ($SkipShell -or $SkipSkills) { throw "Codex requires the full plugin. Use -HostTarget Antigravity for partial sync." }
     . (Join-Path $PSScriptRoot "sync-codex.ps1")
     try {
+        if (-not $Verify -and -not $DryRun) {
+            $marketPlan = New-SyncPlan $CodexDir 'Codex marketplace' -Marketplace
+            foreach ($name in @('.agents\plugins\marketplace.json', 'plugins\agyrs\hooks\hooks.json', 'plugins\agyrs\.codex-plugin\plugin.json')) {
+                Watch-SyncPath $marketPlan (Join-Path $CodexDir $name)
+            }
+        }
         Test-CodexDestination
         if ($Verify -or $DryRun) {
             Sync-CodexMarketplace
@@ -410,7 +428,8 @@ if ($HostTarget -ne "Antigravity") {
 }
 
 function Test-AntigravityInstall {
-    if ($HostTarget -eq 'All') {
+    param([switch]$LocalOnly)
+    if ($HostTarget -eq 'All' -and -not $LocalOnly) {
         $codexEngine = Join-Path $CodexDir 'plugins\agyrs\bin\agyrs.exe'
         if ((Get-FileHash -LiteralPath $TargetExe).Hash -ne (Get-FileHash -LiteralPath $codexEngine).Hash) {
             throw 'Antigravity and Codex have different engine binaries. Run sync-plugin.ps1 to update both.'
@@ -479,20 +498,6 @@ function Invoke-Step {
             throw "Step '$Label' $($_.Exception.Message)."
         }
     }
-}
-
-function Write-Utf8NoBom {
-    param(
-        [string]$Path,
-        [string]$Content
-    )
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
-}
-
-function Get-FileSha256Hex {
-    param([string]$Path)
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
 function Test-IsNormalizedTextFile {
@@ -633,7 +638,7 @@ function Get-RuleSyncAction {
     return "preserve customized rule"
 }
 
-function Write-RulesHashManifest {
+function Add-RulesHashManifest {
     param(
         [string]$Path,
         [hashtable]$Hashes
@@ -643,105 +648,32 @@ function Write-RulesHashManifest {
         $lines += "$($Hashes[$name])  $name"
     }
     $content = if ($lines.Count -gt 0) { ($lines -join "`n") + "`n" } else { "" }
-    Write-Utf8NoBom -Path $Path -Content $content
+    Add-SyncItem $agPlan $Path -Text $content
 }
 
-function Sync-DirectoryInPlace {
-    param(
-        [string]$SourceDir,
-        [string]$DestDir,
-        [string]$SkillText
-    )
-    # Sync files in place without deleting existing directories that a running host
-    # (e.g. Antigravity's ReadDirectoryChangesW watcher) may hold open on Windows.
-    [System.IO.Directory]::CreateDirectory($DestDir) | Out-Null
+function Add-ManagedDirectory {
+    param([string]$SourceDir, [string]$DestDir, [string]$SkillText)
+    # Retain existing directories held by host file watchers.
+    Add-SyncDirectory $agPlan $DestDir
     $expected = @{}
-    Get-ChildItem -LiteralPath $SourceDir -Force | ForEach-Object {
-        $expected[$_.Name] = $true
-        $destChild = Join-Path $DestDir $_.Name
-        if ($_.PSIsContainer) {
-            if ((Test-Path -LiteralPath $destChild -PathType Leaf)) {
-                Remove-Item -LiteralPath $destChild -Force
-            }
-            Sync-DirectoryInPlace -SourceDir $_.FullName -DestDir $destChild
+    foreach ($child in (Get-ChildItem -LiteralPath $SourceDir -Force)) {
+        $expected[$child.Name] = $true
+        $dest = Join-Path $DestDir $child.Name
+        if ($child.PSIsContainer) {
+            Add-ManagedDirectory $child.FullName $dest
+        } elseif ($SkillText -and $child.Name -eq "SKILL.md") {
+            Add-SyncItem $agPlan $dest -Text $SkillText
         } else {
-            if ((Test-Path -LiteralPath $destChild -PathType Container)) {
-                Remove-Item -LiteralPath $destChild -Recurse -Force
-            }
-            if ($SkillText -and $_.Name -eq "SKILL.md") {
-                Write-Utf8NoBom -Path $destChild -Content $SkillText
-            } else {
-                Copy-Item -LiteralPath $_.FullName -Destination $destChild -Force
-            }
+            Add-SyncItem $agPlan $dest -Source $child.FullName
         }
     }
-    Get-ChildItem -LiteralPath $DestDir -Force | ForEach-Object {
-        if (-not $expected.ContainsKey($_.Name)) {
-            Remove-Item -LiteralPath $_.FullName -Recurse -Force
-        }
-    }
-}
-
-function Install-BinaryWithHotSwap {
-    param(
-        [string]$SourceExe,
-        [string]$TargetPath,
-        [string]$BinDir
-    )
-    $leaf = Split-Path -Leaf $TargetPath
-    if (-not (Test-Path -LiteralPath $SourceExe -PathType Leaf)) {
-        throw "Release binary not found: $SourceExe"
-    }
-    # Keep previous images until the staged file has taken the active name.
-    $sourceHash = Get-FileSha256Hex -Path $SourceExe
-    $stagingExe = Join-Path $BinDir "$leaf.new.$PID"
-    if (Test-Path -LiteralPath $stagingExe) {
-        Remove-Item -LiteralPath $stagingExe -Force -ErrorAction SilentlyContinue
-    }
-
-    $stale = @(Get-ChildItem -LiteralPath $BinDir -File -Filter "$leaf.old.*" -ErrorAction SilentlyContinue)
-
-    $backupExe = $null
-    try {
-        Write-Host "==> Staging release binary -> $(Split-Path -Leaf $stagingExe)" -ForegroundColor Cyan
-        Copy-Item -LiteralPath $SourceExe -Destination $stagingExe -Force
-        $stagedHash = Get-FileSha256Hex -Path $stagingExe
-        if ($stagedHash -cne $sourceHash) {
-            throw "Staged release binary SHA-256 mismatch (expected $sourceHash, got $stagedHash)."
-        }
-        if (Test-Path -LiteralPath $TargetPath) {
-            $stamp = "$(Get-Date -Format 'yyyyMMddHHmmssfff')-$PID"
-            $backupExe = Join-Path $BinDir "$leaf.old.$stamp"
-            Write-Host "==> Renaming active plugin binary -> $(Split-Path -Leaf $backupExe)" -ForegroundColor Cyan
-            Move-Item -LiteralPath $TargetPath -Destination $backupExe -Force
-        }
-        Write-Host "==> Installing verified release binary -> $TargetPath" -ForegroundColor Cyan
-        [System.IO.File]::Move($stagingExe, $TargetPath)
-    } catch {
-        if (Test-Path -LiteralPath $stagingExe) {
-            Remove-Item -LiteralPath $stagingExe -Force -ErrorAction SilentlyContinue
-        }
-        if ($backupExe -and (Test-Path -LiteralPath $backupExe)) {
-            $failure = $_.Exception.Message
-            try {
-                # A concurrent publisher may already own the original path.
-                [System.IO.File]::Move($backupExe, $TargetPath)
-            } catch {
-                throw "Install failed: $failure Cannot restore $backupExe to $TargetPath. Check both files before retrying: $($_.Exception.Message)"
+    if ([IO.Directory]::Exists($DestDir)) {
+        foreach ($child in (Get-ChildItem -LiteralPath $DestDir -Force)) {
+            if (-not $expected.ContainsKey($child.Name)) {
+                Add-SyncItem $agPlan $child.FullName -Remove
             }
         }
-        throw
     }
-
-    if ($backupExe) {
-        foreach ($old in $stale) {
-            Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue
-        }
-    } elseif ($stale.Count) {
-        # A prior interruption may have left the only recoverable image under an old name.
-        Write-Warning "No active $leaf was found. Retaining $leaf.old.* in $BinDir until a later successful upgrade."
-    }
-    return $backupExe
 }
 
 
@@ -1352,6 +1284,7 @@ try {
         }
 
         # Check the input image and its actual tool filters before replacing an installed image.
+        $candidateHash = Get-FileSha256Hex $ReleaseExe
         $candidateVersion = (& $ReleaseExe --version) -join " "
         $pluginVersion = (Get-Content -LiteralPath $SourceManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
         if ($LASTEXITCODE -ne 0 -or $candidateVersion.Trim() -ne "agyrs $pluginVersion") {
@@ -1569,34 +1502,10 @@ try {
         if (-not $sourceSkills.Count) { throw "No active skills in the candidate profile." }
     }
 
-    [System.IO.Directory]::CreateDirectory($PluginBinDir) | Out-Null
-
-    $previousExe = Install-BinaryWithHotSwap -SourceExe $ReleaseExe -TargetPath $TargetExe -BinDir $PluginBinDir
+    Write-Host '==> Antigravity managed files'
+    Add-SyncItem $agPlan $TargetExe -Source $ReleaseExe -Image -Hash $candidateHash
     if ($null -ne $renderedConfig) {
-        Write-Host "==> Updating MCP configuration -> $TargetMcpConfig" -ForegroundColor Cyan
-        $pending = "$TargetMcpConfig.tmp.$PID"
-        $savedConfig = "$TargetMcpConfig.old.$PID"
-        try {
-            Write-Utf8NoBom -Path $pending -Content $renderedConfig
-            if (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf) {
-                [System.IO.File]::Replace($pending, $TargetMcpConfig, $savedConfig)
-            } else {
-                [System.IO.File]::Move($pending, $TargetMcpConfig)
-            }
-        } catch {
-            if ($previousExe) {
-                Move-Item -LiteralPath $previousExe -Destination $TargetExe -Force
-            } else {
-                Remove-Item -LiteralPath $TargetExe -Force
-            }
-            if ((Test-Path -LiteralPath $savedConfig) -and -not (Test-Path -LiteralPath $TargetMcpConfig)) {
-                Move-Item -LiteralPath $savedConfig -Destination $TargetMcpConfig
-            }
-            throw
-        } finally {
-            if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending -Force }
-        }
-        if (Test-Path -LiteralPath $savedConfig) { Remove-Item -LiteralPath $savedConfig -Force }
+        Add-SyncItem $agPlan $TargetMcpConfig -Text $renderedConfig
     }
     if ($null -ne $existingConfig -and -not $ForceTemplates) {
         $upgradeHints = @(Get-PreservedMcpUpgradeHints -ConfigDoc $preservedConfig -ShellEnabled:$HasShell)
@@ -1604,38 +1513,18 @@ try {
             Write-Host "NOTICE: Review settings from the previous mcp_config.json ($($upgradeHints -join '; ')). Check the current file or pass -ForceTemplates to restore defaults." -ForegroundColor Yellow
         }
     }
-    if ($previousExe) { Remove-Item -LiteralPath $previousExe -Force -ErrorAction SilentlyContinue }
 
     if (Test-Path -LiteralPath $SourceManifestPath) {
-        Copy-Item -LiteralPath $SourceManifestPath -Destination $TargetManifestPath -Force
+        Add-SyncItem $agPlan $TargetManifestPath -Source $SourceManifestPath
     }
     if (Test-Path -LiteralPath $SourceLicensePath) {
-        Copy-Item -LiteralPath $SourceLicensePath -Destination (Join-Path $PluginDir "LICENSE") -Force
+        Add-SyncItem $agPlan (Join-Path $PluginDir "LICENSE") -Source $SourceLicensePath
     }
     if (Test-Path -LiteralPath $SourceAssetsDir) {
-        Sync-DirectoryInPlace -SourceDir $SourceAssetsDir -DestDir $TargetAssetsDir
+        Add-ManagedDirectory -SourceDir $SourceAssetsDir -DestDir $TargetAssetsDir
     }
 
-    if ($hooksPlan.Render) {
-        Write-Host "==> Rendering hooks.json -> $TargetHooksConfig" -ForegroundColor Cyan
-        $pendingHooks = "$TargetHooksConfig.tmp.$([guid]::NewGuid().ToString('N'))"
-        try {
-            Write-Utf8NoBom -Path $pendingHooks -Content $hooksPlan.Text
-            if ($null -ne $hooksPlan.Previous) {
-                $current = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($TargetHooksConfig))
-                if (-not $current.Equals($hooksPlan.Previous, [StringComparison]::Ordinal)) {
-                    throw 'hooks.json changed during sync. Preserving it. Review before retrying.'
-                }
-            }
-            if ($null -ne $hooksPlan.Previous -or ($ForceTemplates -and -not $ExplicitReadPreview -and (Test-Path -LiteralPath $TargetHooksConfig))) {
-                [IO.File]::Replace($pendingHooks, $TargetHooksConfig, [NullString]::Value)
-            } else {
-                [IO.File]::Move($pendingHooks, $TargetHooksConfig)
-            }
-        } finally {
-            if (Test-Path -LiteralPath $pendingHooks) { Remove-Item -LiteralPath $pendingHooks -Force }
-        }
-    } elseif (Test-Path -LiteralPath $TargetHooksConfig -PathType Leaf) {
+    if (-not $hooksPlan.Render -and (Test-Path -LiteralPath $TargetHooksConfig -PathType Leaf)) {
         $hookHints = @(Get-PreservedHooksUpgradeHints -HooksPath $TargetHooksConfig)
         if ($hookHints.Count -gt 0) {
             Write-Host "NOTICE: Existing hooks.json was preserved without overwriting ($($hookHints -join '; ')). Pass -ForceTemplates or update hooks.json manually to enable." -ForegroundColor Yellow
@@ -1644,15 +1533,17 @@ try {
 
     if (-not $SkipSkills -and (Test-Path -LiteralPath $SourceSkillsDir)) {
         Write-Host "==> Syncing skills/ -> $TargetSkillsDir" -ForegroundColor Cyan
-        [System.IO.Directory]::CreateDirectory($TargetSkillsDir) | Out-Null
+        Add-SyncDirectory $agPlan $TargetSkillsDir
         foreach ($name in $sourceSkills.Keys) {
             $destSkill = Join-Path $TargetSkillsDir $name
-            Sync-DirectoryInPlace -SourceDir (Join-Path $SourceSkillsDir $name) -DestDir $destSkill -SkillText $sourceSkills[$name]
+            Add-ManagedDirectory -SourceDir (Join-Path $SourceSkillsDir $name) -DestDir $destSkill -SkillText $sourceSkills[$name]
         }
-        Get-ChildItem -LiteralPath $TargetSkillsDir -Directory | ForEach-Object {
-            if (-not $sourceSkills.ContainsKey($_.Name) -or ($RetiredSkillDirs -contains $_.Name)) {
-                Write-Host "    Removing stale skill: $($_.Name)" -ForegroundColor DarkYellow
-                Remove-Item -LiteralPath $_.FullName -Recurse -Force
+        if ([IO.Directory]::Exists($TargetSkillsDir)) {
+            Get-ChildItem -LiteralPath $TargetSkillsDir -Directory | ForEach-Object {
+                if (-not $sourceSkills.ContainsKey($_.Name) -or ($RetiredSkillDirs -contains $_.Name)) {
+                    Write-Host "    Removing stale skill: $($_.Name)" -ForegroundColor DarkYellow
+                    Add-SyncItem $agPlan $_.FullName -Remove
+                }
             }
         }
     }
@@ -1660,38 +1551,41 @@ try {
     $RulesCustomized = $false
     if (-not $SkipRules -and (Test-Path -LiteralPath $EffectiveRulePath -PathType Leaf)) {
         Write-Host "==> Syncing rules/ -> $TargetRulesDir" -ForegroundColor Cyan
-        [System.IO.Directory]::CreateDirectory($TargetRulesDir) | Out-Null
+        Add-SyncDirectory $agPlan $TargetRulesDir
+        Watch-SyncPath $agPlan $TargetRulesManifest
         $oldHashes = Read-RulesHashManifest -Path $TargetRulesManifest
         $newHashes = @{}
         $ruleName = "AGENTS.md"
         $destRule = Join-Path $TargetRulesDir $ruleName
         $srcHash = Get-FileSha256Hex -Path $EffectiveRulePath
 
+        Watch-SyncPath $agPlan $destRule
         $action = Get-RuleSyncAction $destRule $srcHash $oldHashes
         if ($action -eq "preserve customized rule") {
             Write-Host "    Preserving customized rule: $ruleName (pass -ForceRules to overwrite)" -ForegroundColor Yellow
             $RulesCustomized = $true
             if ($oldHashes.ContainsKey($ruleName)) { $newHashes[$ruleName] = $oldHashes[$ruleName] }
         } else {
-            if ($action -eq "replace directory") { Remove-Item -LiteralPath $destRule -Recurse -Force }
             if ($action -ne "unchanged") {
                 if ($action -eq "upgrade default") {
                     Write-Host "    Upgrading unmodified default rule: $ruleName" -ForegroundColor Cyan
                 } elseif ($action -eq "overwrite customized rule") {
                     Write-Host "    Overwriting rule (-ForceRules): $ruleName" -ForegroundColor DarkYellow
                 }
-                Copy-Item -LiteralPath $EffectiveRulePath -Destination $destRule -Force
+                Add-SyncItem $agPlan $destRule -Source $EffectiveRulePath -Hash $srcHash
             }
             $newHashes[$ruleName] = $srcHash
         }
 
-        Get-ChildItem -LiteralPath $TargetRulesDir | ForEach-Object {
-            if ($_.Name -ne $ruleName) {
-                Write-Host "    Removing stale rule entry: $($_.Name)" -ForegroundColor DarkYellow
-                Remove-Item -LiteralPath $_.FullName -Recurse -Force
+        if ([IO.Directory]::Exists($TargetRulesDir)) {
+            Get-ChildItem -LiteralPath $TargetRulesDir | ForEach-Object {
+                if ($_.Name -ne $ruleName) {
+                    Write-Host "    Removing stale rule entry: $($_.Name)" -ForegroundColor DarkYellow
+                    Add-SyncItem $agPlan $_.FullName -Remove
+                }
             }
         }
-        Write-RulesHashManifest -Path $TargetRulesManifest -Hashes $newHashes
+        Add-RulesHashManifest -Path $TargetRulesManifest -Hashes $newHashes
     } elseif ($SkipRules) {
         $destRule = Join-Path $TargetRulesDir "AGENTS.md"
         if (Test-Path -LiteralPath $destRule -PathType Leaf) {
@@ -1712,58 +1606,71 @@ try {
         }
     }
 
-    Write-Host "==> Running smoke checks against installed binary" -ForegroundColor Cyan
-    $ver = (& $TargetExe --version) -join " "
-    if ($LASTEXITCODE -ne 0) {
-        throw "Smoke check failed: agyrs --version exited with $LASTEXITCODE"
+    # Hooks become live only after all their dependencies have been published.
+    if ($hooksPlan.Render) {
+        Add-SyncItem $agPlan $TargetHooksConfig -Text $hooksPlan.Text
     }
-    $ver = $ver.Trim()
-    Write-Host "Antigravity disk version: $ver"
-    $codeBuildInfo = Try-GetBinaryBuildInfo -ExePath $TargetExe
-
-    $snapshot = Invoke-PluginEngine $TargetExe @('snapshot', $RepoRoot, '--max-bytes', '1200') 'antigravity' $serverEnv
-    if ($snapshot.ExitCode -ne 0) {
-        throw "Smoke check failed: agyrs snapshot exited with $($snapshot.ExitCode)"
-    }
-
-    $pluginVerForManifest = $null
-    if (Test-Path -LiteralPath $TargetManifestPath -PathType Leaf) {
-        try {
-            $pluginVerForManifest = [string](Get-Content -LiteralPath $TargetManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
-        } catch {
-            $pluginVerForManifest = $null
+    Write-Host "    finalize $TargetInstallManifest"
+    Invoke-SyncPlan $agPlan {
+        Write-Host "==> Running smoke checks against installed binary" -ForegroundColor Cyan
+        $ver = (& $TargetExe --version) -join " "
+        if ($LASTEXITCODE -ne 0) {
+            throw "Smoke check failed: agyrs --version exited with $LASTEXITCODE"
         }
-    }
-    $binariesMap = [ordered]@{
-        agyrs = [ordered]@{
-            path = "bin/agyrs.exe"
-            sha256 = Get-FileSha256Hex -Path $TargetExe
-            bytes = (Get-Item -LiteralPath $TargetExe).Length
-            version = $ver
-            build_info = $codeBuildInfo
-        }
-    }
-    $bundleFp = Collect-ManagedFileFingerprints -InstallDir $PluginDir
-    $installManifestObj = [ordered]@{
-        schema_version = 1
-        plugin_name = "agyrs"
-        plugin_version = $pluginVerForManifest
-        mode = if ($HasShell) { "unified" } else { "code-only" }
-        synced_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-        source = Get-SourceGitInfo -RootDir $RepoRoot -IsRepo $HasCargoToml
-        binaries = $binariesMap
-        bundle_sha256 = $bundleFp.bundle_sha256
-        rules_customized = $RulesCustomized
-        hooks_customized = $hooksPlan.Customized
-        managed_files = $bundleFp.files
-    }
-    $manifestJson = ($installManifestObj | ConvertTo-Json -Depth 10).Replace("`r`n", "`n") + "`n"
-    Write-Utf8NoBom -Path $TargetInstallManifest -Content $manifestJson
-    Write-Host "==> Wrote install manifest -> $TargetInstallManifest (bundle=$($bundleFp.bundle_sha256.Substring(0, 12)))" -ForegroundColor Cyan
+        $ver = $ver.Trim()
+        Write-Host "Antigravity disk version: $ver"
+        $codeBuildInfo = Try-GetBinaryBuildInfo -ExePath $TargetExe
 
+        $snapshot = Invoke-PluginEngine $TargetExe @('snapshot', $RepoRoot, '--max-bytes', '1200') 'antigravity' $serverEnv
+        if ($snapshot.ExitCode -ne 0) {
+            throw "Smoke check failed: agyrs snapshot exited with $($snapshot.ExitCode)"
+        }
+
+        $pluginVerForManifest = $null
+        if (Test-Path -LiteralPath $TargetManifestPath -PathType Leaf) {
+            try {
+                $pluginVerForManifest = [string](Get-Content -LiteralPath $TargetManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
+            } catch {
+                $pluginVerForManifest = $null
+            }
+        }
+        $binariesMap = [ordered]@{
+            agyrs = [ordered]@{
+                path = "bin/agyrs.exe"
+                sha256 = Get-FileSha256Hex -Path $TargetExe
+                bytes = (Get-Item -LiteralPath $TargetExe).Length
+                version = $ver
+                build_info = $codeBuildInfo
+            }
+        }
+        $bundleFp = Collect-ManagedFileFingerprints -InstallDir $PluginDir
+        $installManifestObj = [ordered]@{
+            schema_version = 1
+            plugin_name = "agyrs"
+            plugin_version = $pluginVerForManifest
+            mode = if ($HasShell) { "unified" } else { "code-only" }
+            synced_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            source = Get-SourceGitInfo -RootDir $RepoRoot -IsRepo $HasCargoToml
+            binaries = $binariesMap
+            bundle_sha256 = $bundleFp.bundle_sha256
+            rules_customized = $RulesCustomized
+            hooks_customized = $hooksPlan.Customized
+            managed_files = $bundleFp.files
+        }
+        $manifestJson = ($installManifestObj | ConvertTo-Json -Depth 10).Replace("`r`n", "`n") + "`n"
+        # Only the installed image can supply the final smoke check and fingerprints.
+        $priorCount = $agPlan.Items.Count
+        Add-SyncItem $agPlan $TargetInstallManifest -Text $manifestJson
+        if ($agPlan.Items.Count -gt $priorCount) {
+            $manifestItem = $agPlan.Items[$priorCount]
+            Publish-SyncItem -Item $manifestItem
+            $agPlan.Expected[$TargetInstallManifest] = $manifestItem.After
+        }
+        Write-Host "==> Wrote install manifest -> $TargetInstallManifest (bundle=$($bundleFp.bundle_sha256.Substring(0, 12)))" -ForegroundColor Cyan
+        if ($HostTarget -eq "All") { Test-AntigravityInstall -LocalOnly }
+    }
     if ($HostTarget -eq "All") {
         Sync-CodexMarketplace -Candidate $codexCandidate
-        Test-AntigravityInstall
     }
 } finally {
     Pop-Location

@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { createInterface } from "node:readline";
 import { buildIsolatedEnv } from "./sandbox-env.mjs";
+import { checkSyncRecovery } from "./s11-sync-recovery.mjs";
 
 function findWindowsShell() {
   for (const exe of ["pwsh", "powershell"]) {
@@ -210,9 +213,10 @@ function spawnLockedMcpProcess(exePath, args = [], env = undefined) {
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
+      if (settled) return;
       buf += chunk;
       const nl = buf.indexOf("\n");
-      if (nl !== -1 && !settled) {
+      if (nl !== -1) {
         const line = buf.slice(0, nl).trim();
         if (line) {
           const msg = JSON.parse(line);
@@ -237,6 +241,21 @@ function spawnLockedMcpProcess(exePath, args = [], env = undefined) {
     });
     child.stdin.write(`${req}\n`);
   });
+}
+
+async function assertMcpStillServing(child) {
+  const replies = createInterface({ input: child.stdout });
+  try {
+    const result = once(replies, "line", { signal: AbortSignal.timeout(15_000) });
+    child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+    child.stdin.write('{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n');
+    const [reply] = await result;
+    const message = JSON.parse(reply);
+    assert.equal(message.id, 2);
+    assert.ok(message.result.tools.some(tool => tool.name === "batch_search"));
+  } finally {
+    replies.close();
+  }
 }
 
 function stopChild(child) {
@@ -581,6 +600,14 @@ export async function s11PluginPackagingAndSync({
         fs.mkdirSync(home, { recursive: true });
         fs.writeFileSync(marketFile, JSON.stringify(args[3]));
       } else if (args[1] === 'add') {
+        const assert = require('node:assert/strict');
+        assert.ok(fs.existsSync(path.join(root, '.agyrs-sync.lock')), 'Marketplace unlocked during plugin add');
+        const bin = fs.readdirSync(path.join(source, 'bin'));
+        assert.deepEqual(bin.filter(name => /^agyrs[.]exe[.](old|new)[.]/i.test(name)), [], 'Transient image in package');
+        if (process.env.S11_FAIL_CODEX_ADD === '1') {
+          console.error('S11 injected plugin add failure');
+          process.exit(17);
+        }
         const version = manifest(source).version;
         fs.cpSync(source, path.join(home, 'plugins/cache/agyrs-local/agyrs', version), { recursive: true });
         fs.writeFileSync(path.join(home, 'version'), version);
@@ -882,6 +909,8 @@ export async function s11PluginPackagingAndSync({
     assert.match(forcedPreview, /Rule action: overwrite customized rule/);
     assert.equal(fs.readFileSync(targetRulesPath, "utf8"), customRule);
 
+    fs.appendFileSync(targetBin, "S11 locked image");
+    const lockedHash = sha256File(targetBin);
     lockHolder = await spawnLockedMcpProcess(targetBin, ["mcp"], isolatedEnv);
     const lockedHotSwapTested = true;
 
@@ -959,6 +988,15 @@ export async function s11PluginPackagingAndSync({
         binEntries.some((name) => name.startsWith("agyrs.exe.old.")),
         `Expected locked previous binary backup in bin/, saw: ${binEntries.join(", ")}`,
       );
+      assert.ok(binEntries.some(name => name.startsWith("agyrs.exe.old.") &&
+        sha256File(path.join(pluginDir, "bin", name)) === lockedHash));
+      assert.equal(sha256File(targetBin), sha256File(binPath));
+      const replacement = await spawnLockedMcpProcess(targetBin, ["mcp"], isolatedEnv);
+      try {
+        await Promise.all([lockHolder, replacement].map(assertMcpStillServing));
+      } finally {
+        await stopChild(replacement);
+      }
       await stopChild(lockHolder);
       lockHolder = null;
     }
@@ -1236,6 +1274,8 @@ export async function s11PluginPackagingAndSync({
     } finally {
       fs.writeFileSync(guards, originalGuards);
     }
+
+    checkSyncRecovery({ repoRoot: releasePkgDir, baseTmp, runSync, isolatedEnv, sha256File });
 
     const pkgSkill = path.join(releasePkgDir, "skills", "agyrs-edit-shell", "SKILL.md");
     fs.appendFileSync(pkgSkill, "\nChanged without a matching binary.\n");
@@ -1851,6 +1891,7 @@ export async function s11PluginPackagingAndSync({
       customRulesProtected: true,
       releaseAutoDetectTested: true,
       rollbackFaultInjected,
+      managedFilesRecoveryTested: true,
       windowsUnifiedTested,
       elapsedMs: +(performance.now() - t0).toFixed(1),
     };

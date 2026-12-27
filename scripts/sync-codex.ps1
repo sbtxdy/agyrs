@@ -418,36 +418,50 @@ function Sync-CodexMarketplace {
         $generated[$path] = $renderedSkills[$path]
     }
     $null = $generated[$manifest] | ConvertFrom-Json
-    foreach ($path in $files.Keys) {
-        if ((Test-Path -LiteralPath $path -PathType Leaf) -and (Get-FileHash -LiteralPath $path).Hash -eq $hashes[$path]) { continue }
-        if ($Verify) { throw "Missing or out of date: $path" }
-        if ($path -eq $codexHooks) { continue }
-        $parent = Split-Path $path -Parent
-        [IO.Directory]::CreateDirectory($parent) | Out-Null
-        if ($path -eq $engine) {
-            $null = Install-BinaryWithHotSwap -SourceExe $image -TargetPath $engine -BinDir $parent
-        } else {
-            Copy-Item -LiteralPath $files[$path] -Destination $path -Force
+    if ($Verify) {
+        foreach ($path in $files.Keys) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-FileHash -LiteralPath $path).Hash -ne $hashes[$path]) {
+                throw "Missing or out of date: $path"
+            }
         }
-    }
-    foreach ($path in $generated.Keys) {
-        if ($Verify) {
+        foreach ($path in $generated.Keys) {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or [IO.File]::ReadAllText($path) -cne $generated[$path]) { throw "Out of date: $path" }
-        } else {
-            [IO.Directory]::CreateDirectory((Split-Path $path -Parent)) | Out-Null
-            [IO.File]::WriteAllText($path, $generated[$path], $utf8)
         }
+    } else {
+        Write-Host '==> Codex managed files'
+        if ($hashes[$engine] -ne $candidateHash) { throw "Candidate binary changed during sync: $image" }
+        foreach ($path in $files.Keys) {
+            if ($path -in $market, $codexHooks) { continue }
+            Add-SyncItem $marketPlan $path -Source $files[$path] -Hash $hashes[$path] -Image:($path -eq $engine)
+        }
+        foreach ($path in $generated.Keys) {
+            if ($path -ne $manifest) { Add-SyncItem $marketPlan $path -Text $generated[$path] }
+        }
+        # Expose hooks, package version and marketplace only after their dependencies.
+        if (-not $preserveHooks) {
+            Add-SyncItem $marketPlan $codexHooks -Source $hookTemplate -Hash $hashes[$codexHooks]
+        }
+        Add-SyncItem $marketPlan $manifest -Text $generated[$manifest]
+        Add-SyncItem $marketPlan $market -Source $marketSource -Hash $hashes[$market]
+        Invoke-SyncPlan $marketPlan {
+            $diskVersion = & $engine --version
+            if ($LASTEXITCODE -ne 0 -or $diskVersion.Trim() -ne "agyrs $version") {
+                throw "Unexpected Codex binary version: $diskVersion"
+            }
+            if ($HostTarget -eq 'All') { Assert-SyncStamp $TargetExe $candidateHash }
+        } -AfterCommit {
+            Complete-CodexInstall
+        }
+        return
     }
-    # Activate the new hook commands only after the engine and MCP config are ready.
-    if (-not $Verify -and -not $preserveHooks -and
-        (-not (Test-Path -LiteralPath $codexHooks -PathType Leaf) -or
-         (Get-FileHash -LiteralPath $codexHooks).Hash -ne $hashes[$codexHooks])) {
-        [IO.Directory]::CreateDirectory((Split-Path $codexHooks -Parent)) | Out-Null
-        Copy-Item -LiteralPath $hookTemplate -Destination $codexHooks -Force
-    }
+    Complete-CodexInstall
+}
+
+function Complete-CodexInstall {
     Write-Host "Codex marketplace $packageVersion at $CodexDir"
     if (-not $InstallCodex) {
         if ($Verify) { Write-CodexChecks 'marketplace only (installed cache unchecked)' $null 'unknown (marketplace only)' }
+        else { Write-Host 'Codex CLI: skipped. Registration and installed cache unchanged.' }
         return
     }
     $managed = @($files.Keys | Where-Object {
@@ -459,15 +473,23 @@ function Sync-CodexMarketplace {
         Test-CodexInstall @install
         return
     }
-    if ($script:CodexRegistered -and (Test-CodexInstall @install -Probe)) {
-        Write-Host 'Codex managed files match. Skipping reinstall.'
-    } else {
-        if (-not $script:CodexRegistered) {
-            codex plugin marketplace add $CodexDir
-            if ($LASTEXITCODE -ne 0) { throw "Codex marketplace registration failed." }
+    # Registration and the CLI cache are external to local file recovery.
+    try {
+        if ($script:CodexRegistered -and (Test-CodexInstall @install -Probe)) {
+            Write-Host 'Codex managed files match. Skipping reinstall.'
+        } else {
+            if (-not $script:CodexRegistered) {
+                codex plugin marketplace add $CodexDir
+                if ($LASTEXITCODE -ne 0) { throw "Codex marketplace registration failed." }
+                Write-Host 'Codex CLI: marketplace registered'
+            }
+            codex plugin add agyrs@agyrs-local
+            if ($LASTEXITCODE -ne 0) { throw "Codex plugin installation failed." }
+            Test-CodexInstall @install
         }
-        codex plugin add agyrs@agyrs-local
-        if ($LASTEXITCODE -ne 0) { throw "Codex plugin installation failed." }
-        Test-CodexInstall @install
+        Write-Host 'Codex CLI: verified'
+    } catch {
+        Write-Host 'Codex CLI: failed. Marketplace committed. Retry with -HostTarget Codex.'
+        throw
     }
 }
