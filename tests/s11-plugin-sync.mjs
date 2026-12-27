@@ -485,13 +485,13 @@ export async function s11PluginPackagingAndSync({
     const buildMismatch = /Binary SHA-256 mismatch against .*cargo target/;
     assert.match(runSync(verifyOpts, targetEnv), buildMismatch);
     assert.doesNotMatch(runSync({ ...verifyOpts, binPath }, targetEnv), buildMismatch);
-    const armTarget = "aarch64-pc-windows-msvc";
-    const armRelease = path.join(cargoTarget, armTarget, "release");
-    fs.mkdirSync(armRelease, { recursive: true });
-    fs.copyFileSync(otherBin, path.join(armRelease, binName));
+    const x64Target = "x86_64-pc-windows-msvc";
+    const explicitRelease = path.join(cargoTarget, x64Target, "release");
+    fs.mkdirSync(explicitRelease, { recursive: true });
+    fs.copyFileSync(otherBin, path.join(explicitRelease, binName));
     assert.match(
-      runSync(verifyOpts, { ...targetEnv, CARGO_BUILD_TARGET: armTarget }),
-      /Binary SHA-256 mismatch against .*aarch64-pc-windows-msvc/,
+      runSync(verifyOpts, { ...targetEnv, CARGO_BUILD_TARGET: x64Target }),
+      /Binary SHA-256 mismatch against .*x86_64-pc-windows-msvc/,
     );
     assert.throws(
       () => runSync({ ...verifyOpts, binPath: otherBin }),
@@ -1035,12 +1035,20 @@ export async function s11PluginPackagingAndSync({
       fs.copyFileSync(path.join(repoRoot, "scripts", file), path.join(releaseScripts, file));
     }
     const { target } = JSON.parse(execFileSync(pkgSiblingBin, ["--build-info"], psOpts));
-    const verifyPackage = expected => execFileSync(host, [
-      ...ps, path.join(releaseScripts, "verify-release.ps1"), "-PackageDir", releasePkgDir, "-ExpectedTarget", expected,
+    assert.equal(target, x64Target);
+    const verifyPackage = (...args) => execFileSync(host, [
+      ...ps, path.join(releaseScripts, "verify-release.ps1"), "-PackageDir", releasePkgDir, ...args,
     ], psOpts);
-    assert.match(verifyPackage(target), /PASS: verified agyrs/);
-    const otherTarget = target === armTarget ? "x86_64-pc-windows-msvc" : armTarget;
-    assert.throws(() => verifyPackage(otherTarget), /PE machine mismatch/);
+    assert.match(verifyPackage("-ExpectedTarget", x64Target), /PASS: verified agyrs/);
+    // The default check must also reject a non-x64 PE before starting it.
+    const wrongMachine = fs.readFileSync(pkgSiblingBin);
+    wrongMachine.writeUInt16LE(0x014c, wrongMachine.readUInt32LE(0x3c) + 4);
+    try {
+      fs.writeFileSync(pkgSiblingBin, wrongMachine);
+      assert.throws(() => verifyPackage(), /PE machine mismatch/);
+    } finally {
+      fs.copyFileSync(binPath, pkgSiblingBin);
+    }
     assert.ok(fs.existsSync(path.join(releasePkgDir, "codex", "hooks.json")));
     assert.equal(
       fs.existsSync(path.join(releasePkgDir, "Cargo.toml")),
@@ -1107,7 +1115,7 @@ export async function s11PluginPackagingAndSync({
       `Expected sibling binary auto-detection message, got:\n${releaseInstallOut}`,
     );
     assert.ok(fs.existsSync(expectedAbsBin), `Missing auto-detected installed binary: ${expectedAbsBin}`);
-    // An earlier installation of the same version can contain the other architecture.
+    // An earlier installation of the same version can contain a different build.
     const verifyZip = { repoRoot: releasePkgDir, cwd: callerCwd, pluginDir: relPluginDir, verify: true };
     try {
       fs.appendFileSync(pkgSiblingBin, "different build");

@@ -27,7 +27,6 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "test-guards.ps1")
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 if ($AgyrsBin) { $AgyrsBin = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AgyrsBin) }
-$targetDir = Get-AgyrsCargoOutputDir $RepoRoot.Path
 Push-Location $RepoRoot
 
 $TotalWatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -259,6 +258,7 @@ function Test-HygieneBinaryStale([string]$BinaryPath) {
 function Invoke-HygieneStep([string]$Label) {
     $binary = $AgyrsBin
     if (-not $binary) {
+        $targetDir = Get-AgyrsCargoOutputDir $RepoRoot.Path
         $newestTicks = [long]-1
         foreach ($profile in @('release', 'debug', 'drill')) {
             $candidate = Join-Path $targetDir "$profile/agyrs.exe"
@@ -364,7 +364,7 @@ try {
         }
         "l3" {
             if ($WithE2e) {
-                $e2eBin = Join-Path $targetDir "$E2eProfile/agyrs.exe"
+                $e2eBin = Join-Path (Get-AgyrsCargoOutputDir $RepoRoot.Path) "$E2eProfile/agyrs.exe"
                 Invoke-Step "L3 $E2eProfile build (--locked -p agyrs-app)" { cargo build --locked --profile $E2eProfile -p agyrs-app } "cargo build --locked --profile $E2eProfile -p agyrs-app"
                 if (-not $AgyrsBin) { $AgyrsBin = $e2eBin }
             }

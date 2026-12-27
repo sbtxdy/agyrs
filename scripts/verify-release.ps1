@@ -4,7 +4,7 @@
 .DESCRIPTION
     Use -ListScripts to get the script filenames for packaging. With -PackageDir, check
     the extracted installer files, exact scripts directory contents, PE FileVersionInfo,
-    PE machine and --build-info target when -ExpectedTarget is supplied,
+    the x64 PE machine type and --build-info target,
     embedded RT_MANIFEST XML (longPathAware, asInvoker, version),
     optional SHA256SUMS.txt formatting and digests, and sandboxed CLI/MCP black-box execution.
 #>
@@ -20,8 +20,8 @@ param(
     [string]$ExpectedVersion = "",
 
     [Parameter(ParameterSetName = "Verify")]
-    [ValidateSet("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")]
-    [string]$ExpectedTarget,
+    [ValidateSet("x86_64-pc-windows-msvc")]
+    [string]$ExpectedTarget = "x86_64-pc-windows-msvc",
 
     [Parameter(Mandatory, ParameterSetName = "ListScripts")]
     [switch]$ListScripts
@@ -118,13 +118,9 @@ function Get-EmbeddedManifestXml {
     }
 
     $coffOff = $peOff + 4
-    if ($ExpectedTarget) {
-        # Windows on ARM can run x64 executables, so a successful launch alone is insufficient.
-        $machine = Read-PeUInt16 -Bytes $bytes -Offset $coffOff
-        $expectedMachine = if ($ExpectedTarget -eq "aarch64-pc-windows-msvc") { 0xAA64 } else { 0x8664 }
-        if ($machine -ne $expectedMachine) {
-            throw ("PE machine mismatch for {0}: got 0x{1:X4}, expected 0x{2:X4}" -f $ExpectedTarget, $machine, $expectedMachine)
-        }
+    $machine = Read-PeUInt16 -Bytes $bytes -Offset $coffOff
+    if ($machine -ne 0x8664) {
+        throw ("PE machine mismatch for {0}: got 0x{1:X4}, expected 0x8664" -f $ExpectedTarget, $machine)
     }
     $numSections = Read-PeUInt16 -Bytes $bytes -Offset ($coffOff + 2)
     $optHeaderSize = Read-PeUInt16 -Bytes $bytes -Offset ($coffOff + 16)
@@ -433,7 +429,7 @@ try {
         throw "agyrs --build-info version mismatch: got '$($biJson.version)', expected '$resolvedVersion'"
     }
 
-    if ($ExpectedTarget -and [string]$biJson.target -cne $ExpectedTarget) {
+    if ([string]$biJson.target -cne $ExpectedTarget) {
         throw "agyrs --build-info target mismatch: got '$($biJson.target)', expected '$ExpectedTarget'"
     }
 

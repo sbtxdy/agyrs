@@ -7,7 +7,6 @@ import { ROOT } from "./source.mjs";
 export function resolveToolManifestBinary(binary, { root = ROOT, env = process.env } = {}) {
   const explicit = binary ?? env.AGYRS_BIN;
   const executable = process.platform === "win32" ? "agyrs.exe" : "agyrs";
-  const targetDir = resolveCargoOutputDir(root, env);
   if (explicit) {
     const resolved = path.resolve(explicit);
     try {
@@ -15,6 +14,7 @@ export function resolveToolManifestBinary(binary, { root = ROOT, env = process.e
     } catch {}
     throw new Error("No existing agyrs binary found. Pass --agyrs-bin <path> or set AGYRS_BIN. Hygiene never invokes Cargo.");
   }
+  const targetDir = resolveCargoOutputDir(root, env);
   const profileCandidates = ["release", "debug", "drill"]
     .map((profile, order) => {
       const candidate = path.resolve(path.join(targetDir, profile, executable));

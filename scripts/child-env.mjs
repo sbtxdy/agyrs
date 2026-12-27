@@ -4,7 +4,11 @@ import path from "node:path";
 export function resolveCargoOutputDir(root, env = process.env) {
   const dir = path.resolve(root, env.CARGO_TARGET_DIR || "target");
   const target = env.CARGO_BUILD_TARGET;
-  return /^(aarch64|x86_64)-pc-windows-msvc$/.test(target) ? path.join(dir, target) : dir;
+  if (!target) return dir;
+  if (target !== "x86_64-pc-windows-msvc") {
+    throw new Error("Unsupported CARGO_BUILD_TARGET. Clear it or set it to x86_64-pc-windows-msvc.");
+  }
+  return path.join(dir, target);
 }
 
 // Windows looks up environment variables case-insensitively, even when Node

@@ -2,7 +2,10 @@
 function Get-AgyrsCargoOutputDir([string]$RootDir) {
     $dir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
     if (-not [IO.Path]::IsPathRooted($dir)) { $dir = Join-Path $RootDir $dir }
-    if ($env:CARGO_BUILD_TARGET -cmatch '^(aarch64|x86_64)-pc-windows-msvc$') {
+    if ($env:CARGO_BUILD_TARGET) {
+        if ($env:CARGO_BUILD_TARGET -cne 'x86_64-pc-windows-msvc') {
+            throw 'Unsupported CARGO_BUILD_TARGET. Clear it or set it to x86_64-pc-windows-msvc.'
+        }
         $dir = Join-Path $dir $env:CARGO_BUILD_TARGET
     }
     return [IO.Path]::GetFullPath($dir)

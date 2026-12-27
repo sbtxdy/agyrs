@@ -544,8 +544,9 @@ function verifyBinaryEntry({
 // Always compare an explicit file, including when verifying a release ZIP. A source checkout may have no local build.
 function compareSelectedBinary(opts, installedSha, errors, warnings) {
   if (!installedSha || (!opts.binaryPath && !opts.checkSource)) return;
-  const binary = opts.binaryPath ?? path.join(resolveCargoOutputDir(REPO_ROOT), "release", "agyrs.exe");
+  let binary = opts.binaryPath;
   try {
+    binary ??= path.join(resolveCargoOutputDir(REPO_ROOT), "release", "agyrs.exe");
     const stat = fs.statSync(binary, { throwIfNoEntry: false });
     if (!stat && !opts.binaryPath) return;
     if (!stat?.isFile()) {
@@ -559,7 +560,7 @@ function compareSelectedBinary(opts, installedSha, errors, warnings) {
       );
     }
   } catch (error) {
-    errors.push(`Cannot compare installed agyrs with ${binary}: ${error.message}`);
+    errors.push(`Cannot compare installed agyrs with ${binary ?? "the local Cargo build"}: ${error.message}`);
   }
 }
 
@@ -583,7 +584,7 @@ function main() {
         "  --binary-path <FILE>  Require the installed engine to match this file's SHA-256",
         "  --check-source        Compare with this checkout. Without --binary-path, also compare",
         "                        the local release build under CARGO_TARGET_DIR (default: target),",
-        "                        including the CARGO_BUILD_TARGET subdirectory when set for Windows MSVC.",
+        "                        including the x86_64-pc-windows-msvc subdirectory when CARGO_BUILD_TARGET is set.",
         "  --strict-source       Run --check-source and fail on git_sha or local build SHA-256 drift",
         "  --json                Output machine-readable JSON report",
         "  -h, --help            Show this help",

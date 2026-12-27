@@ -106,7 +106,7 @@ test("required Node steps reject skipped-only or missing summaries and report pa
   for (const [level, profile, build, target = ""] of [
     ["hygiene", "debug", "build --locked -p agyrs-app"],
     ["l3 -WithE2e -E2eProfile drill", "drill", "build --locked --profile drill -p agyrs-app"],
-    ["hygiene", "debug", "build --locked -p agyrs-app", "aarch64-pc-windows-msvc"],
+    ["hygiene", "debug", "build --locked -p agyrs-app", "x86_64-pc-windows-msvc"],
   ]) {
     const relative = path.join("target with spaces", target, profile, "agyrs.exe");
     check(["-Command", `
@@ -134,9 +134,16 @@ test("required Node steps reject skipped-only or missing summaries and report pa
       assert.equal(resolveToolManifestBinary(undefined, { root: dir, env }), path.join(dir, relative));
     }
   }
+  // An unsupported target must not select a stale binary from the default directory.
+  const unsupported = { CARGO_TARGET_DIR: "target with spaces", CARGO_BUILD_TARGET: "i686-pc-windows-msvc" };
+  assert.throws(() => resolveToolManifestBinary(undefined, { root: dir, env: unsupported }), /Unsupported CARGO_BUILD_TARGET/);
+  env.CARGO_BUILD_TARGET = unsupported.CARGO_BUILD_TARGET;
+  check(["-Command", "$env:AGYRS_BIN = $null; & ./scripts/check.ps1 hygiene"], 1, /Unsupported CARGO_BUILD_TARGET/);
   const explicit = path.join(dir, "supplied engine.exe");
   fs.writeFileSync(explicit, "fixture");
+  assert.equal(resolveToolManifestBinary(explicit, { root: dir, env: unsupported }), explicit);
   check(["-File", runner, "hygiene", "-AgyrsBin", explicit, "-Compact"], 0, /PASS check\.ps1 hygiene/);
+  delete env.CARGO_BUILD_TARGET;
 
   // Newest compiled profile wins; a stale binary older than crates/*.rs triggers a debug rebuild.
   const staleTarget = path.join(dir, "target-freshness");
