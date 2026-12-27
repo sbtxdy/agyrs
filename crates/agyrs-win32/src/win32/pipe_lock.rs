@@ -4,7 +4,6 @@
 //! (including on abnormal process termination), leaving zero stale lock files on disk.
 
 use std::io;
-use std::ptr;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -16,6 +15,7 @@ use windows_sys::Win32::System::Pipes::{
 };
 
 use super::handle::{OwnedHandle, last_os_error, to_wide_null};
+use super::pipe_security::PipeSecurity;
 
 /// Error returned by [`with_named_pipe_lock`].
 #[derive(Debug, thiserror::Error)]
@@ -43,8 +43,8 @@ pub(crate) fn named_pipe_path(prefix: &str, key: &str) -> String {
     format!(r"\\.\pipe\{prefix}{hex}")
 }
 
-fn try_acquire_pipe(wide_name: &[u16]) -> io::Result<OwnedHandle> {
-    // SAFETY: `wide_name` is NUL-terminated UTF-16; null security attributes apply the default DACL.
+fn try_acquire_pipe(wide_name: &[u16], security: &PipeSecurity) -> io::Result<OwnedHandle> {
+    // SAFETY: The NUL-terminated name and descriptor outlive this synchronous call.
     let raw = unsafe {
         CreateNamedPipeW(
             wide_name.as_ptr(),
@@ -54,7 +54,7 @@ fn try_acquire_pipe(wide_name: &[u16]) -> io::Result<OwnedHandle> {
             0,
             0,
             0,
-            ptr::null(),
+            &security.attributes(),
         )
     };
     // SAFETY: Ownership of a newly created pipe instance transfers exclusively to `OwnedHandle`.
@@ -78,10 +78,13 @@ where
 {
     let pipe_name = named_pipe_path(prefix, key);
     let wide_name = to_wide_null(&pipe_name);
+    // Resolve security outside the retry loop. An access denial during token lookup
+    // or descriptor creation is an I/O failure, never evidence of contention.
+    let security = PipeSecurity::current_user().map_err(NamedPipeLockError::Io)?;
     let deadline = Instant::now() + wait_deadline;
 
     let guard = loop {
-        match try_acquire_pipe(&wide_name) {
+        match try_acquire_pipe(&wide_name, &security) {
             Ok(handle) => break handle,
             Err(err)
                 if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
@@ -110,6 +113,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_pipe_is_user_only_and_non_inheritable() {
+        let name = named_pipe_path("agyrs-shell-test-", &uuid::Uuid::new_v4().to_string());
+        let security = PipeSecurity::current_user().expect("lock descriptor");
+        let pipe = try_acquire_pipe(&to_wide_null(&name), &security).expect("acquire lock");
+        super::super::pipe_security::assert_user_only(pipe);
+    }
 
     #[test]
     fn named_pipe_path_uses_32_char_sha256_prefix() {

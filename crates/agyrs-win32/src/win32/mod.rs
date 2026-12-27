@@ -19,6 +19,7 @@ mod job;
 mod managed_child;
 mod parent_exit;
 mod pipe_lock;
+mod pipe_security;
 mod proc_info;
 mod registry;
 mod reparse;

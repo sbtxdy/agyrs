@@ -235,6 +235,47 @@ async fn spawn_audit_append_registers_with_flush_barrier_before_spawning() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn audit_append_times_out_while_another_process_holds_the_lock() {
+    const CHILD_DIR: &str = "AGYRS_TEST_AUDIT_LOCK_DIR";
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let file = PathBuf::from(dir).join("audit.jsonl");
+        let err = append_line_locked_sync(&file, "blocked\n", AUDIT_MAX_BYTES)
+            .expect_err("another process owns this directory's lock");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(!file.exists());
+        return;
+    }
+
+    let dir = temp_audit_dir("process-lock");
+    let key = resolve_audit_dir_lock_key(&dir, false).unwrap();
+    let child = with_named_pipe_lock(
+        AUDIT_LOCK_PREFIX,
+        &key,
+        AUDIT_LOCK_WAIT,
+        AUDIT_LOCK_RETRY,
+        || {
+            let test = concat!(
+                module_path!(),
+                "::audit_append_times_out_while_another_process_holds_the_lock"
+            );
+            std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", test.split_once("::").unwrap().1])
+                .env(CHILD_DIR, &dir)
+                .output()
+        },
+    )
+    .expect("run contender under the audit lock");
+    assert!(
+        child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+        "{child:?}"
+    );
+    let file = dir.join("audit.jsonl");
+    append_line_locked_sync(&file, "acquired\n", AUDIT_MAX_BYTES).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"acquired\n");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn spawn_audit_append_and_flush_audit_wait_for_cross_process_named_pipe_lock() {
     use std::sync::Arc;

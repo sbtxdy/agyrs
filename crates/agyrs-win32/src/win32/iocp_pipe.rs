@@ -3,7 +3,6 @@
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::io::{self, Read};
-use std::mem::size_of;
 use std::ptr::{self, NonNull};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +11,6 @@ use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_PIPE_NOT_CONNECTED, FALSE,
     GENERIC_WRITE, TRUE,
 };
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile,
@@ -24,6 +22,7 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent};
 
 use super::handle::{OwnedHandle, last_error_code, last_os_error, to_wide_null, win32_error};
+use super::pipe_security::PipeSecurity;
 
 /// 64 KiB kernel pipe buffer (matches `OutputChannel` spill buffer and cuts bulk-I/O pipe stalls 16x).
 pub(super) const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
@@ -70,14 +69,14 @@ fn next_pipe_name() -> String {
     format!(r"\\.\pipe\agyrs-io-{pid}-{seq}-{hash:016x}")
 }
 
-fn create_named_overlapped_pipe_pair(pipe_name: &str) -> io::Result<(OverlappedPipe, OwnedHandle)> {
+fn create_named_overlapped_pipe_pair(
+    pipe_name: &str,
+    client_access: u32,
+) -> io::Result<(OverlappedPipe, OwnedHandle)> {
     let wide_name = to_wide_null(pipe_name);
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: ptr::null_mut(),
-        // Start non-inheritable; only child ends are transiently marked inheritable inside SPAWN_INHERIT_LOCK.
-        bInheritHandle: FALSE,
-    };
+    // Only child ends become inheritable, transiently inside SPAWN_INHERIT_LOCK.
+    let security = PipeSecurity::current_user()?;
+    let sa = security.attributes();
 
     // SAFETY: `wide_name` is NUL-terminated UTF-16 and `sa` is valid for `CreateNamedPipeW`.
     let read_raw = unsafe {
@@ -99,7 +98,7 @@ fn create_named_overlapped_pipe_pair(pipe_name: &str) -> io::Result<(OverlappedP
     let write_raw = unsafe {
         CreateFileW(
             wide_name.as_ptr(),
-            GENERIC_WRITE,
+            client_access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             &sa,
             OPEN_EXISTING,
@@ -123,7 +122,7 @@ fn create_named_overlapped_pipe_pair(pipe_name: &str) -> io::Result<(OverlappedP
 /// Creates a single-instance overlapped server read pipe paired with a synchronous client write handle.
 pub(super) fn create_overlapped_pipe_pair() -> io::Result<(OverlappedPipe, OwnedHandle)> {
     let pipe_name = next_pipe_name();
-    create_named_overlapped_pipe_pair(&pipe_name)
+    create_named_overlapped_pipe_pair(&pipe_name, GENERIC_WRITE)
 }
 
 pub(super) fn is_pipe_eof(code: u32) -> bool {
@@ -289,6 +288,13 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn output_pipe_is_user_only_and_non_inheritable() {
+        let (pipe, writer) = create_overlapped_pipe_pair().expect("same-user connection");
+        super::super::pipe_security::assert_user_only(pipe.into_owned_handle());
+        super::super::pipe_security::assert_user_only(writer);
+    }
+
+    #[test]
     fn overlapped_pipe_sync_read_streams_and_hits_eof_on_close() {
         let (mut pipe, write_handle) = create_overlapped_pipe_pair().expect("create pipe pair");
         let mut empty_buf = [];
@@ -318,23 +324,30 @@ mod tests {
     }
 
     #[test]
+    fn failed_client_open_releases_the_server_instance() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GENERIC_READ};
+
+        // The server is inbound. Requesting a reader forces the client open to fail
+        // after server creation. A leaked server would prevent reusing the same name.
+        let name = next_pipe_name();
+        let err = create_named_overlapped_pipe_pair(&name, GENERIC_READ).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+        create_named_overlapped_pipe_pair(&name, GENERIC_WRITE).expect("released server");
+    }
+
+    #[test]
     fn overlapped_pipe_rejects_second_client_when_max_instances_is_one() {
         let pipe_name = next_pipe_name();
-        let (_pipe, _write) =
-            create_named_overlapped_pipe_pair(&pipe_name).expect("create initial pipe pair");
+        let (_pipe, _write) = create_named_overlapped_pipe_pair(&pipe_name, GENERIC_WRITE)
+            .expect("create initial pipe pair");
         let wide_name = to_wide_null(&pipe_name);
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: ptr::null_mut(),
-            bInheritHandle: FALSE,
-        };
-        // SAFETY: `wide_name` is NUL-terminated UTF-16 and `sa` is valid for `CreateFileW`.
+        // SAFETY: The name is NUL-terminated. Null attributes open a non-inheritable handle.
         let second_raw = unsafe {
             CreateFileW(
                 wide_name.as_ptr(),
                 GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
-                &sa,
+                ptr::null(),
                 OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL,
                 ptr::null_mut(),

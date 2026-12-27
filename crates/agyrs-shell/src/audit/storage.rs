@@ -221,6 +221,9 @@ fn resolve_audit_dir_lock_key(dir: &Path, force_refresh: bool) -> io::Result<Str
     }
     fs::create_dir_all(dir)?;
     let physical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    // Keep the key independent of the SID. TEMP and explicit audit paths can be
+    // shared. A different user must still wait or time out instead of rotating
+    // the same log concurrently, even though the pipe itself is user-only.
     let lock_key = physical_dir.to_string_lossy().to_ascii_lowercase();
     let mut cache = CANON_DIR_LOCK_KEYS.lock();
     if cache.len() >= 64 {

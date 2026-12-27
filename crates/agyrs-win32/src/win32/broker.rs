@@ -1,6 +1,7 @@
 //! Per-user, local-only named pipes for the workspace broker.
 use super::handle::{last_os_error, open_process_query, to_wide_null};
 use super::pipe_lock::named_pipe_path;
+use super::pipe_security::PipeSecurity;
 use super::user_sid::{current_user_sid, process_sid};
 use std::io;
 use std::os::windows::io::AsRawHandle;
@@ -9,11 +10,6 @@ use std::ptr;
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
 };
-use windows_sys::Win32::Foundation::LocalFree;
-use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 
 pub struct BrokerPipe {
@@ -99,36 +95,14 @@ impl BrokerPipe {
     }
 
     pub fn listen(&self, first: bool) -> io::Result<NamedPipeServer> {
-        let sddl = to_wide_null(&format!("D:P(A;;GA;;;{})", self.sid));
-        let mut descriptor = ptr::null_mut();
-        // SAFETY: sddl is NUL terminated and descriptor is a valid out pointer.
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(last_os_error());
-        }
-        let mut attrs = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor,
-            bInheritHandle: 0,
-        };
+        let security = PipeSecurity::current_user()?;
+        let mut attrs = security.attributes();
         let mut options = ServerOptions::new();
         options
             .first_pipe_instance(first)
             .reject_remote_clients(true);
         // SAFETY: attrs and its descriptor are valid throughout synchronous pipe creation.
-        let result = unsafe {
-            options.create_with_security_attributes_raw(&self.name, (&raw mut attrs).cast())
-        };
-        // SAFETY: The system copies the descriptor, and the conversion allocated it locally.
-        unsafe { LocalFree(descriptor) };
-        result
+        unsafe { options.create_with_security_attributes_raw(&self.name, (&raw mut attrs).cast()) }
     }
 
     fn verify_peer(&self, pid: u32) -> io::Result<()> {
