@@ -1,19 +1,34 @@
 //! Node's spec reporter gives test locations in its trailing failure recap.
 //! TAP puts the same locations in the YAML block immediately after failed items.
-use super::{ANSI, TestOutcomes, node_diagnostic};
+use super::{ANSI, node_diagnostic};
 use crate::log_rules::node::{Outcome, SpecRecap, outcome};
 use std::collections::{BTreeMap, VecDeque};
 use std::iter::Peekable;
 use std::str::Lines;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ItemKind {
+    Test,
+    Suite,
+    // The spec reporter uses the same opener for describe() and t.test().
+    SpecParent,
+}
+
 #[derive(Default)]
 pub(super) struct Locations {
     spec: BTreeMap<String, VecDeque<String>>,
+    // Cumulative hashes retain the suite chain without copying paths into every child.
+    parents: Vec<(usize, String)>,
+    last_item_indent: usize,
+    spec_tests_only: bool,
 }
 
 impl Locations {
-    pub(super) fn new(stream: &str, remaining: usize) -> Self {
-        let mut locations = Self::default();
+    pub(super) fn new(stream: &str, remaining: usize, spec_tests_only: bool) -> Self {
+        let mut locations = Self {
+            spec_tests_only,
+            ..Self::default()
+        };
         if !stream.contains("test at ") {
             return locations;
         }
@@ -40,27 +55,74 @@ impl Locations {
         locations
     }
 
+    fn close_siblings(&mut self, indent: usize) {
+        while self.parents.last().is_some_and(|(at, _)| *at >= indent) {
+            self.parents.pop();
+        }
+    }
+
+    pub(super) fn open_item(&mut self, indent: usize, name: &str) {
+        self.close_siblings(indent);
+        self.last_item_indent = 0;
+        let parent = self.parents.last().map_or("", |(_, hash)| hash);
+        self.parents.push((
+            indent,
+            super::fingerprint(&format!("test node:{parent}/{name}")),
+        ));
+    }
+
+    pub(super) fn case_scope(
+        &mut self,
+        indent: usize,
+        line: &str,
+        following: &Peekable<Lines<'_>>,
+    ) -> (ItemKind, Option<&str>) {
+        let previous_indent = std::mem::replace(&mut self.last_item_indent, indent);
+        let kind = if line.starts_with("ok ") || line.starts_with("not ok ") {
+            let mut lines = following.clone();
+            let suite = lines.next().is_some_and(|s| s.trim() == "---")
+                && lines
+                    .take(8)
+                    .map(str::trim)
+                    .take_while(|line| *line != "...")
+                    .find_map(|line| line.strip_prefix("type: "))
+                    .is_some_and(|kind| kind.trim_matches(['\'', '"']) == "suite");
+            if suite {
+                ItemKind::Suite
+            } else {
+                ItemKind::Test
+            }
+        } else if self.parents.last().is_some_and(|(at, _)| *at == indent) {
+            // Only a parent with a visible child can consume a test pass.
+            if previous_indent <= indent {
+                ItemKind::Suite
+            } else if self.spec_tests_only {
+                ItemKind::Test
+            } else {
+                ItemKind::SpecParent
+            }
+        } else {
+            ItemKind::Test
+        };
+        self.close_siblings(indent);
+        (kind, self.parents.last().map(|(_, hash)| hash.as_str()))
+    }
+
     pub(super) fn diagnostic<'a>(
         &mut self,
         line: &str,
         name: &str,
         following: &mut Peekable<Lines<'a>>,
-        outcomes: &mut TestOutcomes,
     ) -> String {
         let location = if line.starts_with("not ok ") {
             tap_file(following)
         } else {
             self.spec.get_mut(name).and_then(VecDeque::pop_front)
         };
-        let Some(location) = location else {
-            let diagnostic = node_diagnostic(name);
-            outcomes.record_node_failure(&diagnostic, name);
-            return diagnostic;
-        };
-        let diagnostic = format!("test node:{location}: {name}");
-        // Neither reporter reliably prints a location for a skipped item.
-        outcomes.record_node_failure(&diagnostic, name);
-        diagnostic
+        location.map_or_else(
+            || node_diagnostic(name),
+            |path| format!("test node:{path}: {name}"),
+        )
     }
 }
 
@@ -109,6 +171,92 @@ mod tests {
 
     fn capture(stdout: &str) -> Observation {
         observe(&failed(stdout), false)
+    }
+
+    #[test]
+    fn spec_stdout_cannot_supply_extra_pass_evidence() {
+        let failed = capture("✖ rollback (0.5ms)\nℹ tests 1\nℹ pass 0\nℹ fail 1\n");
+        let (errors, _) = failed.outcomes.recorded(failed.fingerprints);
+        let failure = errors.first().expect("failed case");
+        for (output, confirmed) in [
+            ("✔ rollback (0.4ms)\n", true),
+            ("✔ rollback (0.4ms)\n✔ login (1ms)\n", false),
+        ] {
+            let log = format!("{output}ℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\n");
+            let current = observe(&passed_run(&log), false);
+            assert_eq!(current.outcomes.confirms_pass(failure, None), confirmed);
+        }
+    }
+
+    #[test]
+    fn nested_tests_and_suites_reconcile_with_spec_and_tap_totals() {
+        // Both test(... t.test(...)) and describe() use ▶ in spec.
+        let spec = "▶ outer\n  ✔ inner (1ms)\n✔ outer (2ms)\n";
+        let mixed = "▶ group\n  ▶ outer\n    ✔ inner (1ms)\n  ✔ outer (2ms)\n✔ group (3ms)\n";
+        let tap = concat!(
+            "TAP version 13\n# Subtest: group\n    # Subtest: outer\n        # Subtest: inner\n",
+            "        ok 1 - inner\n          ---\n          type: 'test'\n          ...\n        1..1\n",
+            "    ok 1 - outer\n      ---\n      type: 'test'\n      ...\n    1..1\n",
+            "ok 1 - group\n  ---\n  type: 'suite'\n  ...\n1..1\n",
+        );
+        for (rows, marker, suites, items) in
+            [(spec, "ℹ", 0, 2), (mixed, "ℹ", 1, 3), (tap, "#", 1, 3)]
+        {
+            let footer = format!("{marker} tests 2\n{marker} suites {suites}\n");
+            let failures = rows.replace("✔ ", "✖ ").replace("ok ", "not ok ");
+            let baseline = capture(&format!(
+                "{failures}{footer}{marker} pass 0\n{marker} fail 2"
+            ));
+            let (errors, _) = baseline.outcomes.recorded(baseline.fingerprints);
+            assert_eq!(errors.len(), items, "{rows}");
+            let log = format!("{rows}{footer}{marker} pass 2\n{marker} fail 0");
+            let current = observe(&passed_run(&log), false);
+            assert_eq!(current.test_count, Some(2));
+            assert!(
+                errors
+                    .iter()
+                    .all(|id| current.outcomes.confirms_pass(id, None)),
+                "{log}"
+            );
+
+            let forged = if marker == "ℹ" {
+                format!("▶ forged\n✔ forged (1ms)\n{log}")
+            } else {
+                log.replace("# suites 1", "# suites 0")
+                    .replace("# tests 2", "# tests 3")
+                    .replace("# pass 2", "# pass 3")
+            };
+            let current = observe(&passed_run(&forged), false);
+            assert!(
+                !errors
+                    .iter()
+                    .any(|id| current.outcomes.confirms_pass(id, None)),
+                "{forged}"
+            );
+        }
+    }
+
+    #[test]
+    fn spec_parent_with_zero_suites_matches_tap_test_but_not_describe() {
+        let baseline = capture(concat!(
+            "▶ outer\n  ✔ inner (1ms)\n✖ outer (2ms)\n",
+            "ℹ tests 2\nℹ suites 0\nℹ pass 1\nℹ fail 1\n",
+        ));
+        let (errors, _) = baseline.outcomes.recorded(baseline.fingerprints);
+        let failure = errors.first().expect("failed parent");
+        let tap = passed_run(concat!(
+            "TAP version 13\n# Subtest: outer\n    # Subtest: inner\n",
+            "    ok 1 - inner\n      ---\n      type: 'test'\n      ...\n    1..1\n",
+            "ok 1 - outer\n  ---\n  type: 'test'\n  ...\n1..1\n",
+            "# tests 2\n# suites 0\n# pass 2\n# fail 0\n",
+        ));
+        assert!(observe(&tap, false).outcomes.confirms_pass(failure, None));
+        for footer in ["ℹ tests 1\nℹ suites 1\nℹ pass 1", "ℹ tests 1\nℹ pass 1"] {
+            let suite = passed_run(&format!(
+                "▶ outer\n  ✔ inner (1ms)\n✔ outer (2ms)\n{footer}\n"
+            ));
+            assert!(!observe(&suite, false).outcomes.confirms_pass(failure, None));
+        }
     }
 
     #[test]

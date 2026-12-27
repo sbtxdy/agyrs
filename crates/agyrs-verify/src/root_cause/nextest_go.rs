@@ -33,9 +33,15 @@ fn strip_nextest_try_prefix(trimmed: &str) -> &str {
 
 fn parse_nextest_fail_target(trimmed: &str) -> Option<&str> {
     let head = strip_nextest_try_prefix(trimmed);
-    let after_open = ["FAIL [", "TIMEOUT [", "ABORT [", "EXECFAIL [", "LEAK ["]
-        .iter()
-        .find_map(|prefix| head.strip_prefix(prefix))?;
+    let after_open = [
+        "FAIL [",
+        "TIMEOUT [",
+        "ABORT [",
+        "EXECFAIL [",
+        "LEAK-FAIL [",
+    ]
+    .iter()
+    .find_map(|prefix| head.strip_prefix(prefix))?;
     let (dur, after_close) = after_open.split_once(']')?;
     let dur = dur.trim();
     let target = after_close.trim();
@@ -74,8 +80,54 @@ pub(crate) fn extract_nextest_normalized_target(raw: &str) -> Option<String> {
     parse_nextest_fail_target(raw.trim()).map(normalize_nextest_target)
 }
 
-pub(crate) fn extract_nextest_skipped_target(line: &str) -> Option<String> {
-    let (_, target) = line.strip_prefix("SKIP [")?.split_once(']')?;
+fn nextest_duration(field: &str) -> bool {
+    field
+        .trim()
+        .strip_suffix('s')
+        .and_then(|elapsed| elapsed.parse::<f64>().ok())
+        .is_some_and(|seconds| seconds.is_finite() && seconds >= 0.0)
+}
+
+/// Only aligned reporter rows can end captured output. The counter is
+/// optional (--show-progress=none/bar), but consistent within a run.
+pub(crate) fn is_nextest_output_boundary(raw: &str, trimmed: &str, saw_counter: &mut bool) -> bool {
+    let Some((status, rest)) = trimmed.split_once(" [") else {
+        return false;
+    };
+    if raw.len() - raw.trim_start().len() != 12usize.saturating_sub(status.len()) {
+        return false;
+    }
+    if status == "Summary" {
+        return is_nextest_summary_line(trimmed);
+    }
+    let status = strip_nextest_try_prefix(status);
+    if !matches!(
+        status,
+        "PASS" | "FAIL" | "SLOW" | "LEAK" | "LEAK-FAIL" | "SKIP" | "TIMEOUT" | "ABORT" | "EXECFAIL"
+    ) {
+        return false;
+    }
+    let Some((duration, target)) = rest.split_once("] ") else {
+        return false;
+    };
+    if target.trim().is_empty() || (status != "SKIP" && !nextest_duration(duration)) {
+        return false;
+    }
+    let numbered = target
+        .strip_prefix('(')
+        .and_then(|suffix| suffix.split_once(')'))
+        .is_some_and(|(counter, _)| is_nextest_counter(counter));
+    *saw_counter |= numbered;
+    numbered || !*saw_counter
+}
+
+pub(crate) fn extract_nextest_case(line: &str, prefix: &str) -> Option<String> {
+    let line = strip_nextest_try_prefix(line);
+    let (elapsed, target) = line.strip_prefix(prefix)?.split_once(']')?;
+    // SKIP intentionally pads the time field with spaces.
+    if prefix != "SKIP [" && !nextest_duration(elapsed) {
+        return None;
+    }
     let target = normalize_nextest_target(target);
     (!target.is_empty()).then_some(target)
 }
@@ -117,6 +169,7 @@ fn is_nextest_status_boundary(trimmed: &str) -> bool {
         || is_nextest_starting_line(trimmed)
         || [
             "PASS [",
+            "LEAK [",
             "SLOW [",
             "SKIP [",
             "Summary [",

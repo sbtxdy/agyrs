@@ -9,8 +9,8 @@ use crate::line_budget::{
 };
 use crate::log_rules::{
     FailureLineSignal, PROTECTED_TAIL_LINES, TestEvidence, classify_failure_line,
-    is_test_runner_summary_line, mark_warning_section_lines, normalize_and_fold_failure_lines,
-    normalize_terminal_output, test_evidence,
+    failed_test_evidence, is_test_runner_summary_line, mark_warning_section_lines,
+    normalize_and_fold_failure_lines, normalize_terminal_output,
 };
 use crate::passing::{
     PASS_SUMMARY_MAX_CHARS, PASS_VERBATIM_MAX_CHARS, PASS_VERBATIM_MAX_LINES,
@@ -855,10 +855,7 @@ pub fn prepare_compact_command_output(
         let body_text = folded_lines.join("\n");
         let out = normalize_terminal_output(stdout);
         let err = normalize_terminal_output(stderr);
-        let lines: Vec<_> = out.lines().chain(err.lines()).map(str::trim).collect();
-        let mut tests = test_evidence(&lines, false);
-        // Failed runs may have stopped before the remaining suites started.
-        tests.ran = tests.ran.filter(|&ran| ran);
+        let tests = failed_test_evidence(&[&out, &err]);
         return PreparedCommandOutput {
             kind: PreparedKind::FailLines,
             body_text,

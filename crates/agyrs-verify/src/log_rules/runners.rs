@@ -4,24 +4,176 @@ use super::{
     OnceLock, Regex, node_tests, parse_cargo_test_result_line, parse_go_test_summary_count,
 };
 
+use crate::root_cause::{NextestOutputSection, parse_nextest_output_header};
+
+/// Both summary counts and named outcomes must ignore the same captured text.
+/// A new filter is created for each stream so one cannot mask the other.
+#[derive(Default)]
+pub(crate) struct CapturedOutput {
+    nextest: NextestOutputMode,
+    nextest_numbered: bool,
+    libtest: LibtestOutput,
+    success_payload: bool,
+}
+
+#[derive(Default)]
+enum NextestOutputMode {
+    #[default]
+    None,
+    Indented,
+    Labeled,
+}
+
+#[derive(Default)]
+enum LibtestOutput {
+    #[default]
+    None,
+    Running,
+    Captured,
+    Recap(u64),
+}
+
+pub(crate) fn libtest_start(line: &str) -> Option<u64> {
+    let (size, "test" | "tests") = line.strip_prefix("running ")?.split_once(' ')? else {
+        return None;
+    };
+    size.parse().ok()
+}
+
+impl CapturedOutput {
+    pub(crate) fn is_payload(&mut self, raw: &str, trimmed: &str) -> bool {
+        if trimmed.is_empty() {
+            return true;
+        }
+        let line = raw.trim_end();
+        // --show-output prints two "successes:" headings. Only the second
+        // introduces the list of successful names followed by the real footer
+        // (or by the failures section in a mixed run).
+        if matches!(
+            self.libtest,
+            LibtestOutput::Captured | LibtestOutput::Recap(_)
+        ) {
+            if line == "successes:" {
+                self.libtest = LibtestOutput::Recap(0);
+                return true;
+            }
+            self.success_payload |= line.starts_with("---- ") && line.ends_with(" stdout ----");
+            if let LibtestOutput::Recap(count) = &mut self.libtest {
+                if line.starts_with("    ") {
+                    *count += 1;
+                    return true;
+                }
+                // Even an all-failing run prints two empty headings. When a
+                // successful case emitted output the real list cannot be empty.
+                if (*count > 0 || !self.success_payload)
+                    && (line == "failures:"
+                        || (line.starts_with("test result:")
+                            && super::parse_cargo_target_result(line)
+                                .is_some_and(|r| r.passed == *count)))
+                {
+                    self.libtest = LibtestOutput::None;
+                    return false;
+                }
+                self.libtest = LibtestOutput::Captured;
+            }
+            return true;
+        }
+
+        let inside = match self.nextest {
+            NextestOutputMode::None => false,
+            NextestOutputMode::Indented => raw.starts_with("    ") || raw.starts_with('\t'),
+            NextestOutputMode::Labeled => true,
+        };
+        if !inside && trimmed.starts_with("Nextest run ID ") {
+            self.nextest_numbered = false;
+        }
+        let boundary =
+            crate::root_cause::is_nextest_output_boundary(raw, trimmed, &mut self.nextest_numbered);
+        if inside && !boundary {
+            return true;
+        }
+        if let Some(section) = parse_nextest_output_header(trimmed) {
+            self.nextest = match section {
+                // --no-output-indent wraps the stream name in dividers.
+                NextestOutputSection::Anonymous if !trimmed.starts_with(['─', '-']) => {
+                    NextestOutputMode::Indented
+                }
+                _ => NextestOutputMode::Labeled,
+            };
+            return true;
+        }
+        self.nextest = NextestOutputMode::None;
+        if libtest_start(line).is_some() {
+            self.libtest = LibtestOutput::Running;
+            self.success_payload = false;
+        } else if matches!(self.libtest, LibtestOutput::Running) {
+            if line == "successes:" {
+                self.libtest = LibtestOutput::Captured;
+                return true;
+            }
+            // A failure's captured stdout can itself quote "successes:".
+            // Libtest never opens a successes block after failures begin.
+            if line == "failures:" || line.starts_with("test result:") {
+                self.libtest = LibtestOutput::None;
+            }
+        }
+        false
+    }
+}
+
+pub(crate) fn failed_test_evidence(streams: &[&str]) -> TestEvidence {
+    let mut lines = Vec::new();
+    for stream in streams {
+        let mut captured = CapturedOutput::default();
+        for raw in stream.lines() {
+            let line = raw.trim();
+            if !captured.is_payload(raw, line) {
+                lines.push(line);
+            }
+        }
+    }
+    let mut tests = test_evidence(&lines, false);
+    // Failed runs may have stopped before the remaining suites started.
+    tests.ran = tests.ran.filter(|&ran| ran);
+    tests
+}
+
 #[derive(Default, Debug, Clone, Copy)]
 pub(crate) struct TestEvidence {
     pub ran: Option<bool>,
     pub count: Option<u64>,
     pub ambiguous: bool,
     pub reported_failure: bool,
+    pub nextest_failures: Option<u64>,
     pub empty_go_packages: usize,
     pub check_skips: bool,
     pub node: super::node::NodeTests,
 }
 
-pub(crate) fn nextest_skip_count(line: &str) -> Option<u64> {
+/// Completed cases reported by nextest, excluding retry details.
+#[derive(Default)]
+pub(crate) struct NextestCounts {
+    pub passed: u64,
+    pub failed: u64,
+    pub skipped: u64,
+}
+
+pub(crate) fn nextest_counts(line: &str) -> Option<NextestCounts> {
     let (_, totals) = line.strip_prefix("Summary [")?.split_once(" run:")?;
-    totals.split(',').find_map(|part| {
-        let (count, label) = part.trim().split_once(' ')?;
-        label.strip_prefix("skipped")?;
-        count.parse().ok()
-    })
+    let mut counts = NextestCounts::default();
+    for part in totals.split(',') {
+        let mut words = part.split_whitespace();
+        let Some(count) = words.next().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        match words.next() {
+            Some("passed") => counts.passed = count,
+            Some("failed") => counts.failed = count,
+            Some("skipped") => counts.skipped = count,
+            _ => {}
+        }
+    }
+    Some(counts)
 }
 
 /// go test -json interleaves packages. Each event carries a package and
@@ -29,6 +181,7 @@ pub(crate) fn nextest_skip_count(line: &str) -> Option<u64> {
 pub(crate) enum GoTestEvent {
     Pass {
         package: String,
+        name: String,
     },
     Fail {
         package: String,
@@ -52,8 +205,9 @@ pub(crate) fn go_test_event(line: &str) -> Option<GoTestEvent> {
     let package = event["Package"].as_str().filter(|pkg| !pkg.is_empty())?;
     let name = event["Test"].as_str().filter(|name| !name.is_empty());
     Some(match event["Action"].as_str()? {
-        "pass" if name.is_some() => GoTestEvent::Pass {
+        "pass" => GoTestEvent::Pass {
             package: package.to_owned(),
+            name: name?.to_owned(),
         },
         "fail" => match name {
             Some(name) => GoTestEvent::Fail {
@@ -248,6 +402,57 @@ fn is_go_listed_stream(lines: &[&str]) -> bool {
     saw_listed_pkg
 }
 
+#[derive(Default)]
+struct GoPackage<'a> {
+    started: u64,
+    passed: u64,
+    failed: u64,
+    skipped: u64,
+    empty: bool,
+    serial: Option<&'a str>,
+    malformed: bool,
+}
+
+impl<'a> GoPackage<'a> {
+    fn observe(&mut self, line: &'a str) -> bool {
+        if let Some(name) = line.strip_prefix("=== RUN ").map(str::trim) {
+            // A second top-level RUN while the first is still serial can
+            // be a test quoting another test's output. t.Parallel emits PAUSE.
+            if let Some((parent, _)) = name.split_once('/') {
+                self.malformed |= self.serial.is_some_and(|current| parent != current);
+            } else {
+                self.malformed |= self.serial.replace(name).is_some();
+            }
+            self.started += 1;
+            return true;
+        }
+        let name = if let Some(name) = line.strip_prefix("--- PASS: ") {
+            self.passed += 1;
+            name
+        } else if let Some(name) = line.strip_prefix("--- FAIL: ") {
+            self.failed += 1;
+            name
+        } else if let Some(name) = line.strip_prefix("--- SKIP: ") {
+            self.skipped += 1;
+            name
+        } else if let Some(name) = line.strip_prefix("=== PAUSE ") {
+            name
+        } else {
+            return false;
+        };
+        if name.split_whitespace().next() == self.serial {
+            self.serial = None;
+        }
+        true
+    }
+
+    fn inconsistent(&self) -> bool {
+        self.malformed
+            || self.serial.is_some()
+            || (self.started > 0 && self.started != self.passed + self.failed + self.skipped)
+    }
+}
+
 pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
     let node = node_tests(lines);
     let go_listed_stream = is_go_listed_stream(lines);
@@ -257,9 +462,11 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
     let mut other_runner = false;
     let mut incomplete_count = has_gap || node.incomplete || node.possible_files > 0;
     let mut collection = false;
-    let mut go_outcomes = 0u64;
+    let mut go = GoPackage::default();
     let mut empty_go_packages = 0;
-    let mut go_empty = false;
+    let mut nextest_summary = false;
+    let mut nextest_failures = None::<u64>;
+    let mut duplicate_summary = false;
     let mut go_ambiguous = false;
     let mut check_skips = false;
     let mut reported_failure = node.failed;
@@ -269,7 +476,11 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
         if gate.in_tap_yaml() {
             continue;
         }
-        if let Some(event) = go_test_event(line) {
+        // A verbose test can print JSON fixtures. Only parse structured
+        // events outside plain-text package runs.
+        if go.started == 0
+            && let Some(event) = go_test_event(line)
+        {
             other_runner = true;
             reported_failure |= matches!(
                 event,
@@ -294,13 +505,30 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
             other_runner = true;
             zero = true;
             total.get_or_insert(0);
-            go_empty = true;
+            go.empty = true;
             continue;
         }
-        if line.starts_with("--- SKIP: ") {
-            check_skips = true;
+        if go.observe(line) {
+            check_skips |= go.skipped > 0;
             other_runner = true;
-            go_empty = true;
+            continue;
+        }
+        if line.starts_with("FAIL\t") {
+            // A non-verbose failure omits all passing cases. Only a complete
+            // verbose package can contribute an exact count on failure.
+            let package = std::mem::take(&mut go);
+            reported_failure |= failure_summary(line);
+            other_runner = true;
+            if package.started == 0 || package.failed == 0 || package.inconsistent() {
+                incomplete_count = true;
+            } else {
+                ran = true;
+                total = Some(
+                    total
+                        .unwrap_or_default()
+                        .saturating_add(package.passed + package.failed),
+                );
+            }
             continue;
         }
         if let Some(value) = parse_go_test_summary_count(line) {
@@ -308,9 +536,12 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
             // go test -list prints bare identifiers followed by the same "ok" row
             // as an executed package. Wrappers and GOFLAGS can also request a list.
             let direct_listed = index > 0 && is_go_listed_symbol(lines[index - 1]);
-            let no_outcomes = go_outcomes == 0 && (go_empty || direct_listed);
+            let package = std::mem::take(&mut go);
+            let go_outcomes = package.passed;
+            let no_outcomes =
+                go_outcomes == 0 && (package.empty || package.skipped > 0 || direct_listed);
+            incomplete_count |= package.inconsistent() || package.failed > 0;
             check_skips |= go_outcomes == 0;
-            go_empty = false;
             if value == 0 || no_outcomes {
                 // Count package rows, not their optional "testing: warning" preambles.
                 empty_go_packages += usize::from(line.contains('\t'));
@@ -331,16 +562,24 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
             ran = true;
             incomplete_count |= go_outcomes == 0;
             total = Some(total.unwrap_or_default().saturating_add(go_outcomes));
-            go_outcomes = 0;
             continue;
         }
-        if line.starts_with("--- PASS: ") {
-            other_runner = true;
-            go_outcomes += 1;
-            continue;
+        if line.starts_with("Nextest run ID ") {
+            nextest_summary = false;
         }
-        check_skips |=
-            line.starts_with("SKIP [") || nextest_skip_count(line).is_some_and(|count| count > 0);
+        if let Some(counts) = nextest_counts(line) {
+            // A single nextest invocation has exactly one summary. Even an
+            // aligned footer can have been printed inside captured output.
+            duplicate_summary |= nextest_summary;
+            nextest_summary = true;
+            nextest_failures = Some(
+                nextest_failures
+                    .unwrap_or_default()
+                    .saturating_add(counts.failed),
+            );
+            check_skips |= counts.skipped > 0;
+        }
+        check_skips |= line.starts_with("SKIP [");
         if line.starts_with("test ") && line.contains("ignored") {
             check_skips |= line.contains(" ... ignored")
                 || super::parse_cargo_target_result(line).is_some_and(|target| target.ignored > 0);
@@ -372,7 +611,7 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
             incomplete_count = true;
         }
     }
-    incomplete_count |= collection || go_outcomes > 0;
+    incomplete_count |= collection || go.passed > 0 || go.started > 0 || duplicate_summary;
     let ran = if ran {
         Some(true)
     } else if zero && !node.incomplete && !go_ambiguous && !collection && !has_gap {
@@ -413,8 +652,9 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
     TestEvidence {
         ran,
         count,
-        ambiguous: (node.incomplete || go_ambiguous) && ran.is_none(),
+        ambiguous: duplicate_summary || ((node.incomplete || go_ambiguous) && ran.is_none()),
         reported_failure,
+        nextest_failures,
         node,
         empty_go_packages,
         check_skips,
@@ -488,6 +728,28 @@ mod tests {
         ];
         assert_eq!(test_evidence(&mixed, false).count, Some(11));
         assert_eq!(test_evidence(&mixed, true).count, None);
+    }
+
+    #[test]
+    fn go_package_failures_finalize_their_own_verbose_counts() {
+        let lines = [
+            "=== RUN   TestPass",
+            "--- PASS: TestPass (0.00s)",
+            "=== RUN   TestBad",
+            "--- FAIL: TestBad (0.00s)",
+            "FAIL",
+            "FAIL\tdemo/first\t0.01s",
+            "=== RUN   TestOther",
+            "--- PASS: TestOther (0.00s)",
+            "PASS",
+            "ok  \tdemo/second\t0.01s",
+        ];
+        assert_eq!(test_evidence(&lines[..6], false).count, Some(2));
+        let all = test_evidence(&lines, false);
+        assert!(all.reported_failure && !all.ambiguous);
+        assert_eq!(all.count, Some(3));
+        // Non-verbose package failures omit all passing cases.
+        assert_eq!(test_evidence(&lines[3..], false).count, None);
     }
 
     #[test]

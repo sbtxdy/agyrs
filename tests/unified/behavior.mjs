@@ -67,6 +67,12 @@ test('filtered success cannot resolve a previous failing test', options, async t
   assert.equal(report.test_count, 1)
   assert.equal(report.state, 'incomplete', 'filtered run cannot prove resolution')
   assert.equal(report.summary, null)
+  const sameName = await call(client, 'verify_delta', {
+    cwd: dir, baseline: first, current_id: await run('selected old', false),
+  })
+  assert.equal(sameName.isError, undefined, toolText(sameName))
+  assert.equal(sameName.structuredContent.state, 'incomplete', 'filtered run cannot prove resolution')
+  assert.equal(sameName.structuredContent.summary, null)
 })
 
 test('dedup requires the full requested range at the current revision', options, async t => {

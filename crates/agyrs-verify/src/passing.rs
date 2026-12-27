@@ -1,10 +1,9 @@
 //! Passing build/test output summarization, warning extraction, and nextest filtering.
 
 use crate::log_rules::{
-    CargoTestResult, TestEvidence, is_summary_line, node::summary_count,
+    CapturedOutput, CargoTestResult, TestEvidence, is_summary_line, node::summary_count,
     parse_cargo_test_result_line, strip_benign_zero_counts, test_evidence,
 };
-use crate::root_cause::{NextestOutputSection, parse_nextest_output_header};
 use agyrs_core::budget::{enforce_char_and_byte_budget, slice_safe_chars, slice_utf8_bytes};
 use std::fmt::Write;
 
@@ -65,69 +64,6 @@ fn is_truncation_gap_line(trimmed: &str) -> bool {
         .is_some_and(|count| count.parse::<u64>().is_ok_and(|n| n > 0))
 }
 
-fn is_nextest_starting_line(trimmed: &str) -> bool {
-    let Some(rest) = trimmed.strip_prefix("Starting ") else {
-        return false;
-    };
-    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-    digit_len > 0 && rest[digit_len..].starts_with(" test")
-}
-
-fn is_nextest_runner_line(trimmed: &str) -> bool {
-    (trimmed.chars().count() >= 8 && trimmed.chars().all(|c| c == '─'))
-        || is_nextest_starting_line(trimmed)
-        || [
-            "Summary [",
-            "Nextest run ID ",
-            "PASS [",
-            "FAIL [",
-            "SLOW [",
-            "LEAK [",
-            "SKIP [",
-            "RETRY ",
-            "TRY ",
-            "TIMEOUT [",
-            "ABORT [",
-            "EXECFAIL [",
-            "Cancelling ",
-        ]
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
-}
-
-#[derive(Default)]
-pub(crate) enum NextestOutputMode {
-    #[default]
-    None,
-    Indented,
-    Labeled,
-}
-
-impl NextestOutputMode {
-    pub(crate) fn is_payload(&mut self, raw: &str, trimmed: &str) -> bool {
-        if trimmed.is_empty() {
-            return true;
-        }
-        if let Some(section) = parse_nextest_output_header(trimmed) {
-            *self = match section {
-                NextestOutputSection::Anonymous => Self::Indented,
-                NextestOutputSection::Labeled(_) => Self::Labeled,
-            };
-            return true;
-        }
-        let inside = match self {
-            Self::None => return false,
-            Self::Indented => raw.starts_with("    ") || raw.starts_with('\t'),
-            Self::Labeled => true,
-        };
-        if inside && !is_nextest_runner_line(trimmed) {
-            return true;
-        }
-        *self = Self::None;
-        false
-    }
-}
-
 pub(crate) fn prepare_passing_output(
     streams: &[&str],
     combined: &str,
@@ -138,7 +74,7 @@ pub(crate) fn prepare_passing_output(
     let mut has_gap = false;
 
     for &stream in streams {
-        let mut nextest_output = NextestOutputMode::None;
+        let mut captured = CapturedOutput::default();
         for raw_line in stream.split('\n') {
             let trimmed = raw_line.trim();
             if trimmed.is_empty() {
@@ -146,7 +82,7 @@ pub(crate) fn prepare_passing_output(
             }
             has_gap |= is_truncation_gap_line(trimmed);
             fallback_lines.push(trimmed);
-            if nextest_output.is_payload(raw_line, trimmed) {
+            if captured.is_payload(raw_line, trimmed) {
                 continue;
             }
             lines.push(trimmed);

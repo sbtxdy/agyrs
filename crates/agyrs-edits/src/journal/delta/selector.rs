@@ -78,8 +78,7 @@ fn option_has_inline_value(arg: &str) -> bool {
             .any(|short| arg.starts_with(short) && arg.len() > short.len())
 }
 
-fn cargo_test_index(args: &[String], index: usize) -> Option<(usize, bool)> {
-    let mut cursor = index + 1;
+fn cargo_test_index(args: &[String], mut cursor: usize) -> Option<(usize, bool)> {
     if args.get(cursor).is_some_and(|arg| arg.starts_with('+')) {
         cursor += 1;
     }
@@ -91,7 +90,7 @@ fn cargo_test_index(args: &[String], index: usize) -> Option<(usize, bool)> {
             }
             _ => {}
         }
-        if cargo_option_takes_value(arg) {
+        if arg == "-C" || cargo_option_takes_value(arg) {
             cursor += if option_has_inline_value(arg) { 1 } else { 2 };
         } else if arg.starts_with('-') {
             cursor += 1;
@@ -100,6 +99,93 @@ fn cargo_test_index(args: &[String], index: usize) -> Option<(usize, bool)> {
         }
     }
     None
+}
+
+// Filter detection tolerates unfamiliar flags. Inferring a package from
+// the command requires a known global prefix, without package selectors.
+fn cargo_global_option(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--locked" | "--offline" | "--frozen" | "--quiet" | "-q" | "--verbose"
+    ) || arg
+        .strip_prefix("-v")
+        .is_some_and(|tail| tail.bytes().all(|b| b == b'v'))
+        || option_value_is(arg, "--color", &[])
+        || option_value_is(arg, "--config", &[])
+        || arg.starts_with("-C")
+        || arg.starts_with("-Z")
+}
+
+/// Libtest success rows omit the package. Only a direct, single-package
+/// invocation can supply that part of the identity for an unqualified row.
+pub(super) fn single_cargo_package(command: &str, native: Option<&[String]>) -> Option<String> {
+    let words;
+    let (program, args) = if let Some(args) = native {
+        (command, args)
+    } else {
+        // Do not infer a package from shell syntax that can expand into more
+        // arguments (for example, Bash --{package=other,release}).
+        if !command
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || " \t_./\\:=-+,'\"".contains(ch))
+        {
+            return None;
+        }
+        words = command_words(command);
+        let (program, args) = words.split_first()?;
+        // Bash can turn --pack\age=other into a second selector. Keep
+        // backslashes in executable paths, filenames and option values.
+        if args.iter().any(|arg| {
+            let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+            flag.trim_start_matches('\\').starts_with('-') && flag.contains('\\')
+        }) {
+            return None;
+        }
+        (program.as_str(), args)
+    };
+    if !executable_is(program, "cargo") {
+        return None;
+    }
+    let (test_index, false) = cargo_test_index(args, 0)? else {
+        return None;
+    };
+    if args[..test_index]
+        .iter()
+        .any(|arg| arg.starts_with('-') && !cargo_global_option(arg))
+    {
+        return None;
+    }
+    let mut package = None;
+    let mut args = args[test_index + 1..].iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let name = match arg {
+            "--" => break,
+            "--workspace" | "--all" | "--exclude" => return None,
+            _ if arg.starts_with("--exclude=") => return None,
+            "-p" | "--package" => args.next()?,
+            _ => match arg
+                .strip_prefix("--package=")
+                .or_else(|| arg.strip_prefix("-p"))
+            {
+                Some(value) => value,
+                // Cargo accepts bundled short flags such as -rpother.
+                None if arg.starts_with('-') && !arg.starts_with("--") && arg.contains('p') => {
+                    return None;
+                }
+                None => continue,
+            },
+        };
+        if package.is_some()
+            || name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return None;
+        }
+        package = Some(name.to_owned());
+    }
+    package
 }
 
 fn libtest_args_are_filtered(args: &[String]) -> bool {
@@ -130,94 +216,82 @@ fn libtest_args_are_filtered(args: &[String]) -> bool {
 }
 
 fn cargo_test_args_before_separator_are_filtered(args: &[String], nextest: bool) -> bool {
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        if nextest && arg == "--partition" {
-            let Some(value) = args.get(index + 1).map(String::as_str) else {
-                return true;
-            };
-            if partition_is_partial(Some(value)) {
-                return true;
-            }
-            index += 2;
-            continue;
-        }
-        if nextest && let Some(value) = arg.strip_prefix("--partition=") {
-            if partition_is_partial(Some(value)) {
-                return true;
-            }
-            index += 1;
-            continue;
-        }
-        if nextest && arg == "--run-ignored" {
-            let Some(value) = args.get(index + 1).map(String::as_str) else {
-                return true;
-            };
-            if value == "ignored-only" {
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if nextest {
+            let (name, inline) = arg
+                .split_once('=')
+                .map_or((arg, None), |(name, value)| (name, Some(value)));
+            // Only -v and -r can precede a value-taking short flag. In
+            // -vPRelease the R belongs to the profile, unlike -vRlatest.
+            let short = name
+                .strip_prefix('-')
+                .map(|s| s.trim_start_matches(['v', 'r']));
+            if matches!(name, "--filterset" | "--filter-expr" | "--rerun")
+                || short.is_some_and(|s| s.starts_with(['E', 'R']))
+            {
                 return true;
             }
-            index += 2;
-            continue;
-        }
-        if nextest && let Some(value) = arg.strip_prefix("--run-ignored=") {
-            if value == "ignored-only" {
-                return true;
+            if nextest_option_takes_value(name)
+                || matches!(short, Some("P" | "j" | "p" | "F" | "Z"))
+            {
+                let Some(value) = inline.or_else(|| args.next()) else {
+                    return true;
+                };
+                let filtered = match name {
+                    "--partition" => partition_is_partial(Some(value)),
+                    // Both "only" and the legacy "ignored-only" select a subset.
+                    "--run-ignored" => !matches!(value, "default" | "all"),
+                    "--platform-filter" => value != "any",
+                    // A missing value must not consume a selector. Thread counts can be negative.
+                    _ => {
+                        value.is_empty()
+                            || (inline.is_none()
+                                && value.starts_with('-')
+                                && value.parse::<i32>().is_err())
+                    }
+                };
+                if filtered {
+                    return true;
+                }
+                continue;
             }
-            index += 1;
-            continue;
-        }
-        if nextest
-            && (arg == "-E"
-                || (arg.starts_with("-E") && arg.len() > 2)
-                || arg == "--filter-expr"
-                || arg.starts_with("--filter-expr="))
-        {
-            return true;
-        }
-        if arg == "--" {
-            return libtest_args_are_filtered(&args[index + 1..]);
         }
         if cargo_option_takes_value(arg) {
-            index += if option_has_inline_value(arg) { 1 } else { 2 };
-            continue;
+            if !option_has_inline_value(arg) {
+                args.next();
+            }
+        } else if !arg.starts_with('-') {
+            return true;
         }
-        if nextest && nextest_option_takes_value(arg) {
-            index += if option_has_inline_value(arg) { 1 } else { 2 };
-            continue;
-        }
-        if arg.starts_with('-') {
-            index += 1;
-            continue;
-        }
-        return true;
     }
     false
 }
 
-fn nextest_option_takes_value(arg: &str) -> bool {
-    [
-        "--status-level",
-        "--final-status-level",
-        "--failure-output",
-        "--success-output",
-        "--no-tests",
-        "--test-threads",
-        "--retries",
-        "--store-dir",
-        "--target-dir",
-        "--cargo-profile",
-        "--build-jobs",
-        "--run-ignored",
-        "--config-file",
-        "--archive-file",
-        "--archive-format",
-        "--workspace-remap",
-        "--message-format",
-        "--color",
-    ]
-    .iter()
-    .any(|option| option_value_is(arg, option, &[]))
+fn nextest_option_takes_value(name: &str) -> bool {
+    matches!(
+        name,
+        "--partition"
+            | "--run-ignored"
+            | "--platform-filter"
+            | "--profile"
+            | "--show-progress"
+            | "--max-fail"
+            | "--status-level"
+            | "--final-status-level"
+            | "--failure-output"
+            | "--success-output"
+            | "--no-tests"
+            | "--test-threads"
+            | "--retries"
+            | "--store-dir"
+            | "--cargo-profile"
+            | "--build-jobs"
+            | "--config-file"
+            | "--archive-file"
+            | "--archive-format"
+            | "--workspace-remap"
+    )
 }
 
 fn cargo_test_is_filtered(args: &[String], test_index: usize, nextest: bool) -> bool {
@@ -282,7 +356,7 @@ fn go_test_is_filtered(args: &[String], index: usize) -> bool {
     })
 }
 
-fn go_flags_value(args: &[String], index: usize) -> Option<&str> {
+fn env_assignment<'a>(args: &'a [String], index: usize, variable: &str) -> Option<&'a str> {
     let arg = args.get(index)?.trim_end_matches(';');
     let (name, value) = if let Some((name, value)) = arg.split_once('=') {
         (name, Some(value))
@@ -295,7 +369,7 @@ fn go_flags_value(args: &[String], index: usize) -> Option<&str> {
         Some(_) => return None,
         None => name,
     };
-    if !name.eq_ignore_ascii_case("GOFLAGS") {
+    if !name.eq_ignore_ascii_case(variable) {
         return None;
     }
     if let Some(value) = value.filter(|value| !value.is_empty()) {
@@ -320,7 +394,7 @@ fn go_flags_value(args: &[String], index: usize) -> Option<&str> {
 
 fn go_flags_have_selector(args: &[String]) -> bool {
     args.iter().enumerate().any(|(index, _)| {
-        go_flags_value(args, index).is_some_and(|value| {
+        env_assignment(args, index, "GOFLAGS").is_some_and(|value| {
             value
                 .trim_end_matches(';')
                 .split_whitespace()
@@ -499,7 +573,7 @@ fn args_have_partial_test_selector(
             return true;
         }
         if executable_is(arg, "cargo")
-            && let Some((test_index, nextest)) = cargo_test_index(args, index)
+            && let Some((test_index, nextest)) = cargo_test_index(args, index + 1)
             && cargo_test_is_filtered(args, test_index, nextest)
         {
             return true;
@@ -522,12 +596,111 @@ pub(super) fn has_partial_test_selector(command: &str) -> bool {
     args_have_partial_test_selector(&command_words(command), 0, false)
 }
 
-pub(super) fn native_has_partial_test_selector(program: &str, args: &[String]) -> bool {
+fn native_words(program: &str, args: &[String]) -> Vec<String> {
     let mut words = Vec::with_capacity(1 + args.len());
     words.push(program.to_owned());
     words.extend_from_slice(args);
     join_pwsh_command(&mut words);
-    args_have_partial_test_selector(&words, 0, false)
+    words
+}
+
+pub(super) fn native_has_partial_test_selector(program: &str, args: &[String]) -> bool {
+    args_have_partial_test_selector(&native_words(program, args), 0, false)
+}
+
+fn uncaptured_in(args: &[String], depth: u8) -> bool {
+    args.iter().enumerate().any(|(index, word)| {
+        matches!(word.as_str(), "--nocapture" | "--no-capture")
+            || env_assignment(args, index, "RUST_TEST_NOCAPTURE")
+                .is_some_and(|value| !matches!(value.trim_end_matches(';'), "" | "0"))
+            || wrapped_shell_script(args, index).is_some_and(|script| {
+                depth >= 8 || uncaptured_in(&command_words(script), depth + 1)
+            })
+    })
+}
+
+/// Uncaptured libtest output can splice arbitrary text into a real result line.
+pub(super) fn uncaptured_libtest(command: &str, native: Option<&[String]>) -> bool {
+    std::env::var_os("RUST_TEST_NOCAPTURE").is_some_and(|v| !v.is_empty() && v != "0")
+        || match native {
+            Some(args) => uncaptured_in(&native_words(command, args), 0),
+            None => uncaptured_in(&command_words(command), 0),
+        }
+}
+
+#[test]
+fn native_cargo_package_requires_a_direct_unambiguous_test_command() {
+    let select = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        single_cargo_package("C:/Program Files/Cargo/cargo.EXE", Some(&args))
+    };
+    assert_eq!(
+        select(&[
+            "+stable",
+            "--frozen",
+            "--config",
+            "test",
+            "--color=never",
+            "test",
+            "-pdemo"
+        ]),
+        Some("demo".into()),
+    );
+    for args in [
+        &["--locked", "nextest", "run", "-p", "demo"][..],
+        &["--workspace", "test", "-p", "demo"],
+        &["-p", "other", "test", "-p", "demo"],
+        &["--", "test", "-p", "demo"],
+        &["--locked", "test", "--all", "-p", "demo"],
+        &["--locked", "test", "--exclude=other", "-p", "demo"],
+        &["--locked", "test", "-p", "demo", "-rpother"],
+        &["+stable", "test", "--", "-p", "demo"],
+        &["--offline", "test", "--package=demo --package=other"],
+    ] {
+        assert_eq!(select(args), None, "{args:?}");
+    }
+}
+
+#[test]
+fn nextest_option_values_do_not_mask_or_create_selectors() {
+    for (tail, filtered) in [
+        ("--show-progress none", false),
+        ("--show-progress bar -P default", false),
+        ("--show-progress counter --max-fail 2", false),
+        ("--show-progress=none -Pdefault --max-fail=5:wait", false),
+        ("--run-ignored all --profile default --max-fail all", false),
+        ("--run-ignored only", true),
+        ("--run-ignored=only", true),
+        ("--show-progress none -Etest(smoke)", true),
+        ("--show-progress=none smoke", true),
+        ("-Pdefault smoke", true),
+        ("-P default --filterset=test(smoke)", true),
+        ("--max-fail 2 --partition=count:1/2", true),
+        ("--max-fail=2 -- --skip smoke", true),
+        ("--show-progress -Etest(smoke)", true),
+        ("--run-ignored --filterset=test(smoke)", true),
+        ("--rerun=latest", true),
+        ("-Rlatest", true),
+        ("-vEtest(smoke)", true),
+        ("-vRlatest", true),
+        ("-rvP default --test-threads -1", false),
+        ("-vPRelease", false),
+        ("--platform-filter=host", true),
+        ("--platform-filter any", false),
+    ] {
+        let args = format!("nextest run {tail}");
+        assert_eq!(
+            has_partial_test_selector(&format!("cargo {args}")),
+            filtered,
+            "{tail}"
+        );
+        let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(
+            native_has_partial_test_selector("cargo.exe", &args),
+            filtered,
+            "{tail}"
+        );
+    }
 }
 
 #[test]

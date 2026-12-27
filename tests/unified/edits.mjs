@@ -897,6 +897,52 @@ test('verify_delta does not resolve failed Node tests by skipping them', options
   }
 })
 
+for (const reporter of ['tap', 'spec']) {
+  test(`verify_delta needs the original failing test to pass without filters (${reporter})`, options, async t => {
+    const { client, dir } = await connect(t)
+    const run = async (cases, fail, baseline) => {
+      writeFileSync(join(dir, 'cases.mjs'), "import test, {describe} from 'node:test'\n" + cases.join('\n'))
+      const result = await shell(client, 'exec', {
+        cwd: dir, command: `node --test --test-reporter=${reporter} cases.mjs`, verify_record: true,
+      })
+      assert.equal(result.exit_code, fail ? 1 : 0, JSON.stringify(result))
+      const delta = await call(client, 'verify_delta', {
+        cwd: dir, baseline, current_id: result.verify_record.current_id,
+      })
+      assert.equal(delta.isError, undefined, text(delta))
+      assert.equal(delta.structuredContent.test_count, cases.length, text(delta))
+      return delta.structuredContent
+    }
+    const fail = "test('rollback', () => { throw 'fixture failure' })"
+    const pass = "test('rollback', () => {})"
+    const other = "test('login', () => {})"
+    const before = await run([fail], true)
+    const replaced = await run([other], false, before.current)
+    const fixed = await run([pass], false, before.current)
+    assert.equal(fixed.summary?.resolved, 1, JSON.stringify(fixed))
+    assert.equal(replaced.baseline, before.current)
+    assert.equal(replaced.state, 'incomplete', JSON.stringify(replaced))
+    assert.equal(replaced.summary, null)
+    const suite = await run([`describe('rollback', () => ${other})`], false, before.current)
+    assert.equal(suite.state, 'incomplete', JSON.stringify(suite))
+    const grouped = await run([`describe('outer', () => ${fail})`], true)
+    const repaired = await run([`describe('outer', () => ${pass})`], false, grouped.current)
+    assert.equal(repaired.state, 'compared', JSON.stringify(repaired))
+    for (const [original, next] of [
+      [[fail, fail], [pass, other]],
+      [[fail, pass], [other, pass]],
+      [[fail, other], [pass, pass]],
+      [[`describe('A', () => ${fail})`, `describe('B', () => ${other})`],
+        [`describe('A', () => ${other})`, `describe('B', () => ${pass})`]],
+    ]) {
+      const base = await run(original, true)
+      const ambiguous = await run(next, false, base.current)
+      assert.equal(ambiguous.state, 'incomplete', JSON.stringify(ambiguous))
+      assert.equal(ambiguous.summary, null)
+    }
+  })
+}
+
 test('a replacement Node test cannot mask a skipped failure at equal counts', options, async t => {
   const { client, dir } = await connect(t)
   for (const reporter of ['tap', 'spec']) {

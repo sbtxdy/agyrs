@@ -67,6 +67,291 @@ async fn equal_count_with_another_test_failure_does_not_prove_the_old_failure_ra
     assert_eq!(report.test_count_drop, None);
 }
 
+async fn capture_delta_log(
+    root: &Path,
+    command: &str,
+    stdout: String,
+    stderr: String,
+    code: i32,
+) -> String {
+    let run = Recording::begin(root, Some("selectors"), command, "bash", root)
+        .await
+        .unwrap();
+    let id = run.id().to_owned();
+    let executed = agyrs_verify::prepare_executed_verify(
+        command,
+        agyrs_core::process::ExecOutput {
+            stdout,
+            stderr,
+            exit_code: Some(code),
+            timed_out: false,
+            error: None,
+        },
+        10,
+        4096,
+    );
+    run.finish(agyrs_verify::delta::observe(&executed, false))
+        .await
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn unfiltered_delta_requires_the_failed_case_in_the_passing_run() {
+    let dir = TestDir::new("delta-pass-identities");
+    let root = dir.path();
+    let mut wrongly_resolved = Vec::new();
+    for (command, failure, pass, stderr, rerun) in [
+        (
+            "cargo test --test left",
+            "running 1 test\ntest smoke ... FAILED\ntest result: FAILED. 0 passed; 1 failed",
+            "running 1 test\ntest smoke ... ok\ntest result: ok. 1 passed; 0 failed",
+            "Running tests/left.rs (target/debug/deps/left.exe)\n",
+            "error: test failed, to rerun pass `--test left`",
+        ),
+        (
+            "cargo test --lib",
+            "running 1 test\ntest smoke ... FAILED\ntest result: FAILED. 0 passed; 1 failed",
+            "running 1 test\ntest smoke ... ok\ntest result: ok. 1 passed; 0 failed",
+            "Running unittests src/lib.rs (target/debug/deps/demo.exe)\n",
+            "error: test failed, to rerun pass `--lib`",
+        ),
+        (
+            "cargo test --doc",
+            "running 1 test\ntest src/lib.rs - smoke (line 3) ... FAILED\ntest result: FAILED. 0 passed; 1 failed",
+            "running 1 test\ntest src/lib.rs - smoke (line 7) ... ok\ntest result: ok. 1 passed; 0 failed",
+            "Doc-tests demo\n",
+            "error: doctest failed, to rerun pass `--doc`",
+        ),
+        (
+            "cargo nextest run --show-progress none -P default --max-fail 2",
+            "FAIL [ 0.01s] (1/1) demo smoke\nSummary [ 0.01s] 1 test run: 1 failed, 0 skipped",
+            "PASS [ 0.02s] (1/1) demo smoke\nSummary [ 0.02s] 1 test run: 1 passed, 0 skipped",
+            "",
+            "",
+        ),
+        (
+            "go test -v",
+            "--- FAIL: Test_smoke (0.00s)\nFAIL\nFAIL\texample.org/demo\t0.01s",
+            "--- PASS: Test_smoke (0.00s)\nPASS\nok  \texample.org/demo\t0.01s",
+            "",
+            "",
+        ),
+        (
+            "go test -json",
+            r#"{"Action":"fail","Package":"example.org/demo","Test":"Test_smoke"}"#,
+            r#"{"Action":"pass","Package":"example.org/demo","Test":"Test_smoke"}"#,
+            "",
+            "",
+        ),
+    ] {
+        let baseline =
+            capture_delta_log(root, command, failure.into(), format!("{stderr}{rerun}"), 1).await;
+        for replaced in [false, true] {
+            let log = if replaced {
+                pass.replace("smoke", "other")
+            } else {
+                pass.to_owned()
+            };
+            let current = capture_delta_log(root, command, log, stderr.into(), 0).await;
+            let report = report_selected(
+                root,
+                Some("selectors"),
+                None,
+                Some(baseline.clone()),
+                Some(current),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.test_count, Some(1), "{command}");
+            if replaced {
+                if report.state != "incomplete" || report.summary.is_some() {
+                    wrongly_resolved.push(command);
+                }
+            } else {
+                assert_eq!(report.summary.map(|s| s.resolved), Some(1), "{command}");
+            }
+        }
+    }
+    assert!(
+        wrongly_resolved.is_empty(),
+        "wrongly resolved: {wrongly_resolved:?}"
+    );
+}
+
+#[tokio::test]
+async fn unframed_libtest_output_cannot_certify_a_disappearing_test() {
+    let dir = TestDir::new("delta-unframed");
+    let root = dir.path();
+    let target = "Running unittests src/lib.rs (target/debug/deps/demo.exe)\n";
+    let failed = "running 1 test\ntest smoke ... FAILED\ntest result: FAILED. 0 passed; 1 failed";
+    // A print! with no trailing newline can prefix the real result with another
+    // runner's marker. Exactly one apparent libtest pass still fits the summary.
+    let spoof = "running 1 test\ntest smoke ... ok\n=== RUN   test live ... ok\n\ntest result: ok. 1 passed; 0 failed";
+    for command in [
+        "cargo test --lib -- --nocapture",
+        "bash -c 'cargo test --lib -- --no-capture'",
+        "$env:RUST_TEST_NOCAPTURE = 1; cargo test --lib",
+    ] {
+        let rerun = format!("{target}error: test failed, to rerun pass `--lib`");
+        capture_delta_log(root, command, failed.into(), rerun, 1).await;
+        capture_delta_log(root, command, spoof.into(), target.into(), 0).await;
+        let delta = report(root, Some("selectors"), None, None).await.unwrap();
+        assert_eq!(delta.state, "incomplete", "{command}");
+        assert!(delta.summary.is_none());
+    }
+}
+
+#[tokio::test]
+async fn cargo_unqualified_pass_needs_the_single_matching_package() {
+    let dir = TestDir::new("delta-package-scope");
+    let root = dir.path();
+    let target = "Running unittests src/lib.rs (target/debug/deps/demo.exe)\n";
+    for (command, expected) in [
+        ("cargo test --workspace --lib", None),
+        ("cargo test -p demo -p other --lib", None),
+        ("cargo test -p demo --lib --{package=other,release}", None),
+        ("cargo test -p demo --lib -rpother", None),
+        ("cargo test -p other --lib", None),
+        (
+            "cargo test -p demo --lib && cargo test -p other --lib",
+            None,
+        ),
+        ("cargo test -p demo --lib", Some(1)),
+        ("cargo test --package=demo --lib", Some(1)),
+        ("cargo --locked test -p demo --lib", Some(1)),
+        (
+            "cargo +stable --offline --color never --config net.offline=true test --package=demo --lib",
+            Some(1),
+        ),
+        (r"cargo --locked test -p demo --pack\age=other --lib", None),
+        (
+            r"cargo --locked test -p demo --manifest-path='src\Cargo.toml' --lib",
+            Some(1),
+        ),
+        ("cargo --locked test -p demo --workspace --lib", None),
+        ("cargo +stable test -p demo --package=other --lib", None),
+        (
+            "cargo --locked test -p demo --lib && cargo test -p other",
+            None,
+        ),
+    ] {
+        let failed =
+            "running 1 test\ntest smoke ... FAILED\ntest result: FAILED. 0 passed; 1 failed";
+        let passed = "running 1 test\ntest smoke ... ok\ntest result: ok. 1 passed; 0 failed";
+        let rerun = format!("{target}error: test failed, to rerun pass `-p demo --lib`");
+        capture_delta_log(root, command, failed.into(), rerun, 1).await;
+        capture_delta_log(root, command, passed.into(), target.into(), 0).await;
+        let delta = report(root, Some("selectors"), None, None).await.unwrap();
+        assert_eq!(delta.summary.map(|s| s.resolved), expected, "{command}");
+        if expected.is_none() {
+            assert_eq!(delta.state, "incomplete", "{command}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pytest_failure_identity_does_not_depend_on_the_display_category() {
+    let dir = TestDir::new("delta-pytest-category");
+    let root = dir.path();
+    let command = "pytest -q";
+    let failure = "FAILED tests/test_ruff.py::test_rollback - AssertionError\n1 failed in 0.03s";
+    capture_delta_log(root, command, failure.into(), String::new(), 1).await;
+    capture_delta_log(root, command, "1 passed in 0.03s".into(), String::new(), 0).await;
+    let delta = report(root, Some("selectors"), None, None).await.unwrap();
+    assert_eq!(delta.state, "incomplete");
+    assert!(delta.summary.is_none());
+    Scope::new(root, Some("selectors"))
+        .with_history(|session, mut history| {
+            let base = &mut history.runs[0];
+            base.fingerprint_version = 4;
+            base.tests = "unknown".into();
+            base.test_count = None;
+            base.runner_test_failures = Some(BTreeSet::new());
+            base.errors = BTreeSet::from([sha256_hex(b"test tests/test_ruff.py::test_rollback")]);
+            for tests in ["ran", "unknown"] {
+                history.runs[1].tests = tests.into();
+                if tests == "unknown" {
+                    history.runs[1].test_count = None;
+                }
+                let source = history.runs[1].source.as_deref();
+                let report = compare(&history, session, source, None, None);
+                assert_eq!(report.state, "incomplete", "{tests}");
+                assert!(report.summary.is_none());
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn generic_failures_fit_the_history_budget_without_duplicate_hashes() {
+    let dir = TestDir::new("delta-many-pytest-failures");
+    let root = dir.path();
+    let mut log: String = (0..256)
+        .map(|i| format!("FAILED tests/test_x.py::test_{i} - AssertionError\n"))
+        .collect();
+    log.push_str("256 failed in 0.03s\n");
+    capture_delta_log(root, "pytest -q", log, String::new(), 1).await;
+    Scope::new(root, Some("selectors"))
+        .with_history(|_, history| {
+            let run = &history.runs[0];
+            assert_eq!(run.errors.len(), 256);
+            assert!(serde_json::to_vec(run).unwrap().len() * MAX_HISTORY < MAX_STATE as usize);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn scoped_node_failures_fit_history_without_a_second_copy_of_each_identity() {
+    let dir = TestDir::new("delta-nested-node-budget");
+    let root = dir.path();
+    let mut log = String::from("▶ outer\n");
+    for i in 0..255 {
+        log.push_str(&format!("  ✖ case{i} (1ms)\n"));
+    }
+    log.push_str("✖ outer (2ms)\nℹ tests 255\nℹ suites 1\nℹ pass 0\nℹ fail 255\n");
+    capture_delta_log(root, "node --test", log, String::new(), 1).await;
+    Scope::new(root, Some("selectors"))
+        .with_history(|_, history| {
+            let run = &history.runs[0];
+            assert_eq!(run.errors.len(), 256);
+            assert!(run.errors.iter().all(|id| run.is_test_failure(id)));
+            assert!(serde_json::to_vec(run).unwrap().len() * MAX_HISTORY < MAX_STATE as usize);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn passing_large_suites_does_not_duplicate_failure_sets_in_history() {
+    let dir = TestDir::new("delta-confirmation-budget");
+    let root = dir.path();
+    let command = "node --test";
+    let log = |fail| {
+        let (mark, passed, failed) = if fail {
+            ("✖", 0, 256)
+        } else {
+            ("✔", 256, 0)
+        };
+        let mut text: String = (0..256)
+            .map(|i| format!("{mark} case{i} (1ms)\n"))
+            .collect();
+        text.push_str(&format!("ℹ tests 256\nℹ pass {passed}\nℹ fail {failed}\n"));
+        text
+    };
+    let first = capture_delta_log(root, command, log(true), String::new(), 1).await;
+    for index in 1..MAX_HISTORY {
+        let fail = index < 9;
+        capture_delta_log(root, command, log(fail), String::new(), i32::from(fail)).await;
+    }
+    let delta = report(root, Some("selectors"), None, Some(first))
+        .await
+        .unwrap();
+    assert_eq!(delta.summary.map(|s| s.resolved), Some(256));
+}
+
 #[tokio::test]
 async fn go_package_build_failure_cannot_resolve_an_unreported_test_failure() {
     let dir = TestDir::new("delta-go-package-build-failure");
@@ -338,6 +623,7 @@ async fn selector_variants_cannot_report_replaced_test_failures_as_resolved() {
         "GOFLAGS='-skip=TestFoo' bash -c 'go test ./pkg'",
         "$env:GOFLAGS += ' -skip=TestFoo'; bash -c 'go test ./pkg'",
         "cargo test -- --exclude-should-panic",
+        "cargo nextest run --run-ignored only",
         "cargo nextest run --run-ignored ignored-only",
         "cargo nextest run --run-ignored=ignored-only",
         "cargo +stable nextest run --partition count:1/2",

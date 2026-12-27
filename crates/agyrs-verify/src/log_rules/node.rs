@@ -10,6 +10,8 @@ pub(crate) struct NodeTests {
     pub empty_tap_suites: u64,
     pub incomplete: bool,
     pub total: u64,
+    pub suites: u64,
+    pub spec_tests_only: bool,
     pub executed_count: u64,
     pub passed_count: Option<u64>,
     pub skipped: u64,
@@ -240,6 +242,23 @@ impl TapGate {
         self.in_tap_yaml
     }
 
+    /// Call after handling SKIP/TODO, which can also be printed as successes.
+    pub(crate) fn passed_case<'a>(&self, line: &'a str) -> Option<&'a str> {
+        if self.in_tap_yaml {
+            return None;
+        }
+        if self.allows_tap()
+            && let Some(name) = tap_item(line, "ok ")
+        {
+            return Some(name);
+        }
+        let body = line.strip_prefix("✔ ")?;
+        static_re!(r"^(.+) \([0-9.]+m?s\)$")
+            .captures(body)?
+            .get(1)
+            .map(|m| m.as_str())
+    }
+
     pub(crate) fn outcome<'a>(&self, line: &'a str) -> Option<Outcome<'a>> {
         if self.allows_tap() {
             outcome(line)
@@ -274,6 +293,7 @@ pub(crate) fn node_tests(lines: &[&str]) -> NodeTests {
     let mut files = 0u64;
     let mut possible_files = 0u64;
     let mut skip_items = 0;
+    let mut spec_tests_only = true;
     let has_spec_summary = lines.iter().any(|line| spec_summary_count(line).is_some());
     let mut gate = TapGate::new(has_spec_summary);
     let mut recap = SpecRecap::default();
@@ -319,7 +339,7 @@ pub(crate) fn node_tests(lines: &[&str]) -> NodeTests {
         } else {
             tap_summary_count
         };
-        let mut suites = 0;
+        let mut suites = None;
         let mut pass = None;
         let mut fail = None;
         let mut skipped = None;
@@ -328,7 +348,7 @@ pub(crate) fn node_tests(lines: &[&str]) -> NodeTests {
         for (key, count) in lines[index + 1..].iter().map_while(|l| next_summary(l)) {
             match key {
                 "tests" => break,
-                "suites" => suites = count,
+                "suites" => suites = Some(count),
                 "pass" if count <= total => pass = Some(count),
                 "fail" if count <= total => fail = Some(count),
                 "skipped" => skipped = Some(count),
@@ -337,6 +357,12 @@ pub(crate) fn node_tests(lines: &[&str]) -> NodeTests {
                 _ => {}
             }
         }
+        if is_spec {
+            // Only explicit zeroes in every spec footer exclude describe().
+            spec_tests_only &= suites == Some(0);
+            result.spec_tests_only = spec_tests_only;
+        }
+        let suites = suites.unwrap_or_default();
         let passed = pass.unwrap_or_default();
         let placeholders = std::mem::take(&mut files).min(passed);
         let uncertain = std::mem::take(&mut possible_files).min(passed - placeholders);
@@ -365,6 +391,7 @@ pub(crate) fn node_tests(lines: &[&str]) -> NodeTests {
         }
         result.incomplete |= !ran && !zero;
         result.total = result.total.saturating_add(total - placeholders);
+        result.suites = result.suites.saturating_add(suites);
         result.executed_count = result
             .executed_count
             .saturating_add(confirmed.saturating_add(fail.unwrap_or_default()));

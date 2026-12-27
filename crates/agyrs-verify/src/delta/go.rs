@@ -3,11 +3,14 @@
 
 use super::{MAX_IDENTITIES, Observation, fingerprint};
 use crate::log_rules::GoTestEvent;
+use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(super) struct GoCases {
     failures: Vec<String>,
     skips: Vec<String>,
+    passes: Vec<String>,
+    started: BTreeSet<String>,
     verbose: bool,
 }
 
@@ -49,7 +52,12 @@ pub(super) fn record_event(
     collect_errors: bool,
 ) -> bool {
     match event {
-        GoTestEvent::Pass { .. } => true,
+        GoTestEvent::Pass { package, name } => {
+            result
+                .outcomes
+                .record_pass(&diagnostic(Some(&package), &name));
+            true
+        }
         GoTestEvent::Fail { package, name } if collect_errors => {
             record_failure(Some(&package), &name, result, samples)
         }
@@ -70,8 +78,26 @@ pub(super) fn record_event(
 }
 
 impl GoCases {
-    pub(super) fn observe(&mut self, line: &str) -> bool {
-        if line.starts_with("=== RUN ") || line.starts_with("--- PASS:") {
+    pub(super) fn in_verbose_run(&self) -> bool {
+        !self.started.is_empty()
+    }
+
+    pub(super) fn observe(&mut self, raw: &str) -> bool {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("--- PASS: ") {
+            // Only subtests have indented status rows. A test log can quote
+            // the exact same text as the go test reporter.
+            if let Some((name, time)) = rest.rsplit_once(" (")
+                && time.ends_with("s)")
+                && (raw.starts_with("---") || name.contains('/'))
+            {
+                self.passes.push(name.to_owned());
+            }
+            self.verbose = true;
+            return true;
+        }
+        if let Some(name) = raw.strip_prefix("=== RUN ") {
+            self.started.insert(name.trim().to_owned());
             self.verbose = true;
             return true;
         }
@@ -85,6 +111,7 @@ impl GoCases {
         };
         // Keep the first overflow so the shared cap reports incomplete.
         if let Some(case) = rest.split_whitespace().next()
+            && (self.started.is_empty() || self.started.contains(case))
             && cases.len() <= MAX_IDENTITIES
             && !cases.iter().any(|name| name == case)
         {
@@ -106,6 +133,15 @@ impl GoCases {
             && !cases.verbose
         {
             result.outcomes.opaque_go_package(pkg);
+        }
+        if package.is_some() {
+            for name in cases.passes {
+                // Preserve standalone outcome snippets, but require a matching
+                // start whenever the package supplies verbose RUN markers.
+                if cases.started.is_empty() || cases.started.contains(&name) {
+                    result.outcomes.record_pass(&diagnostic(package, &name));
+                }
+            }
         }
         for name in cases.skips {
             if !result.record_skip(fingerprint(&diagnostic(package, &name))) {

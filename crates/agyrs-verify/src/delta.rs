@@ -3,7 +3,7 @@ use crate::log_rules::node::{self, Outcome, SpecRecap, TapGate};
 use agyrs_core::rev::sha256_hex;
 use regex::Regex;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 mod go;
@@ -17,7 +17,7 @@ pub use outcomes::{TestOutcomes, skipped_state};
 
 /// Bump when diagnostic extraction or normalization changes stored identities.
 /// Version zero is reserved for records written before versioning.
-pub const FINGERPRINT_VERSION: u32 = 4;
+pub const FINGERPRINT_VERSION: u32 = 5;
 
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[mK]").expect("ANSI"));
 static POSITION: LazyLock<Regex> = LazyLock::new(|| {
@@ -107,7 +107,9 @@ impl Observation {
             return false;
         }
         let label = labels::label(diagnostic, &identity);
-        if label.starts_with("pester:") || label.starts_with("dotnet-test:") {
+        if diagnostic.starts_with("test ") {
+            self.outcomes.mark_test(&identity);
+        } else if label.starts_with("pester:") || label.starts_with("dotnet-test:") {
             self.outcomes.record_runner_test_failure(identity.clone());
         }
         if self.error_labels.len() < MAX_ERROR_LABELS {
@@ -153,11 +155,20 @@ fn cargo_error(line: &str) -> Option<String> {
     Some(text)
 }
 
+fn visible_line(raw: &str) -> Cow<'_, str> {
+    if raw.contains('\r') {
+        // Match the frame used by the summary after a progress redraw.
+        Cow::Owned(crate::log_rules::normalize_terminal_output(raw))
+    } else {
+        ANSI.replace_all(raw, "")
+    }
+}
+
 fn cargo_test_target(raw: &str) -> Option<String> {
     if raw.len() > 4096 || !raw.contains("to rerun pass") {
         return None;
     }
-    let clean = ANSI.replace_all(raw.trim(), "");
+    let clean = visible_line(raw.trim());
     let selector = clean
         .strip_prefix("error: test failed, to rerun pass `")
         .or_else(|| clean.strip_prefix("error: doctest failed, to rerun pass `"))?
@@ -173,31 +184,45 @@ fn cargo_target_recap(line: &str) -> bool {
         })
 }
 
-fn cargo_running_target(line: &str) -> Option<String> {
-    let command = line.strip_prefix("Running ")?;
-    let source = command
-        .split_once(" (")
-        .map_or(command, |(source, _)| source);
+fn cargo_running_target(source: &str) -> Option<String> {
     let source = source.replace('\\', "/");
+    if source == "unittests src/lib.rs" {
+        return Some("lib".into());
+    }
     let relative = source.strip_prefix("tests/")?;
     let file = relative.rsplit('/').next()?;
     let name = file.strip_suffix(".rs")?;
     (!name.is_empty() && !relative.contains('/')).then(|| format!("test:{name}"))
 }
 
-fn cargo_run_targets(stderr: &str) -> Vec<Option<String>> {
-    stderr
-        .lines()
-        .filter_map(|raw| {
-            let line = ANSI.replace_all(raw.trim(), "");
-            if line.starts_with("Running ") {
-                Some(cargo_running_target(line.trim()))
-            } else {
-                line.strip_prefix("Doc-tests ")
-                    .map(|package| Some(format!("doctest:{}", package.trim())))
+fn cargo_run_targets(stderr: &str) -> (Vec<Option<String>>, BTreeSet<String>) {
+    let mut targets = Vec::new();
+    let mut docs = BTreeMap::new();
+    let mut duplicates = BTreeSet::new();
+    for raw in stderr.lines() {
+        let line = visible_line(raw.trim());
+        let line = line.trim();
+        if let Some(source) = line.strip_prefix("Running ") {
+            // Verbose Cargo emits backtick-quoted compiler, build-script and
+            // executable invocations. Only source headers identify test targets.
+            let path = source.split_once(" (").map_or(source, |(path, _)| path);
+            if !source.starts_with('`') && path.ends_with(".rs") {
+                targets.push(cargo_running_target(path));
             }
-        })
-        .collect()
+        } else if let Some(package) = line.strip_prefix("Doc-tests ") {
+            // Multiple packages can use the same library name and source path.
+            // Keep every slot in order, but trust neither package's pass or skip.
+            let name = package.trim().replace('-', "_");
+            if let Some(previous) = docs.insert(name.clone(), targets.len()) {
+                duplicates.insert(name);
+                targets[previous] = None;
+                targets.push(None);
+            } else {
+                targets.push(Some(format!("doctest:{name}")));
+            }
+        }
+    }
+    (targets, duplicates)
 }
 
 fn build_failure_diagnostic(line: &str) -> bool {
@@ -280,8 +305,9 @@ fn collect(
     let expected_skips = executed.prepared.tests.node.skipped;
     let check_skips = expected_skips > 0 || executed.prepared.tests.check_skips;
     let check_cancellations = executed.prepared.tests.node.cancelled > 0;
+    let collect_passes = result.test_count.is_some_and(|n| n > 0);
     if !collect_errors
-        && !(result.status == "passed" && result.tests != "zero" && check_skips)
+        && !(result.status == "passed" && result.tests != "zero" && (check_skips || collect_passes))
         && !check_cancellations
     {
         return result;
@@ -297,7 +323,7 @@ fn collect(
             if !raw.contains('ℹ') {
                 return false;
             }
-            let clean = ANSI.replace_all(raw.trim(), "");
+            let clean = visible_line(raw.trim());
             node::spec_summary_count(clean.trim()).is_some()
         });
     let mut targets = streams
@@ -317,16 +343,17 @@ fn collect(
     let mut go_packages_with_case_outcomes = BTreeSet::new();
     let mut go_package_failed_without_cases = false;
     let mut has_build_failure = false;
-    let cargo_targets = cargo_run_targets(&output.stderr);
-    for (stream_index, stream) in streams.into_iter().enumerate() {
-        let mut locations = node_failures::Locations::new(stream, remaining);
+    // Only the first stream (stdout) contains Cargo's libtest runs.
+    let (mut cargo_targets, duplicate_docs) = cargo_run_targets(&output.stderr);
+    for stream in streams {
+        let mut locations = node_failures::Locations::new(
+            stream,
+            remaining,
+            executed.prepared.tests.node.spec_tests_only,
+        );
         let mut go = go::GoCases::default();
-        let mut rust = if stream_index == 0 {
-            outcomes::RustSkips::with_cargo_targets(cargo_targets.clone())
-        } else {
-            outcomes::RustSkips::default()
-        };
-        let mut nextest_output = crate::passing::NextestOutputMode::default();
+        let mut rust = outcomes::RustCases::with_cargo_targets(std::mem::take(&mut cargo_targets));
+        let mut captured = crate::log_rules::CapturedOutput::default();
         let mut nextest_failed = false;
         let mut lines = stream.lines().peekable();
         while let Some(raw) = lines.next() {
@@ -337,13 +364,17 @@ fn collect(
                 return result;
             }
             remaining -= 1;
-            let clean = ANSI.replace_all(raw.trim(), "");
+            let clean = visible_line(raw);
             let line = clean.trim();
-            if nextest_failed
-                && (line == "error: test run failed" || nextest_output.is_payload(raw, line))
+            if captured.is_payload(&clean, line)
+                || (nextest_failed && line == "error: test run failed")
             {
                 continue;
             }
+            if line.starts_with("Summary [") && !rust.finish_retries(&mut result, &mut samples) {
+                return result;
+            }
+            let rust_skip = rust.observe(&clean);
             tap_gate.observe(line);
             if !tap_gate.in_tap_yaml() {
                 has_build_failure |= build_failure_diagnostic(line);
@@ -351,8 +382,19 @@ fn collect(
             if spec_recap.is_duplicate_outcome(line) {
                 continue;
             }
+            let indent = clean.len() - clean.trim_start().len();
+            if let Some(name) = line.strip_prefix("▶ ").or_else(|| {
+                line.strip_prefix("# Subtest: ")
+                    .filter(|_| tap_gate.allows_tap())
+            }) && !tap_gate.in_tap_yaml()
+            {
+                locations.open_item(indent, name);
+                continue;
+            }
             let node_case = match tap_gate.outcome(line) {
                 Some(Outcome::Skipped(name)) => {
+                    let scope = locations.case_scope(indent, line, &lines);
+                    result.outcomes.node_case(name, scope, false);
                     let id = fingerprint(&node_diagnostic(name));
                     if !result.record_skip(id) {
                         return result;
@@ -362,16 +404,27 @@ fn collect(
                 }
                 Some(Outcome::Failed(name)) => {
                     result.outcomes.node_failed = true;
-                    Some(name)
+                    let scope = locations.case_scope(indent, line, &lines);
+                    let key = result.outcomes.node_case(name, scope, false);
+                    let diagnostic = locations.diagnostic(line, name, &mut lines);
+                    result.outcomes.record_node_failure(&diagnostic, key);
+                    Some(diagnostic)
                 }
-                None => None,
-            };
-            if let Some(event) = crate::log_rules::go_test_event(line) {
-                match &event {
-                    crate::log_rules::GoTestEvent::Pass { package } => {
-                        go_packages_with_case_outcomes.insert(package.clone());
+                None => {
+                    if let Some(name) = tap_gate.passed_case(line) {
+                        let scope = locations.case_scope(indent, line, &lines);
+                        result.outcomes.node_case(name, scope, true);
+                        continue;
                     }
-                    crate::log_rules::GoTestEvent::Fail { package, .. }
+                    None
+                }
+            };
+            if !go.in_verbose_run()
+                && let Some(event) = crate::log_rules::go_test_event(line)
+            {
+                match &event {
+                    crate::log_rules::GoTestEvent::Pass { package, .. }
+                    | crate::log_rules::GoTestEvent::Fail { package, .. }
                     | crate::log_rules::GoTestEvent::Skip {
                         package,
                         name: Some(_),
@@ -390,10 +443,10 @@ fn collect(
                 }
                 continue;
             }
-            if go.observe(line) {
+            if go.observe(&clean) {
                 continue;
             }
-            if let Some(row) = go::package_row(line) {
+            if let Some(row) = go::package_row(clean.trim_end()) {
                 if !go.finish(Some(row), &mut result, &mut samples, collect_errors) {
                     return result;
                 }
@@ -413,7 +466,7 @@ fn collect(
             {
                 cargo_failure_cases = cargo_failure_cases.saturating_add(1);
             }
-            if let Some(skip) = rust.observe(line) {
+            if let Some(skip) = rust_skip {
                 if !result.record_skip(skip) {
                     return result;
                 }
@@ -430,8 +483,8 @@ fn collect(
             {
                 continue;
             }
-            let diagnostic = if let Some(name) = node_case {
-                locations.diagnostic(line, name, &mut lines, &mut result.outcomes)
+            let diagnostic = if let Some(diagnostic) = node_case {
+                diagnostic
             } else if let Some(rest) = line
                 .strip_prefix("× ")
                 .or_else(|| line.strip_prefix("✗ "))
@@ -447,15 +500,27 @@ fn collect(
             } else if let Some(target) = crate::root_cause::extract_nextest_normalized_target(line)
             {
                 nextest_failed = true;
+                if line.starts_with("TRY ") {
+                    rust.pending_retries.insert(target);
+                    if rust.pending_retries.len() > MAX_IDENTITIES {
+                        if result.status != "truncated" {
+                            result.status = "incomplete";
+                        }
+                        return result;
+                    }
+                    continue;
+                }
                 result.outcomes.nextest_failure(&target)
             } else if let Some(hits) = TEST.captures(line) {
                 let Some(name) = hits.iter().skip(1).flatten().next() else {
                     continue;
                 };
                 if hits.get(1).is_some() || hits.get(2).is_some() {
-                    result
-                        .outcomes
-                        .cargo_failure(targets.peek().map(String::as_str), name.as_str())
+                    result.outcomes.cargo_failure(
+                        targets.peek().map(String::as_str),
+                        name.as_str(),
+                        &duplicate_docs,
+                    )
                 } else {
                     format!("test {}", name.as_str())
                 }
@@ -466,7 +531,7 @@ fn collect(
                 let location = lines
                     .peek()
                     .filter(|next| next.len() <= 4096)
-                    .map(|next| ANSI.replace_all(next, ""))
+                    .map(|next| visible_line(next))
                     .filter(|next| next.trim_start().starts_with("-->"));
                 let location = location.as_deref().unwrap_or("").trim();
                 format!("{line} {location}")
@@ -477,10 +542,17 @@ fn collect(
                 return result;
             }
         }
+        if !rust.finish_retries(&mut result, &mut samples) {
+            return result;
+        }
+        rust.finish(&mut result.outcomes);
         if !go.finish(None, &mut result, &mut samples, collect_errors) {
             return result;
         }
     }
+    result
+        .outcomes
+        .check_node_passes(executed.prepared.tests.node);
     let incomplete_test_execution = go_package_failed_without_cases || has_build_failure;
     if incomplete_test_execution && result.status == "passed" {
         result.status = "incomplete";
@@ -490,6 +562,12 @@ fn collect(
             || groups != linked
             || targets.peek().is_some()
             || cargo_failure_cases != cargo_summary_failures
+            || (collect_errors
+                && executed
+                    .prepared
+                    .tests
+                    .nextest_failures
+                    .is_some_and(|expected| expected != result.outcomes.nextest_failure_count()))
             || (result.status == "failed" && result.fingerprints.is_empty()))
     {
         result.status = "incomplete";
@@ -556,11 +634,14 @@ mod tests {
         assert_eq!(
             cargo_run_targets(concat!(
                 "Running unittests src\\lib.rs (target\\debug\\deps\\demo.exe)\n",
+                "Running unittests src\\custom.rs (target\\debug\\deps\\custom.exe)\n",
                 "Running tests\\left.rs (target\\debug\\deps\\left.exe)\n",
                 "Running tests\\nested\\other.rs (target\\debug\\deps\\other.exe)\n",
                 "Doc-tests demo\n",
-            )),
+            ))
+            .0,
             vec![
+                Some("lib".into()),
                 None,
                 Some("test:left".into()),
                 None,

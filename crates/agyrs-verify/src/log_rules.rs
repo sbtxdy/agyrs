@@ -521,7 +521,8 @@ use node::node_tests;
 #[cfg(test)]
 use runners::other_runner_test_count;
 pub(crate) use runners::{
-    GoTestEvent, TestEvidence, go_test_event, nextest_skip_count, test_evidence,
+    CapturedOutput, GoTestEvent, TestEvidence, failed_test_evidence, go_test_event, libtest_start,
+    nextest_counts, test_evidence,
 };
 
 fn has_ws_then_non_ws(s: &str) -> bool {

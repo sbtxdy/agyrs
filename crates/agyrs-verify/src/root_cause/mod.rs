@@ -21,7 +21,7 @@ use nextest_go::{
     is_go_test_fail_header, is_nextest_fail_header, is_nextest_run_reset_line,
     is_nextest_summary_line,
 };
-pub(crate) use nextest_go::{extract_nextest_normalized_target, extract_nextest_skipped_target};
+pub(crate) use nextest_go::{extract_nextest_case, extract_nextest_normalized_target};
 use node_test::{
     collect_node_test_diff_lines, consume_node_test_details, extract_node_test_key,
     is_node_test_fail_header, match_node_test_header,
@@ -38,7 +38,7 @@ pub(crate) use js_pytest::{
 };
 pub(crate) use nextest_go::{
     NextestOutputSection, is_go_test_error_line, is_go_test_frame_line, is_nextest_error_line,
-    is_nextest_frame_line, parse_nextest_output_header,
+    is_nextest_frame_line, is_nextest_output_boundary, parse_nextest_output_header,
 };
 pub(crate) use node_test::{find_node_test_error_line, is_node_test_frame_line};
 

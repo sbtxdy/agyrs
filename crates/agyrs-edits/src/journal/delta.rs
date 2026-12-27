@@ -61,6 +61,10 @@ struct Run {
     errors: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     skipped_tests: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    confirmed_baselines: BTreeSet<String>,
+    #[serde(default)]
+    ambiguous_test_names: bool,
     #[serde(default)]
     node_failed: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -73,6 +77,36 @@ struct Run {
 }
 
 impl Run {
+    fn is_test_failure(&self, error: &str) -> bool {
+        is_test_failure_identity(error)
+            || is_labeled_test_failure(&self.error_labels, error)
+            || self
+                .runner_test_failures
+                .as_ref()
+                .is_some_and(|ids| ids.contains(error))
+            || self.node_failures.contains(error)
+    }
+
+    fn tests_passed_in(&self, observation: &Observation, recording: &Recording) -> bool {
+        if self.ambiguous_test_names {
+            return false;
+        }
+        let mut failures = self
+            .errors
+            .iter()
+            .filter(|id| self.is_test_failure(id))
+            .peekable();
+        failures.peek().is_some()
+            && failures.all(|id| {
+                if recording.uncaptured_libtest && id.contains(":cargo:") {
+                    return false;
+                }
+                observation
+                    .outcomes
+                    .confirms_pass(id, recording.cargo_package.as_deref())
+            })
+    }
+
     fn complete(&self) -> bool {
         matches!(self.status.as_str(), "passed" | "failed")
             && self.source.is_some()
@@ -332,6 +366,8 @@ impl ExecInputs<'_> {
 pub struct Recording {
     scope: Scope,
     id: String,
+    cargo_package: Option<String>,
+    uncaptured_libtest: bool,
 }
 
 impl Recording {
@@ -373,6 +409,8 @@ impl Recording {
             Some(args) => selector::native_has_partial_test_selector(command, args),
             None => has_partial_test_selector(command),
         };
+        let cargo_package = selector::single_cargo_package(command, inputs.args);
+        let uncaptured_libtest = selector::uncaptured_libtest(command, inputs.args);
         let command = inputs.fingerprint(command, shell, &run_dir);
         blocking(move || {
             let source = if covered { snapshot(&scope.root) } else { None };
@@ -400,6 +438,8 @@ impl Recording {
                     fingerprint_version: agyrs_verify::delta::FINGERPRINT_VERSION,
                     errors: BTreeSet::new(),
                     skipped_tests: BTreeSet::new(),
+                    confirmed_baselines: BTreeSet::new(),
+                    ambiguous_test_names: false,
                     node_failed: false,
                     node_failures: BTreeSet::new(),
                     runner_test_failures: Some(BTreeSet::new()),
@@ -408,7 +448,12 @@ impl Recording {
                 history.save(session)?;
                 Ok(id)
             })?;
-            Ok(Self { scope, id })
+            Ok(Self {
+                scope,
+                id,
+                cargo_package,
+                uncaptured_libtest,
+            })
         })
         .await
     }
@@ -428,11 +473,13 @@ impl Recording {
                 None
             };
             self.scope.with_history(|session, mut history| {
-                let run = history
+                let index = history
                     .runs
-                    .iter_mut()
-                    .find(|run| run.id == self.id)
+                    .iter()
+                    .position(|run| run.id == self.id)
                     .ok_or("Expired verify run")?;
+                let (earlier, rest) = history.runs.split_at_mut(index);
+                let run = &mut rest[0];
                 run.tests = observation.tests.into();
                 run.test_count = observation.test_count;
                 run.status = observation.status.into();
@@ -451,11 +498,27 @@ impl Recording {
                     run.source = None;
                 }
                 run.node_failed = observation.outcomes.node_failed;
+                run.ambiguous_test_names = observation.outcomes.has_ambiguous_failures();
                 run.node_failures = observation.outcomes.node_failures().clone();
                 run.runner_test_failures =
                     Some(observation.outcomes.runner_test_failures().clone());
+                // Comparisons certify all failed cases together. Keep at most
+                // one run ID per retained baseline, never the full pass list.
+                run.confirmed_baselines = earlier
+                    .iter()
+                    .filter(|base| {
+                        base.command == run.command
+                            && base.complete()
+                            && base.fingerprint_version == run.fingerprint_version
+                            && base.tests_passed_in(&observation, &self)
+                    })
+                    .map(|base| base.id.clone())
+                    .collect();
                 (run.errors, run.skipped_tests) =
                     observation.outcomes.recorded(observation.fingerprints);
+                // Tagged Node errors already identify their runner beyond the
+                // label preview. Only opaque fingerprints need the extra index.
+                run.node_failures.retain(|id| run.errors.contains(id));
                 run.error_labels = observation.error_labels;
                 let status = run.status.clone();
                 history.save(session)?;
@@ -683,15 +746,26 @@ fn compare(
             .next()
             .is_some()
     });
-    let legacy_runner_evidence_capped = base.runner_test_failures.is_none()
-        && base.error_labels.len() == 5
-        && base.errors.len() > base.error_labels.len()
-        && !base.errors.is_subset(&current.errors);
-    let removed_test_failure = base.errors.difference(&current.errors).any(|error| {
-        is_test_failure_identity(error) || is_labeled_test_failure(&base.error_labels, error)
-    }) || removed_node_failure
+    // Older runs could classify a test as a lint diagnostic based on its
+    // filename, or omit it after the five-label display limit. An absent
+    // runner summary cannot rule this out, even when both counts are unknown.
+    let ambiguous_legacy_failure = unresolved_failures
+        && ((base.fingerprint_version < 5
+            && (base.errors.len() > base.error_labels.len()
+                || base
+                    .error_labels
+                    .iter()
+                    .any(|label| !label.starts_with("compiler:"))))
+            || (base.runner_test_failures.is_none()
+                && base.error_labels.len() == 5
+                && base.errors.len() > base.error_labels.len()));
+    let removed_test_failure = base
+        .errors
+        .difference(&current.errors)
+        .any(|error| base.is_test_failure(error))
+        || removed_node_failure
         || removed_runner_test_failure
-        || legacy_runner_evidence_capped
+        || ambiguous_legacy_failure
         || (!base.errors.is_subset(&current.errors) && base.node_failed && !current.node_failed);
     let current_has_test_failure = current.node_failed
         || !current.node_failures.is_empty()
@@ -728,7 +802,8 @@ fn compare(
         agyrs_verify::delta::skipped_state(&base.errors, &current.errors, &current.skipped_tests)
     {
         reason
-    } else if current.missing_skip_evidence(base)
+    } else if (removed_test_failure && !current.confirmed_baselines.contains(&base.id))
+        || current.missing_skip_evidence(base)
         || (base.node_failed && current.tests == "unknown")
     {
         // Dot gives no pass/skip counts, even when another test still fails.
@@ -771,7 +846,7 @@ fn is_test_failure_identity(error: &str) -> bool {
     error
         .split_once(':')
         .and_then(|(_, remainder)| remainder.split_once(':'))
-        .is_some_and(|(runner, _)| matches!(runner, "cargo" | "go" | "node" | "nextest"))
+        .is_some_and(|(runner, _)| matches!(runner, "cargo" | "go" | "node" | "nextest" | "test"))
 }
 
 fn is_labeled_test_failure(labels: &[String], error: &str) -> bool {
