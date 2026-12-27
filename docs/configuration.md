@@ -33,7 +33,7 @@ These values are fixed in the Codex template. Values are **Codex / Antigravity**
 | `AGYRS_HOST_PROFILE` | `codex` / `antigravity` | Selects host defaults. Custom clients may also use `generic`. 宿主偏好不授予权限，自管服务也可选通用模式。 |
 | `AGYRS_OUTPUT_PROFILE` | `adaptive` / unset | Use `adaptive` or omit it. 自管服务只接受自适应模式或不设。 |
 | `AGYRS_SHELL_COMPACT_DEFAULT` | `1` / `1` | Compact Shell JSON. 紧凑输出。 |
-| `AGYRS_SHELL_STRUCTURED_CONTENT` | `0` / `0` | `1` adds a second structured Shell result. 开启后另附结构化 Shell 结果。 |
+| `AGYRS_SHELL_STRUCTURED_CONTENT` | `0` / `0` | `1` adds `structuredContent` to successful Shell results when both copies fit the inline limit. Fall back to `content` on errors or overflow. 开启后，成功响应在预算允许时另附结构化结果。工具报错或超出预算时请读取 `content`。 |
 | `AGYRS_SHELL_REQUIRE_CWD` | `1` / `0` | Require absolute `cwd` when no root or fallback is usable. 无可用根目录或后备目录时要求绝对路径。 |
 | `AGYRS_SHELL_SCRUB_ENV` | `1` / `0` | Filter inherited credential-like names. Antigravity can opt in with `-ScrubEnv`. 过滤子进程继承的疑似凭据变量，Antigravity 可用安装参数开启。 |
 
@@ -81,18 +81,23 @@ Codex 透传工作区 Broker 开关，默认关闭。按场景开启，移除设
 
 | Variable / 变量 | When to use / 场景与回退 |
 | --- | --- |
-| `AGYRS_WORKSPACE_BROKER` | Enable on both resident hosts to share the index and matching language servers on demand. Keep IPC and LSP enabled with default IPC directories, no custom endpoint or token. Use the same real `cwd` on both hosts. 两端应使用相同的真实工作区路径。目录链接可能让语言服务各自启动。自定义端点、令牌、IPC 目录或关闭 IPC、LSP 都会禁用 Broker。 |
+| `AGYRS_WORKSPACE_BROKER` | Enable on both resident hosts to share the index and matching language servers on demand. Use the same real `cwd` and each host's default IPC directory. 两端同时启用后可按需共享索引和配置匹配的语言服务器。请使用相同的真实工作区路径和各自的默认 IPC 目录。目录链接可能让语言服务各自启动。 |
+
+Set `AGYRS_WORKSPACE_BROKER=0` to disable sharing. Turning off the session listener alone (`AGYRS_SESSION_IPC=0` without `--ipc`) still allows Broker use over MCP stdio. `AGYRS_NO_IPC=1`, `AGYRS_LSP_DISABLE=1`, a custom IPC directory, or an explicit endpoint or token disables the Broker.
+关闭共享请设 `AGYRS_WORKSPACE_BROKER=0`。仅关闭会话监听（设 `AGYRS_SESSION_IPC=0` 且不传 `--ipc`）时，MCP 标准输入输出调用仍可使用 Broker。设置 `AGYRS_NO_IPC=1`、`AGYRS_LSP_DISABLE=1`、自定义 IPC 目录或指定端点、令牌都会禁用 Broker。
 
 - The retired `AGYRS_NATIVE_SCAN`, `AGYRS_INDEX_USN`, `AGYRS_INDEX_SHARED` and `AGYRS_NATIVE_WATCH` switches are ignored and should be removed from host configurations. Standard scanning, `notify` directory watching and snapshot validation apply automatically. Existing `index-usn` cursors are left intact.
   `AGYRS_NATIVE_SCAN`、`AGYRS_INDEX_USN`、`AGYRS_INDEX_SHARED` 和 `AGYRS_NATIVE_WATCH` 已退役，不应继续出现在宿主配置中。统一使用常规扫描、`notify` 目录监听、重扫恢复和文件校验，已有 USN 游标原样保留。
-- Use `AGYRS_BASH` in place of its deprecated alias `AGYRS_SHELL_BASH`. Retired `AGYRS_SHELL_RISKY` and `AGYRS_SHELL_REDACT_OUTPUT` have no effect.
-  旧 Bash 别名请迁移到首选变量。已停用的两个开关不能放宽权限或隐藏输出。
+- Use `AGYRS_BASH` in place of its deprecated alias `AGYRS_SHELL_BASH`. Remove `AGYRS_SHELL_DIRECT_SPAWN` and use `program` with `args` for native execution. Retired `AGYRS_SHELL_RISKY` and `AGYRS_SHELL_REDACT_OUTPUT` have no effect.
+  旧 Bash 别名请迁移到首选变量。移除已退役的 `AGYRS_SHELL_DIRECT_SPAWN`，需要直启时显式传入 `program` 和 `args`。另外两个已停用的开关不能放宽权限或隐藏输出。
 - `AGYRS_HOT_RELOAD` and the `--hot-reload` / `--hot-reload-worker` arguments are retired. Plugin synchronization removes them from preserved host configurations. A running MCP process keeps serving until it exits, and a newly started session loads the replacement binary.
   `AGYRS_HOT_RELOAD` 以及 `--hot-reload` / `--hot-reload-worker` 参数已退役。插件同步会从保留的宿主配置中主动剥离它们。正在运行的 MCP 进程继续服务到自然退出，新会话加载替换后的二进制。
 - Replace `repo_map` with `analyze(action:"task_context")`, then use `dep_graph` or `quick_outline` for details. The CLI equivalents are `agyrs analyze task_context`, `agyrs dep-graph` and `agyrs outline`.
   原 `repo_map` 调用先用 `task_context` 定位，再按需查依赖或源码大纲。
-- Replace `job_write` and `interactive:true` with one-shot `stdin`. Use `ready.port` for service startup and `wait_for_output` for new output. Remove `ready.text`, `abort_on_text` and `abort_on_error`. Sync removes `job_write` from a mixed tool list. If it was your only tool, select supported tools before upgrading.
-  任务启动时一次传入标准输入。等待端口用 `ready.port`，等待新输出用 `wait_for_output`。同步会从混合工具名单中移除 `job_write`。若原来只启用这一项，升级前请先选择可用工具。
+- Replace `job_write` and `interactive:true` with one-shot `stdin`. Use `ready.port` for service startup and `wait_for_output` for new output. Remove `ready.text`, `abort_on_text` and `abort_on_error`.
+  任务启动时一次传入标准输入。等待端口用 `ready.port`，等待新输出用 `wait_for_output`。移除上述已退役的文本等待参数。
+- Antigravity sync removes `job_write` and `repo_map` from mixed tool lists. If `--tools` contains only obsolete entries, default sync stops. Select supported tools in `mcp_config.json` before upgrading.
+  Antigravity 同步会从混合工具名单中移除 `job_write` 和 `repo_map`。若 `--tools` 中只剩退役项，默认同步会中止。升级前请在 `mcp_config.json` 中选好可用工具。
 - If `job_list` returns a cursor, pass its `result_cursor` alone on the same connection. For multi-job `job_wait` or `job_kill`, `by_input_order:true` means each item and any top-level status/flag array follow `job_ids` in order.
   作业列表有后续页时，在同一连接上仅传返回的 `result_cursor`。等待或终止多个作业时，若返回 `by_input_order:true`，按请求中 `job_ids` 的顺序对应结果项及可选的顶层状态/标志数组。
 - `exec_batch` rejects `id`, `after`, `after_any`, `inputs`, `raw_file`, `finally`, `mutex`, `reserve_output_bytes` and `resume_id`. Use separate calls for dependent work and `log_read` for omitted output. Shells still expand `$OUT_*` and `$FILE_*` as ordinary variables. agyrs no longer supplies their values.

@@ -2015,6 +2015,9 @@ fn cli_help_numeric_bounds_match_domain_ssot() {
 fn cli_help_and_schema_wording_match_actual_behavior() {
     let root = root_help_text();
     for usage in [
+        "analyze <ACTION>",
+        "search [OPTIONS] <PATTERN>",
+        "outline [OPTIONS] <PATHS...>",
         "code-actions --path FILE (--line N | --symbol NAME)",
         "semantic-refs <FILE> (SYMBOL | --line N)",
         "semantic-refs --symbol NAME [--scope PATH]",
@@ -2024,6 +2027,11 @@ fn cli_help_and_schema_wording_match_actual_behavior() {
     ] {
         assert!(root.contains(usage), "root help missing {usage}");
     }
+
+    let rename_usage = "rename-symbol [OPTIONS] <PATH> <NEW_NAME> (--line N | --symbol NAME)";
+    assert!(root.contains(rename_usage));
+    let rename = subcommand_help_text("rename-symbol").unwrap();
+    assert!(rename.contains(rename_usage));
 
     let checkpoint = subcommand_help_text("checkpoint").unwrap();
     assert!(checkpoint.contains("`last` selects the latest transaction"));

@@ -462,7 +462,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help"
         ))),
         "rename-symbol" => Some(
-            "Usage: agyrs rename-symbol [OPTIONS] <PATH> <NEW_NAME>\n\
+            "Usage: agyrs rename-symbol [OPTIONS] <PATH> <NEW_NAME> (--line N | --symbol NAME)\n\
                     agyrs rename-symbol --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
              Computes cross-file symbol rename edits via a lazy LSP server and commits them atomically via CAS `apply_edits`.\n\

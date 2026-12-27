@@ -34,13 +34,13 @@ description: Explore code with agyrs batch_search, quick_outline, read_slices, i
 - `lsp_status` skips startup. `semantic_refs` and `diagnostics` use LSP with labeled AST fallback. Diagnostics default to 20 dirty files. See `allowed` or `agyrs analyze <action> --help`.
 - `semantic_refs` uses `path` for position and `paths` for scope. One `paths` file (`agyrs analyze semantic_refs --path`) + definition or `line`: workspace-wide. Caller file + `symbol` alone: scoped. CLI scope: `agyrs semantic-refs --scope`.
 
-## `inspect` — One definition and its callers
+## `inspect` — Definition & callers
 <!-- agyrs:host=codex -->
 
-`agyrs inspect` or `agyrs schema --host codex mcp__agyrs__inspect`.
+Find `agyrs inspect`. Run `agyrs inspect --help` or `agyrs schema --host codex inspect`.
 <!-- agyrs:end -->
 
-`symbol` + optional `path` or file position (1-based line, 0-based UTF-16 column). `mode:"static"`: definitions, callers and tests without LSP. Hover/implementations: `warm` (ready), `auto` (default, lazy + fallback), `required` (semantic). `timeout_ms`, `type_hints:true`. Preheat: `warmup:true` + `path`.
+`symbol` + optional `path` or file position (1-based line, 0-based UTF-16 column). `mode:"static"`: definitions, callers and tests without LSP. Hover/implementations: `warm` (ready), `auto` (default, lazy + fallback), `required`. `timeout_ms`, `type_hints:true`. Preheat: `warmup:true` + `path`.
 
 ## `batch_search` — Locate candidates
 

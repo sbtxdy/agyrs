@@ -451,7 +451,7 @@ const STALE_DOC_PATTERNS = [
     // configuration reference are intentionally allowed to mention them.
     re: /\bAGYRS_HOT_RELOAD\s*=\s*[01]\b|`(?:agyrs(?:\.exe)?\s+reload(?:\s+[^`]*)?)`/i,
     exclude: new Set(["specs/REFACTOR_V6.md", "CHANGELOG.md", "docs/configuration.md", "plugin/README.md"]),
-    fix: "Remove retired hot-reload configuration and `agyrs reload` examples. Plugin upgrades atomically replace the binary and new sessions load it.",
+    fix: "Remove retired hot-reload configuration and `agyrs reload` examples. Start a new session after plugin sync finishes to load the replacement binary.",
   },
   {
     re: /Manage jobs[^\n]*`job_write`|在同一连接上管理作业[^\n]*`job_write`/i,

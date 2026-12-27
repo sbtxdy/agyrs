@@ -6,8 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- Plugin sync now rolls back managed files if an update or local check fails. Antigravity and the Codex marketplace commit separately. If recovery encounters a later edit or a locked file, the installer reports the backup for manual recovery.
+
+### Changed
+- Antigravity renders its routing rules from the enabled tools and read-only settings. The plugin guide explains how to review edits in Desktop and the IDE. `doctor` limits ACP setup advice to verified plugin directories.
+- Git Bash and TypeScript language server discovery follow the earlier lookup order without architecture-specific preferences.
+- CLI help now identifies required inputs for `analyze`, `search`, `outline` and `rename-symbol`. The guides clarify tool selection, upgrade recovery, Broker settings and limits on structured responses and log recovery.
+
 ### Removed
-- Dropped native Windows ARM64 support. CI and release packages now target Windows x64 only.
+- Dropped native Windows ARM64 support. CI, concurrency replay and release packages now target Windows x64 only. Automatic builds reject unsupported targets, and release checks verify both the PE machine type and Rust target.
+- Removed four unlinked architecture diagrams from the documentation and release bundle.
+
+### Fixed
+- Edits preserve literal carriage returns at line boundaries. Indentation matching checks the full patch context, protects multiline literals and avoids shifting replacements twice. Partial anchors retain the surrounding whitespace.
+- Edit errors highlight the first mismatch, show context for ambiguous matches in the same function and distinguish duplicate file creation requests.
+- Search respects byte limits even when files grow during a read. PowerShell searches retain interpolation in expandable here-strings and exclude individual matches outside the requested scope.
+- Makefile detection, file type filters and outlines agree on file names, assignments and `define` blocks.
+- LSP queries and diagnostics recheck document versions after server calls. Broker lifecycle changes stay within the owning project, and status can return partial results while another language is busy.
+- Verification now checks matching Cargo, nextest, Go and Node test outcomes before marking failures resolved. Skips, retries, filters and incomplete output can leave a comparison inconclusive.
+- Log paging keeps a consistent snapshot of both output streams and preserves forward cursors when a page is resized to fit the host's response limit.
+- Refreshing Antigravity read-only settings preserves the workspace and working directory used to resolve relative paths.
+
+### Security
+- Plugin sync verifies destination identities and guards installation directory boundaries for both hosts.
+- Windows builds restrict static DLL lookup to System32. Release checks verify the executable's dependent load flags.
+- Windows named pipes used for the workspace broker, process I/O and locks now explicitly set the current user as owner and restrict access to that user.
 
 ## [6.1.0] - 2026-12-27
 

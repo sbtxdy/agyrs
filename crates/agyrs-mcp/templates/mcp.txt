@@ -8,7 +8,8 @@ AGYRS_MAX_INLINE_BYTES overrides the host budget (Codex 16384, Antigravity 10200
 
 Options:
 --profile <MODE>         all (default) | code | code+verify (comparison only) | shell
---tools <CSV>            Comma-separated subset of MCP tools to expose:
+                         The all profile enables 15 tools by default. Its four job_* tools are opt-in.
+--tools <CSV>            Replace the profile defaults with a comma-separated selection from:
 {tools_csv}
 --eager-tools <CSV|none> Comma-separated subset of eager tools (or `none`)
 --read-only              Expose only read-only tools (annotations.readOnlyHint == true)

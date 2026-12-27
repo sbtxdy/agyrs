@@ -9,15 +9,15 @@ agyrs hook-pre-tool                                      PreToolUse read-only gu
 agyrs hook-post-tool                                     PostToolUse cache-invalidation, checkpoint & notice hook (JSON stdin)
 agyrs hook-pre-invocation                                PreInvocation notice & git-drift hook (JSON stdin)
 agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing
-agyrs analyze [OPTIONS] [ACTION] [PATHS...]              Unified AST/LSP analysis
-agyrs search [OPTIONS] [PATTERN]                         In-process text, path, Git and AST search
+agyrs analyze <ACTION> [OPTIONS] [PATHS...]              Unified AST/LSP analysis
+agyrs search [OPTIONS] <PATTERN>                         In-process text, path, Git and AST search
 agyrs checkpoint [OPTIONS] <ACTION>                      Inspect or undo session edits
 agyrs changes [OPTIONS]                                  Read changes without running verification
 agyrs affected-tests [--base REF] [--staged] [PATHS...]  Suggest narrowly scoped tests
 agyrs read [OPTIONS] <SLICES...>                         Read files, lines or symbols with edit revs
-agyrs outline [OPTIONS] [PATHS...]                       Tree-sitter + lightweight AST outlines
+agyrs outline [OPTIONS] <PATHS...>                       Tree-sitter + lightweight AST outlines
 agyrs apply [OPTIONS]                                    Atomic single- or multi-file CAS edits
-agyrs rename-symbol [OPTIONS] <PATH> <NEW_NAME>          Semantic cross-file rename via lazy LSP + CAS
+agyrs rename-symbol [OPTIONS] <PATH> <NEW_NAME> (--line N | --symbol NAME)  Cross-file rename via lazy LSP + CAS
 agyrs inspect --symbol NAME | --path FILE --line N       Definition, type, implementations, callers and tests
 agyrs trace SYMBOL [--to SYMBOL]                         Static call graph; opt in to semantic evidence
 agyrs verify-delta [--checkpoint LABEL]                  Compare recorded runs without executing commands
@@ -41,6 +41,9 @@ agyrs audit [OPTIONS]                                    Query or inspect local 
 agyrs schema [TOOL|--skills|--manifest] [--host HOST] [--pretty]    Print tool schemas, metadata or skills
 agyrs --build-info                                       Print compile-time build provenance JSON
 agyrs help [SUBCOMMAND]                                  Show help for a subcommand
+
+analyze also accepts --action <ACTION>. For analyze, search, outline and rename-symbol,
+use --json-stdin or --json-file <FILE> to supply the required inputs as JSON.
 
 MCP server options:
 --profile all|code|code+verify|shell  --tools CSV  --eager-tools CSV|none  --read-only

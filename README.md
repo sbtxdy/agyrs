@@ -176,7 +176,7 @@ By default, Antigravity installs to `~/.gemini/config/plugins/agyrs/`. The Codex
 Use the same sync command with `-DryRun` to preview an upgrade. It lists top-level rule and skill removals but can omit nested files.
 Antigravity normally preserves custom `rules/AGENTS.md` and `hooks.json`. See [file ownership and custom hooks](plugin/README.md#upgrade-and-file-ownership).
 
-Run the selected command without `-DryRun` to upgrade. The installer atomically replaces the binary, while running MCP sessions continue until they exit. Start a new session to load the replacement.
+Run the selected command without `-DryRun` to upgrade. The installer renames the old executable before moving the verified replacement into place. Running MCP sessions keep using the old version. Wait for sync to finish before starting a new session.
 
 ## Troubleshooting
 
@@ -184,7 +184,7 @@ Run the selected command without `-DryRun` to upgrade. The installer atomically 
 - **Tool missing.** Check the selected profile and [host setup](plugin/README.md). For Antigravity eager-loading errors, sync with `-HostTarget Antigravity -ToolLoading lazy` and start a new session.
 - **Incomplete result.** Check `scan_complete` and `reasons`. Call `cursor.tool` with `cursor.arguments` in the same session and workspace. Restart the query on revision mismatch.
 - **Missing text in Codex.** In Code Mode, use `text(r.structuredContent?.text ?? r.content)`. For long replies, call `store(key, r)` first and recover clipped spans with `load(key)`. Shell tools return JSON in `content`.
-- **Short test log.** Pass `log_id` to `log_read` for the original output. For a background command, use `job_wait` on the same connection. `status_known:false` leaves the outcome unknown.
+- **Short test log.** Pass `log_id` to `log_read` on the same connection to read retained output. Check `stdout_log_truncated` and `stderr_log_truncated` for gaps. Use `job_wait` for background commands. `status_known:false` leaves the outcome unknown.
 - **Approval required.** On `HOST_APPROVAL_REQUIRED`, use the host's approval flow. Check edit receipts before retrying. For `effects: unknown`, inspect the files first.
 
 **Shell commands run with your Windows account's privileges.** Command output, job logs and verification results can contain secrets even with environment filtering enabled.

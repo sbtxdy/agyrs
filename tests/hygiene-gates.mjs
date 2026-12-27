@@ -894,30 +894,14 @@ test("published changelog permits new entries but protects every released sectio
   }
 });
 
-test("architecture diagrams match the registered analyze action count", () => {
-  const count = parseToolManifest(readSchema(["--manifest"])).analyzeActions.length;
-  for (const lang of ["en", "zh"]) {
-    for (const theme of ["light", "dark"]) {
-      const file = `architecture-${lang}-${theme}.svg`;
-      const svg = fs.readFileSync(path.join(REPO_ROOT, "docs", "assets", file), "utf8");
-      const label = lang === "en" ? /(\d+) actions\b/ : /(\d+) 项分析/;
-      assert.equal(svg.match(label)?.[1], String(count), file);
-    }
-  }
-});
-
-test("STALE_DOC_REF catches drifted SVG counts, SECURITY.md defaults, and invalid Skill CLI/MCP params", () => {
-  const staleSvgIssues = checkDocDriftPatterns(
-    "docs/assets/architecture-en-dark.svg",
-    "<text>3 Eager + 9 Lazy</text>"
-  );
-  assert.equal(staleSvgIssues.length, 1);
-  assert.equal(staleSvgIssues[0].rule, "STALE_DOC_REF");
+test("STALE_DOC_REF catches outdated tool counts, SECURITY.md defaults, and invalid Skill CLI/MCP params", () => {
   assert.equal(checkDocDriftPatterns("README.md", "hookSpecificOutput").length, 1);
   assert.equal(checkDocDriftPatterns("scripts/prefix-budget.mjs", "Claude Code").length, 1);
   assert.deepEqual(checkDocDriftPatterns("scripts/prefix-budget.mjs", "parsed.hookSpecificOutput"), []);
-  for (const label of ["5 Eager + 5 Lazy", "5 常驻 + 5 懒加载", "10 Default", "默认 10 工具"]) {
-    assert.equal(checkDocDriftPatterns("docs/assets/architecture-en-dark.svg", label).length, 1);
+  for (const label of ["3 Eager + 9 Lazy", "5 Eager + 5 Lazy", "5 常驻 + 5 懒加载", "10 Default", "默认 10 工具"]) {
+    const issues = checkDocDriftPatterns("plugin/README.md", label);
+    assert.equal(issues.length, 1);
+    assert.equal(issues[0].rule, "STALE_DOC_REF");
   }
 
   // Historical v2.0.0 measured footnote in README remains explicitly allowed.

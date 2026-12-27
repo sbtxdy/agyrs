@@ -176,7 +176,7 @@ Antigravity 默认安装到 `~/.gemini/config/plugins/agyrs/`。Codex 市场包�
 在原同步命令后加 `-DryRun` 预览升级。预览会列出将移除的顶层规则和技能，可能不会逐一显示目录内的文件。
 Antigravity 默认保留自定义的 `rules/AGENTS.md` 和 `hooks.json`。详见[受管文件与自定义钩子](plugin/README.md#upgrade-and-file-ownership)。
 
-确认后去掉 `-DryRun` 执行升级。安装器会原子替换二进制，已经运行的 MCP 会话继续服务到退出。新开会话后才会加载替换后的版本。
+确认后去掉 `-DryRun` 执行升级。安装器先将旧程序改名，再将已校验的新程序移到原路径。运行中的 MCP 会话继续使用旧版本。请等同步完成后再新开会话。
 
 ## 常见问题
 
@@ -184,7 +184,7 @@ Antigravity 默认保留自定义的 `rules/AGENTS.md` 和 `hooks.json`。详见
 - **找不到工具。** 检查所选配置和[宿主设置](plugin/README.md)。如 Antigravity 报预加载错误，同步时加 `-HostTarget Antigravity -ToolLoading lazy` 后新开会话。
 - **结果不完整。** 查看 `scan_complete` 和 `reasons`。在原会话、原工作区用 `cursor.arguments` 调用 `cursor.tool`。版本不匹配时重新查询。
 - **Codex 看不到正文。** 在 Code Mode 中用 `text(r.structuredContent?.text ?? r.content)` 输出正文。长结果先用 `store(key, r)` 保存，显示被截断时用 `load(key)` 补取缺段。终端工具的 JSON 位于 `content`。
-- **测试日志只有摘要。** 用 `log_id` 调用 `log_read` 找回原文。后台命令需在原连接用 `job_wait` 等待退出。`status_known:false` 表示结果未知。
+- **测试日志只有摘要。** 在原连接上用 `log_id` 调用 `log_read` 读取已保留的输出。检查 `stdout_log_truncated` 和 `stderr_log_truncated` 判断日志是否有缺失。后台命令用 `job_wait` 等待退出。`status_known:false` 表示结果未知。
 - **需要审批。** 遇到 `HOST_APPROVAL_REQUIRED` 时走宿主审批流程。重试前查看编辑回执。若显示 `effects: unknown`，先核对磁盘上的文件。
 
 **终端命令拥有当前 Windows 账户的权限。** 即使启用了环境变量过滤，命令输出、作业日志和验证结果仍可能含有敏感信息。

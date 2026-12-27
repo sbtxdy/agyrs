@@ -8,7 +8,7 @@
 
 - **验证归属**：`verify_delta` 和 `changes` 只读比对，`complete` 只说明比对证据完整。基线测试失败消失但本次仍有其他测试失败、Node 有取消用例、命令显式筛选部分测试（包括经 Bash、PowerShell 或 cmd 包装器执行的命令，例如 Node `--test-only`、`--test-name-pattern`、`--test-skip-pattern` 或 `--test-shard`；Go `-run` / `-test.run`、`-skip` / `-test.skip` 或含筛选参数的 `GOFLAGS`；Cargo 测试名、libtest `--skip` / `--ignored` / `--exclude-should-panic` 或 nextest `-E` / `--filter-expr` / `--partition` 或 `--run-ignored ignored-only`；Pester `-TestName`、`-FullNameFilter`、`-TagFilter` / `-Tag`、`-ExcludeTagFilter` / `-ExcludeTag`、`-Path` 或 `-ExcludePath` 的唯一参数缩写；以及 .NET `dotnet test --filter`），或 Cargo 失败用例与终结摘要数量不一致时，比较返回 `incomplete`，不把无法证明执行过的用例计为已解决。`verify --record` 可通过 IPC 确定会话，执行权限和命令仍留在调用端。嵌套子仓编辑归属最深的已声明工作区，子仓目录策略继续生效。
 
-- **进程与缓存**：一次性 CLI 仅短连显式启用 IPC 的常驻进程，不暗起后台守护或文件监听。`--no-ipc` 一次性命令退出前必回收自启 LSP 进程树。插件升级将新二进制写入临时路径、校验 SHA-256 后在同目录原子替换。正在运行的 MCP 进程继续服务到自然退出，新会话加载新版本，不承诺运行中连接无缝切换。持久化缓存、增量索引（`AGYRS_INDEX_DISK_CACHE`）、会话撤回检查点、大结果落盘与 Hook 状态仍仅存于工作区外 `PLUGIN_DATA` 私有目录（`AGYRS_PLUGIN_DATA` / `PLUGIN_DATA` / `%LOCALAPPDATA%\agyrs\data`），绝不写工作区或生成 `.agyrs`。跨宿主 Workspace/LSP Broker 仍按默认 IPC、用户 SID、规范化工作区根和语言服务配置指纹隔离，仅复用索引与语言服务，不转发工具调用或 Shell 命令。
+- **进程与缓存**：一次性 CLI 仅短连显式启用 IPC 的常驻进程，不暗起后台守护或文件监听。`--no-ipc` 一次性命令退出前必回收自启 LSP 进程树。持久化缓存、增量索引（`AGYRS_INDEX_DISK_CACHE`）、会话撤回检查点、大结果落盘与 Hook 状态仍仅存于工作区外 `PLUGIN_DATA` 私有目录（`AGYRS_PLUGIN_DATA` / `PLUGIN_DATA` / `%LOCALAPPDATA%\agyrs\data`），绝不写工作区或生成 `.agyrs`。跨宿主 Workspace/LSP Broker 仍按默认 IPC、用户 SID、规范化工作区根和语言服务配置指纹隔离，仅复用索引与语言服务，不转发工具调用或 Shell 命令。
 - **双宿主协作**：工具转发按宿主与 `debug`/`release` 构建配置隔离，会话按宿主隔离。`InvalidatePaths` 可跨构建配置传递。仅两个默认 IPC 目录中已验证的相同工作区根可跨宿主接收路径失效通知。自定义目录与指定端点保持隔离。两端对同一文件的写入共用 `%LOCALAPPDATA%\agyrs-shared\locks` 下的用户锁。
 - **`batch_search`**：Git 查询严格只读（`branch`/`tag` 仅放行精确只读白名单并强制 `core.editor=false`）；冷扫描读取文本与句柄 `FileFingerprint` 原子绑定防缓存投毒；Windows 暖索引对大小写不一致子路径先对齐索引拼写，与新会话返回相同磁盘路径拼写。
 - **`quick_outline` & `read_slices`**：纯语法提取，零 LSP/类型推导/宏展开；不叠加 `imports` 参数（归 `analyze` / `dep-graph`）；不做整文件倾倒（仅大输出溢出时落盘只读文件并返回区间读提示）；不把 `method` 并入 `fn|func|function|def` 同义词。超深数千层嵌套 Rust `use` 等极端病态 AST 不改写手写状态机。
@@ -18,18 +18,18 @@
 
 ## 2. Windows 终端与诊断引擎（`agyrs-shell` / `agyrs-win32`）
 
-- **执行与环境**：每次执行均为干净冷启，不维护预热 shell 池；不自动改写用户命令文本；高危命令（`git push`/`reset --hard`/强删/写只读目录等）由内置门禁拦截并返回 `HOST_APPROVAL_REQUIRED` 引导改走宿主原生审批（Codex `exec_command`、Antigravity `run_command`、未知宿主仅提示审批流程），宿主识别不改变权限；Shell 输出不做凭据替换，外发前由宿主负责脱敏；审计记录、命令预览和诊断仍脱敏，`AGYRS_SHELL_SCRUB_ENV=1` 独立控制子进程环境清洗；UNC/网络路径永不写入本地缓存，本地 `PATH` 命中缓存须校验沿途目录 `mtime`（Bash 模式排除 `.com`，PowerShell 模式对齐 `Get-Verb` 与默认内置别名）；追加注册表 `Path` 严禁重排宿主 `PATH`，不覆盖非空 `LANG`/`LC_ALL`。纯库级 `exec::launch` 手动传入空 `env` 且无 `extra_env` 不作额外兜底。
-- **Wave 4 Shell 诊断与原生执行边界**：`exec` 仅在非零退出且错误文本命中已知文件占用特征时，可在 300 ms 预算内只读调用 Restart Manager 并以内联 `locked_by` 提示结果；不新增诊断 MCP 工具、不终止占用进程，超时或查询失败不得延迟或覆盖原始命令错误。显式 `program + args` 保留受策略约束的原生执行，`command` 始终交给真实 Shell，保持退出码、短路、管道和编码语义。无法确定时回退真实 Shell，不能改写或丢弃用户命令。暂停在进程内模拟 Bash 或扩展 GNU 工具语义。
-- **控制台与作业输入**：MCP 的标准句柄、可见窗口和任务间停止信号须相互隔离。后台作业只接受 `job_start` 提供的一次性 `stdin`，不保留交互式输入通道。`job_write` 与 `job_start(interactive:true)` 属于退役能力，调用工具返回迁移提示，严格 Schema 拒收 `interactive` 参数。普通执行不开放后续写入，停止生效后拒绝输入。禁止把输入正文写入审计。
-- **输出与批处理数据**：预览、摘要和预留预算只影响展示。MCP 自动摘要要能找回原文，区分零测试、跳过和失败。省略提示须表明覆盖范围和续读办法。`exec_batch` 只运行相互独立的命令，保留并发上限、`fail_fast`、每项结果和日志分页，不传递 `$OUT_*` / `$FILE_*`，不推断 DAG，也不支持 `resume_id`。精确字节通过返回的 `log_id` 和 `log_read` 续读交付。
+- **执行与环境**：每次执行均为干净冷启，不维护预热 shell 池；不自动改写用户命令文本；高危命令（`git push`/`reset --hard`/强删/写只读目录等）由内置门禁拦截并返回 `HOST_APPROVAL_REQUIRED` 引导改走宿主原生审批（Codex `exec_command`、Antigravity `run_command`、未知宿主仅提示审批流程），宿主识别不改变权限；Shell 输出不做凭据替换，外发前由宿主负责脱敏；审计记录、命令预览和诊断仍脱敏，`AGYRS_SHELL_SCRUB_ENV=1` 独立控制子进程环境清洗；UNC/网络路径永不写入本地缓存，本地 `PATH` 命中缓存须校验沿途目录 `mtime`，不得绕过搜索路径中优先级更高的同名脚本；追加注册表 `Path` 严禁重排宿主 `PATH`，不覆盖非空 `LANG`/`LC_ALL`。纯库级 `exec::launch` 手动传入空 `env` 且无 `extra_env` 不作额外兜底。
+- **Wave 4 Shell 诊断与原生执行边界**：`exec` 仅在非零退出且错误文本命中已知文件占用特征时，可在 300 ms 预算内只读调用 Restart Manager 并以内联 `locked_by` 提示结果；不新增诊断 MCP 工具、不终止占用进程，超时或查询失败不得延迟或覆盖原始命令错误。显式 `program + args` 保留受策略约束的原生执行，`command` 始终交给真实 Shell，保持退出码、短路、管道和编码语义。暂停在进程内模拟 Bash 或扩展 GNU 工具语义。
+- **控制台与作业输入**：MCP 的标准句柄、可见窗口和任务间停止信号须相互隔离。后台作业只接受 `job_start` 提供的一次性 `stdin`，不保留交互式输入通道。调用已退役的 `job_write` 会收到迁移提示。`job_start` 的严格 Schema 将 `interactive` 作为未知字段拒收。`exec` 也只接受启动时提供的输入。禁止把输入正文写入审计。
+- **输出与批处理数据**：预览和摘要只影响展示，自动摘要须区分零测试、跳过和失败。省略提示须说明覆盖范围和续读办法。`log_read` 凭 `log_id` 按字节偏移读取已保留的日志，返回解码文本。每个输出流默认最多转存 64 MiB。转存超限或采集中断时，读完保留部分仍可能得到 `complete:false` 且没有后续游标。`exec_batch` 只运行相互独立的命令，保留并发上限、`fail_fast`、每项结果和日志分页，不传递 `$OUT_*` / `$FILE_*`，不推断 DAG，也不支持 `resume_id`。
 - **作业、分页与诊断**：不提供跨会话持久化作业；默认禁用 `job_wait` 时 `exec` 同步等待至多 `FOREGROUND_MS` 而不交接不可达 `job_id`；启用作业时仍不主动杀自然退出的后台子进程，不为淘汰后代启常驻轮询线程。`job_kill` 参数校验后，服务检查请求是否已取消；检查通过才派发停止。派发后的取消 MCP 请求只停止响应等待，不撤销停止操作；已发出的 `CTRL_BREAK` 不可撤回，进程仍可能按宽限期被强退。随机偏移分页严禁 O(N) 重扫，UTF-16LE 窗口按偶字节边界对齐读取；等待超时返回可续传偏移；3 项独立诊断仅 CLI 触发、严格只读且脱敏，不宣称沙箱拦截。
-- **`.cmd`/`.bat` 直启回退边界**：`Pwsh` 遇同名 `.ps1` 遮蔽即跳过直启；`Bash` 仅放行无 MSYS POSIX 路径风险的显式 `.cmd`/`.bat` 调用，永不为裸命令名自动补全 `.cmd`/`.bat`；参数含 `"` 或非 `\t` 控制字符、批处理路径含控制/元字符或尾随 `\`、UNC 或 ≥248 UTF-16 码元 `cwd`、命令行超 `8,191` UTF-16 码元、或含 `%` 且显式设置 `CD` 环境变量时均静默回退真实 shell（`None`），缺失或无效 `COMSPEC` 亦干净回退。
+- **`.cmd`/`.bat` 启动边界**：显式 `program + args` 解析到批处理文件时，通过 `COMSPEC` 指定的 `cmd.exe` 启动。`cwd` 须为本地路径且短于 248 个 UTF-16 码元，完整命令行不得超过 8,191 个 UTF-16 码元。批处理路径不得含控制字符、危险元字符或尾随 `\`。参数不得含 `"` 或制表符以外的控制字符。显式设置 `CD` 环境变量时，参数也不得含 `%`。若无法满足这些条件或 `COMSPEC` 缺失或无效，启动计划校验返回 `SPAWN_FAILED`，不回退到其他 Shell。
 - **IOCP 与 Job 完成端口边界**：stdout/stderr 管道复用按需启停的共享 Win32 IOCP（64 KiB 单槽背压与 `CancelIoEx` 清理），到达 `EXIT_DRAIN_HARD_CAP_MS` 后释放 OS 句柄与缓冲而不杀自然退出的后台孙进程；若受限容器拒绝 `JobObjectAssociateCompletionPortInformation`，`ProcessHandle` 自动回退至 `WaitForSingleObject` 等待线程。
 - **Windows 目录监听与枚举**：目录监听统一使用 `notify` 和完整重扫恢复路径。目录枚举统一使用标准遍历器，并遵循相同的忽略规则、文件数上限和重扫逻辑。
 
 ## 3. 插件同步与生命周期 Hooks（`plugin` / `scripts`）
 
-- **锁安全热替换与配置隔离**：通过同目录改名安全替换旧 `.exe`，失败时保留旧版本。同步升级主动剥离旧 `--hot-reload`、`--hot-reload-worker` 和 `AGYRS_HOT_RELOAD` 配置，且不静默覆盖用户 `hooks.json` 与 `rules/AGENTS.md`。运行中的 MCP 进程不交接到新二进制，宿主重新建立会话后才加载升级版本。
+- **插件升级与配置隔离**：安装器在同目录暂存新程序并校验 SHA-256，先将旧 `.exe` 改名备份，再将新程序移入原路径。两步之间该路径可能短暂不可用。切换失败时尝试恢复旧程序，恢复失败须报告备份位置。已有 MCP 进程继续服务到退出，升级完成后新建会话才加载新版本。同步升级主动剥离旧 `--hot-reload`、`--hot-reload-worker` 和 `AGYRS_HOT_RELOAD` 配置，且不静默覆盖用户 `hooks.json` 与 `rules/AGENTS.md`。
 - **宿主边界**：`plugin/hooks.template.json` matcher 锁定 Antigravity 内置工具 `edit_file|write_file`。截断的前置编辑请求复用路径检查，无法确认目标时拒绝。Windows Shell 的内联和独立验证与 `exec` 共用命令门禁，均不对 stdout/stderr 做凭据替换；`ANTIGRAVITY_*` 不传入 Shell 子进程。
 - **可选读取预览**：`read_slices` 可用 `preview_lines` 请求单文件首段。Antigravity 的 `read_file` 预览须单独显式开启，仅以 `PostToolUse` 处理宿主已交付的、无指定范围的成功源码结果。禁止绕过宿主重新读盘。保留显式范围和无法识别的原始响应，预览标明实际行数、未展示部分和续读位置。
 
@@ -78,7 +78,7 @@
 ### 其他取舍
 
 - **进程启动**：保留当前私有控制台和无窗口路径。可用 `node scripts/bench-shell-startup.mjs --rounds 24` 分别比较作业配置、首次与第二次调用、原生直启与 Bash。任何控制台复用或预热方案都要再验证首次调用后协议可用、无弹窗、并发任务互不干扰、信号归属和进程树回收。当前不采用共享 `AllocConsole`，不同配置的耗时差不能当成复用收益。
-- **展示策略**：日志识别阈值、导航扫描量、预留分配及宿主预算可据实测调整。验证须包含机器数据、失败根因、超出预算时的精确续读和批处理下游的原始字节。
+- **展示策略**：日志识别阈值、导航扫描量、预留分配及宿主预算可据实测调整。验证须包含机器数据、失败根因、超出展示预算时按字节偏移续读、采集不完整时的截断标记和批处理各项日志的独立分页。
 
 - **搜索与解码极限**：`TailRing` 超 64 MiB 跨页回绕且遇跨页未闭合 ANSI 与半截 UTF-8 序列、无扩展名普通文件与 `DEFAULT_IGNORE_DIRS` 同名、显式 `encoding: "utf8"` 遇损坏 UTF-8 BOM 时损失解码保留 `\u{FEFF}`、以及超大仓触发 5 万文件 `exclude_tests` 回落共享路径列表均属明确接受的低频取舍。
 - **Git / AST 极低频形态**：Git 纯 `reftable` 引用存储后端与跨行/嵌套构造器调用启发式识别暂不纳入静态索引范围（`use {}` 万层极端病态嵌套沿用第 1 节上限守卫）。

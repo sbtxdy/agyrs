@@ -87,7 +87,7 @@ Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. Use `current_i
 
 - `verify_record:true` records on exit, even after handoff. Save `verify_record.current_id` and `log_id`. Long replayable builds auto-summarize. Use `options.verify_compact:"off"` for raw previews, `options.digest:true` for data, `options.encoding` for UTF-16LE or GB18030.
 - Without `foreground_wait_ms` in schema, calls and batches cap at 120,000 ms.
-- For local `.exe`, `.cmd`, `.bat` use `program` (absolute or `PATH`) and literal `args` (`[]` for none). Omit `shell` and `login`. Interpreters and wrappers are blocked by name and target. WinGet links retain `argv[0]`.
+- Use `program` (absolute or `PATH`, local .exe/.cmd/.bat) + literal `args` (`[]` for none). Omit `shell` and `login`. Shell interpreters and wrappers are blocked by name and target. WinGet links retain `argv[0]`.
 - Missing program → `PROGRAM_NOT_FOUND`. Batch args with `"` or newlines → `SPAWN_FAILED`, no fallback. Check exit, output and `locked_by` on lock errors.
 
 ## `exec_batch` — Independent parallel commands
@@ -103,7 +103,7 @@ Search for `agyrs exec_batch`.
 
 ## `log_read` — Log paging
 
-Use `failure_context:true` with one ID for errors, drift and rerun hints. Set `options.encoding` to decode. Replay `cursor.tool` with `cursor.arguments` until `complete` or use `read_hint`. `remaining` counts readable bytes. `omitted` samples jump by @byte (`offset_bytes` or `stderr_offset_bytes`).
+One ID + `failure_context:true` for errors, drift and rerun hints. Decode via `options.encoding`. Follow `read_hint` or `cursor.tool` + `cursor.arguments`. Truncation can leave `complete:false` and no cursor. `remaining` counts readable bytes. For `omitted` use `offset_bytes` or `stderr_offset_bytes`.
 
 ## `job_start` — Background commands
 
