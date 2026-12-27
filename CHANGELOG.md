@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Removed
+- Dropped native Windows ARM64 support. CI and release packages now target Windows x64 only.
+
 ## [6.1.0] - 2026-12-27
 
 ### Added

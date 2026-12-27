@@ -5,23 +5,14 @@ Thank you for your interest in contributing to `agyrs`!
 ## Prerequisites
 
 - **Rust**: `1.96+` (Edition 2024)
-- **C toolchain**: MSVC C++ build tools for the selected architecture and a Windows SDK for the bundled Tree-sitter grammars
+- **C toolchain**: MSVC C++ build tools for x64 and a Windows SDK for the bundled Tree-sitter grammars
 - **Node.js**: `20+` (CI runs `22`, for the zero-dependency E2E black-box test suites in `tests/`)
 - **Git**: Required for `diff-impact`, `snapshot`, and `batch_search` (`type: "git"`) tests
 - **Windows + Git for Windows** (for `agyrs-shell` tests)
 
-### Windows targets
+### Windows x64 builds
 
-CI and releases use native Windows x64 (`x86_64-pc-windows-msvc`) and ARM64 (`aarch64-pc-windows-msvc`) hosts. Check the host with `rustc -vV`. A normal `cargo build --locked --release -p agyrs-app` writes `target/release/agyrs.exe` on either host.
-
-To cross-compile from x64 with the MSVC ARM64 tools and libraries installed, run these commands in the checkout.
-
-```powershell
-rustup target add aarch64-pc-windows-msvc
-cargo build --locked --release -p agyrs-app --target aarch64-pc-windows-msvc
-```
-
-Run `target/aarch64-pc-windows-msvc/release/agyrs.exe --build-info` on Windows ARM64 and check that `target` is `aarch64-pc-windows-msvc`. Use `-BinaryPath` to install that file on the target machine. Supply `-ExpectedTarget aarch64-pc-windows-msvc` to `scripts/verify-release.ps1` when checking the extracted ARM64 package. It checks the PE machine type before launching the CLI and MCP smoke tests.
+CI and releases use `x86_64-pc-windows-msvc`. Check the host with `rustc -vV`. With the default Cargo settings, `cargo build --locked --release -p agyrs-app` writes `target/release/agyrs.exe`. The release check verifies the x64 PE machine type and Rust target.
 
 ## Architecture & Verification Guards
 
