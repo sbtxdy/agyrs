@@ -19,6 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildRegistrationEnv, resolveCargoOutputDir } from "./child-env.mjs";
+import { renderToolRules } from "./antigravity-rules.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -186,7 +187,7 @@ function collectInstalledManagedFiles(pluginDir) {
   return { files, bundle_sha256: sha256Utf8(bundleInput) };
 }
 
-function collectSourceManagedFiles(repoRoot, mode, skills, errors) {
+function collectSourceManagedFiles(repoRoot, registration, skills, errors) {
   const entries = [];
   const addFile = (rel, full) => {
     if (fs.existsSync(full) && fs.statSync(full).isFile()) {
@@ -195,11 +196,17 @@ function collectSourceManagedFiles(repoRoot, mode, skills, errors) {
   };
   addFile("plugin.json", path.join(repoRoot, "plugin", "plugin.json"));
   addFile("LICENSE", path.join(repoRoot, "LICENSE"));
-  const ruleSrc =
-    mode === "unified"
-      ? path.join(repoRoot, "plugin", "rules", "AGENTS.windows.md")
-      : path.join(repoRoot, "plugin", "rules", "AGENTS.windows-code.md");
-  addFile("rules/AGENTS.md", ruleSrc);
+  if (registration) {
+    const { tools, readOnly } = registration;
+    const codeOnly = tools.every(name => DEFAULT_CODE_TOOLS.includes(name));
+    const full = path.join(repoRoot, "plugin", "rules", codeOnly ? "AGENTS.windows-code.md" : "AGENTS.windows.md");
+    if (fs.existsSync(full)) {
+      const text = renderToolRules(fs.readFileSync(full, "utf8"), tools, readOnly);
+      entries.push({ rel: "rules/AGENTS.md", full, text });
+    } else {
+      errors.push(`Missing source template for rules/AGENTS.md: ${full}`);
+    }
+  }
 
   const assetsDir = path.join(repoRoot, "plugin", "assets");
   if (fs.existsSync(assetsDir)) {
@@ -211,7 +218,7 @@ function collectSourceManagedFiles(repoRoot, mode, skills, errors) {
   }
 
   const skillsDir = path.join(repoRoot, "skills");
-  if (fs.existsSync(skillsDir)) {
+  if (skills && fs.existsSync(skillsDir)) {
     for (const ent of fs.readdirSync(skillsDir, { withFileTypes: true })) {
       if (!ent.isDirectory()) continue;
       const skill = skills?.[ent.name];
@@ -235,7 +242,7 @@ function collectSourceManagedFiles(repoRoot, mode, skills, errors) {
   const files = {};
   let bundleInput = "";
   for (const item of entries) {
-    const h = item.text ? sha256Utf8(item.text.replaceAll("\r\n", "\n")) : sha256NormalizedFile(item.full);
+    const h = item.text !== undefined ? sha256Utf8(item.text.replaceAll("\r\n", "\n")) : sha256NormalizedFile(item.full);
     files[item.rel] = h;
     bundleInput += `${item.rel}  ${h}\n`;
   }
@@ -367,6 +374,8 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
     } else if (arg === "--tools" || arg.startsWith("--tools=")) {
       hasExplicitTools = true;
       if (arg === "--tools") i += 1;
+    } else if (["--workspace", "--read-only-dir", "--writable-dir"].includes(arg)) {
+      i += 1;
     } else if (arg === "--read-only") {
       readOnly = true;
     }
@@ -406,7 +415,7 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
       const marked = configured.filter(([, settings]) => settings.eager === true).map(([name]) => name).sort(ordinalCompare);
       if (expected.join() !== marked.join()) throw new Error(`Registration eager [${marked}] differs from --eager-tools [${expected}]`);
     }
-    return tools.map((entry) => entry.name);
+    return { tools: tools.map((entry) => entry.name), readOnly };
   } catch (err) {
     errors.push(`Configured MCP service failed its handshake or tool listing: ${String(err.stderr || err.message).trim()}`);
   }
@@ -604,10 +613,18 @@ function main() {
   const manifestPath = path.join(pluginDir, ".install-manifest.json");
   const pluginJsonPath = path.join(pluginDir, "plugin.json");
   const manifest = errors.length === 0 ? readJsonNoBom(manifestPath, errors, ".install-manifest.json") : null;
+  if (!errors.length && (!manifest || typeof manifest !== "object" || Array.isArray(manifest))) {
+    errors.push(".install-manifest.json must contain a JSON object");
+  }
   const pluginJson = errors.length === 0 ? readJsonNoBom(pluginJsonPath, errors, "plugin.json") : null;
 
   let resolvedMode = opts.mode;
   if (manifest) {
+    for (const key of ["rules_customized", "rules_skipped"]) {
+      if (manifest[key] !== undefined && typeof manifest[key] !== "boolean") {
+        errors.push(`Expected boolean ${key} in .install-manifest.json`);
+      }
+    }
     if (manifest.schema_version !== 1) {
       errors.push(
         `Unsupported .install-manifest.json schema_version: ${JSON.stringify(manifest.schema_version)} (expected 1)`,
@@ -651,6 +668,8 @@ function main() {
       const cur = diskBundle.files[rel];
       if (!rec) {
         errors.push(`Untracked managed file added after sync: ${rel}`);
+      } else if (typeof rec !== "string" || !/^[0-9a-f]{64}$/.test(rec)) {
+        errors.push(`Invalid managed file SHA-256 in .install-manifest.json: ${rel}`);
       } else if (!cur) {
         errors.push(`Managed file missing on disk: ${rel}`);
       } else if (rec !== cur) {
@@ -687,7 +706,7 @@ function main() {
   }
 
   // 3. Validate mcp_config.json, hooks.json, and check stale .old.* binaries.
-  let skills;
+  let skills, observed;
   if (fs.existsSync(pluginDir)) {
     const mcpPath = path.join(pluginDir, "mcp_config.json");
     const mcp = readJsonNoBom(mcpPath, errors, "mcp_config.json");
@@ -702,11 +721,11 @@ function main() {
         normalizeComparePath(registration.command) !== normalizeComparePath(expectedBin) || !fs.existsSync(expectedBin)) {
       errors.push(`mcp_config.json must register mcpServers.${serverName} with the installed binary`);
     } else {
-      const tools = verifyToolRegistration(expectedBin, registration, errors, serverName);
-      if (tools) {
+      observed = verifyToolRegistration(expectedBin, registration, errors, serverName);
+      if (observed) {
         const probe = runBinaryCapture(
           expectedBin,
-          ["schema", "--skills", `--tools=${tools.join(",")}`],
+          ["schema", "--skills", `--tools=${observed.tools.join(",")}`],
           buildRegistrationEnv({ AGYRS_HOST_PROFILE: "antigravity", ...registration.env }),
         );
         try {
@@ -738,6 +757,18 @@ function main() {
       }
     }
     const rulesPath = path.join(pluginDir, "rules", "AGENTS.md");
+    if (manifest && diskBundle?.files["rules/AGENTS.md"] && manifest.rules_skipped !== true) {
+      const baseline = path.join(pluginDir, ".rules-sha256");
+      const recorded = fs.existsSync(baseline)
+        ? /^([a-f0-9]{64})[ \t]+AGENTS\.md\r?$/im.exec(fs.readFileSync(baseline, "utf8").replace(/^\uFEFF/, ""))?.[1]
+        : undefined;
+      const matchesBaseline = recorded?.toLowerCase() === sha256RawFile(rulesPath);
+      if (!manifest.rules_customized && !matchesBaseline) {
+        errors.push("Missing or mismatched .rules-sha256 for rules/AGENTS.md");
+      } else if (manifest.rules_skipped === false && manifest.rules_customized && matchesBaseline) {
+        errors.push("rules/AGENTS.md matches its managed baseline but was marked as customized");
+      }
+    }
     if (fs.existsSync(rulesPath) && /\bagyrs_(code|shell)\b|\bagyrs_(code|shell)_\w/.test(fs.readFileSync(rulesPath, "utf8"))) {
       (manifest?.rules_customized ? warnings : errors).push("Installed tool routing rules use a legacy service prefix");
     }
@@ -771,7 +802,7 @@ function main() {
         errors.push(`Installed version '${expectedVersion}' != repo version '${wsVer}'`);
       }
 
-      const sourceBundle = collectSourceManagedFiles(REPO_ROOT, resolvedMode, skills, errors);
+      const sourceBundle = collectSourceManagedFiles(REPO_ROOT, observed, skills, errors);
       const customRules = manifest?.rules_customized === true;
       if (diskBundle) {
         const allKeys = new Set([
@@ -779,9 +810,14 @@ function main() {
           ...Object.keys(diskBundle.files),
         ]);
         for (const rel of [...allKeys].sort(ordinalCompare)) {
-          if (rel === "rules/AGENTS.md" && customRules) {
+          // A failed handshake or skill probe already fails verification. Raw templates
+          // cannot establish whether a rendered installation has drifted.
+          if ((!observed && rel === "rules/AGENTS.md") || (!skills && rel.startsWith("skills/"))) continue;
+          if (rel === "rules/AGENTS.md" && (customRules || manifest?.rules_skipped === true)) {
             if (diskBundle.files[rel] !== sourceBundle.files[rel]) {
-              warnings.push("rules/AGENTS.md carries preserved user customizations (rules_customized=true)");
+              warnings.push(customRules
+                ? "rules/AGENTS.md carries preserved user customizations (rules_customized=true)"
+                : "rules/AGENTS.md was skipped during sync and differs from enabled tools");
             }
             continue;
           }
@@ -815,7 +851,7 @@ function main() {
         repo_version: wsVer,
         repo_git_sha: repoGit.git_sha,
         repo_git_dirty: repoGit.git_dirty,
-        source_bundle_sha256: sourceBundle.bundle_sha256,
+        source_bundle_sha256: observed && skills ? sourceBundle.bundle_sha256 : null,
       };
     }
   }
@@ -834,6 +870,7 @@ function main() {
     plugin_version: expectedVersion,
     bundle_sha256: diskBundle?.bundle_sha256 ?? null,
     rules_customized: manifest?.rules_customized ?? false,
+    rules_skipped: manifest?.rules_skipped ?? false,
     binaries: liveBinaries,
     source: sourceSummary,
     warnings,

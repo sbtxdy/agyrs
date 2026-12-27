@@ -12,6 +12,22 @@ This directory holds the Antigravity plugin manifest (`plugin.json`), logo (`ass
 - **4 lifecycle hooks** (`hooks.template.json`): `SessionStart` (`session-start`), `PreToolUse` (`hook-pre-tool` on `edit_file|write_file`), `PostToolUse` (`hook-post-tool` on `edit_file|write_file`), and `PreInvocation` (`hook-pre-invocation`).
 - **Default Antigravity MCP `env`**: `AGYRS_MAX_INLINE_BYTES=10200`, `AGYRS_SHELL_COMPACT_DEFAULT=1`, `AGYRS_SHELL_STRUCTURED_CONTENT=0`, `AGYRS_SHELL_REQUIRE_CWD=0`, `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=10200`, and `AGYRS_SHELL_SCRUB_ENV=0` (opt in via `-ScrubEnv`). For client-specific defaults, omit both byte overrides. Neither host template masks command output; configure redaction in the host before sharing logs.
 
+### Reviewing edits in Antigravity
+
+The Desktop Review drawer tracks edits associated with a conversation. The IDE Source Control view shows the Git working tree and index. An [upstream report](https://github.com/INK-Q/agy-fast/issues/250) describes missing entries in Desktop after mixing native and MCP edits. We have not reproduced that issue with agyrs.
+
+Use the native editor for ordinary edits at several locations in one file. Use `apply_edits` when you need a transaction, revision checks, strict syntax validation or inline verification. Respect the active permissions in both paths.
+
+To check what changed, run these commands in the workspace that was edited.
+
+```powershell
+git status --short --untracked-files=all
+git diff --
+git diff --cached --
+```
+
+The first diff covers unstaged changes to tracked files. The second covers staged changes. Open each untracked file listed by `git status` to inspect its contents.
+
 ## Codex defaults
 
 [Codex](../codex/mcp.json) starts `./bin/agyrs.exe` from the plugin root. It enables 19 MCP tools including four `job_*` tools and marks `batch_search`, `read_slices` and `exec` eager. It defaults to `AGYRS_OUTPUT_PROFILE=adaptive`, `AGYRS_SHELL_REQUIRE_CWD=1` and `AGYRS_SHELL_SCRUB_ENV=1`.
@@ -22,7 +38,7 @@ The [managed hooks](../codex/hooks.json) call `agyrs.exe hook-codex <Event>` fro
 
 Edit `skills/*/SKILL.md`, not an installed copy. Keep selection criteria and recovery steps in the guide, parameter lists in the tool schema, and setup flags here. Tool sections start with a level-two heading whose first word is the backtick-quoted tool name. Within a section, put host-specific lines between standalone `<!-- agyrs:host=codex -->` (or `antigravity` / `generic`) and `<!-- agyrs:end -->` markers. Do not nest blocks or span sections. Shared lines need no markers. The renderer filters by both host and enabled tools; `schema --skills`, MCP prompts/resources and installers share the result.
 
-After rebuilding, run `node scripts/prefix-budget.mjs --bin target/debug/agyrs.exe` from the repo root. It checks the Antigravity unified and code-only profiles plus the full Codex profile. Turn-0 counts the plugin rule template (none for Codex), rendered skill headers, initialization instructions, eager schemas and stable snapshot, not project/user rules or on-demand bodies. Body growth over the per-profile baseline warns without raising the budget or failing the check. `--json` exposes `report.profiles`; `--static-only` checks source files without rendering.
+After rebuilding, run `node scripts/prefix-budget.mjs --bin target/debug/agyrs.exe` from the repo root. It checks unified, code-only, read-only and filtered Antigravity registrations plus the full Codex profile. Turn-0 counts rendered plugin rules (none for Codex), rendered skill headers, initialization instructions, eager schemas and the stable snapshot. Project and user rules and on-demand bodies are excluded. Body growth over the per-profile baseline produces a warning. Use `--json` for `report.profiles` or `--static-only` to check source files without rendering.
 
 ## Installing the Plugin
 
@@ -50,18 +66,18 @@ Use `-PluginDir <dir>` for the Antigravity installation and `-CodexDir <dir>` fo
 
 ### Antigravity settings
 
-- `-SkipShell` selects the code-only profile and `AGENTS.windows-code.md`. The unified profile uses `AGENTS.windows.md`.
+- `-SkipShell` selects the code-only profile and `AGENTS.windows-code.md`. Registrations that include shell tools or `verify_delta` use `AGENTS.windows.md`. Each routing bullet starts with the tool names it requires. Sync filters the bullets using the final enabled tools and `--read-only`. Hiding only `apply_edits` can still leave semantic writes, checkpoint rollback and commands enabled. Directory restrictions apply only to their configured paths.
 - `-ReadPreviewLines 150` enables the optional preview for unbounded, numbered source reads. New installs default to off. Use `0` to disable it, `-DryRun` to preview or `-Verify` to check. A normal upgrade without the option preserves existing hooks. With this option, the installer refuses to overwrite custom hooks even with `-ForceTemplates`. To merge by hand, copy the top-level `agyrs-read-preview` group from [the template](hooks.read-preview.template.json) alongside `agyrs-invalidate` in `hooks.json`. Replace `__AGYRS_BIN_CMD__` with the same JSON-escaped executable path used by `agyrs-invalidate` and `__AGYRS_READ_PREVIEW_LINES__` with a positive line count. Remove just the preview group to disable it.
 - `-ShellTools <csv>` selects a subset of `exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill`. Background jobs use one-shot `stdin` supplied to `job_start`; `job_wait` and `job_kill` remain available to read and stop the child. Use `-ShellEagerTools <csv|none>` to change the default eager selection of `exec`. Windows host diagnostics run through the CLI.
 - `exec_batch` runs independent commands with a concurrency limit and optional `fail_fast`. Shell variables `$OUT_*` and `$FILE_*` receive no batch data. Use separate calls for dependent steps. For background services, supply `ready.port`. See the [v6 migration notes](../docs/configuration.md#experiments-and-migration--实验与迁移) for retired fields and replacements.
-- For ACP eager-loading errors, use `pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity -ToolLoading lazy`. This removes the `tools` block and passes `--eager-tools none`. Review any custom per-tool settings first. Use `-ToolLoading eager` to restore preloading.
+- For ACP eager-loading errors, check the path reported by `agyrs doctor --json`. The default Desktop configuration tells you nothing about a separate ACP copy. Confirm which plugin ACP uses before running `pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity -ToolLoading lazy`. For a separate installation append its directory, for example `-PluginDir 'D:\ACP Tools\O''Neil\agyrs'`. This removes the `tools` block and passes `--eager-tools none`. Review custom per-tool settings first. Use `-ToolLoading eager` to restore preloading.
 - `-ShellBashPath <bash.exe>` selects Git Bash. `-ScrubEnv` filters inherited variables and `-PreserveEnv <csv>` adds exceptions while filtering is active. `ANTIGRAVITY_*` stays excluded. Use `-ScrubEnv:$false` to restore the default.
 
 ### Upgrade and file ownership
 
 Use `-DryRun` to preview installation targets, Antigravity configuration changes and stale rules and skills. The preview redacts environment values. Supply `-BinaryPath <exe>` for a full tool-selection preview when the source tree has no release build. `-SkipChecks` skips source quality checks.
 
-Keep personal rules and skills outside the agyrs installation. By default, the Antigravity installer preserves customized `rules/AGENTS.md` and removes other visible entries under `rules/`. It removes skill directories outside the active selection and mirrors files inside managed skills and `assets/`. Mirroring also removes extra files. `-SkipRules` and `-SkipSkills` skip the corresponding updates. `-ForceRules` replaces customized `rules/AGENTS.md`.
+Keep personal rules and skills outside the agyrs installation. The installer records the exact managed rule bytes in `.rules-sha256`. It upgrades unmodified defaults, preserves customized `rules/AGENTS.md` with its previous baseline and removes other visible entries under `rules/`. Review custom routing after changing tools. `-SkipRules` leaves rules and the baseline untouched. `-ForceRules` replaces customized routing with the current rendered default. The installer removes skill directories outside the active selection and mirrors files inside managed skills and `assets/`. Mirroring also removes extra files. `-SkipSkills` skips skill updates.
 
 The installer preserves unrelated Antigravity MCP entries and custom hooks in the Antigravity installation and Codex marketplace. `-ForceTemplates` rebuilds the Antigravity registration and replaces hooks for the selected hosts. Codex generates its MCP registration from [codex/mcp.json](../codex/mcp.json) on each sync. Edit the source template to change fixed `env` values such as `AGYRS_SHELL_STRUCTURED_CONTENT`. Settings in `env_vars` can be supplied before starting Codex.
 

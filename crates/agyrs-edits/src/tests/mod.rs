@@ -66,6 +66,17 @@ impl Drop for TestDir {
 pub(super) fn default_cfg() -> ToolRuntimeConfig {
     ToolRuntimeConfig::default()
 }
+
+async fn run_with_ast(dir: &TestDir, args: Value) -> ToolOutput {
+    run_apply_edits_with_provider(
+        args,
+        dir.path(),
+        default_cfg(),
+        Some(Arc::new(agyrs_outline::TreeSitterAstAnalyzer)),
+    )
+    .await
+}
+
 pub(crate) fn require_symlink_or_skip(name: &str, err: &std::io::Error) -> bool {
     let env_truthy = |key: &str| {
         std::env::var(key).is_ok_and(|raw| {

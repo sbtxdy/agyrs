@@ -62,6 +62,7 @@ impl B {
     ] {
         assert!(ambiguous.text.contains(expected), "{}", ambiguous.text);
     }
+    assert!(!ambiguous.text.contains("work();"), "{}", ambiguous.text);
     args["edits"][0]["hunks"][0]["symbol"] = json!("single");
     let unique = apply(&dir, args.clone()).await;
     assert!(
@@ -84,6 +85,91 @@ impl B {
         scoped.text
     );
     assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
+#[tokio::test]
+async fn ambiguous_hunks_show_adjacent_context_once_within_one_callable() {
+    let dir = TestDir::new("hunk-neighbors");
+    let path = dir.path().join("lib.rs");
+    let source = "fn dispatch() {
+    before();
+    work();
+    shared();
+    work();
+    after();
+    left();
+    work();
+    middle();
+    work();
+    right();
+}
+";
+    fs::write(&path, source).unwrap();
+    let out = apply(
+        &dir,
+        json!({"edits":[{"path":"lib.rs", "target":"work();", "replacement":"changed();"}]}),
+    )
+    .await;
+    assert!(
+        out.is_error && out.text.contains("matched 4 times"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("dispatch") && !out.text.contains("Hint: set symbol"));
+    for line in [
+        "before();",
+        "shared();",
+        "after();",
+        "left();",
+        "middle();",
+        "right();",
+    ] {
+        assert_eq!(out.text.matches(line).count(), 1, "{}", out.text);
+    }
+    assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
+
+    let same_line = "fn dispatch() {\n    before();\n    work(); work();\n    after();\n}\n";
+    fs::write(&path, same_line).unwrap();
+    let out = apply(
+        &dir,
+        json!({"edits":[{"path":"lib.rs","target":"work();","replacement":"changed();"}]}),
+    )
+    .await;
+    assert!(
+        out.is_error && out.text.contains("matched 2 times"),
+        "{}",
+        out.text
+    );
+    for line in ["before();", "work(); work();", "after();"] {
+        assert_eq!(out.text.matches(line).count(), 1, "{}", out.text);
+    }
+    assert_eq!(fs::read(&path).unwrap(), same_line.as_bytes());
+}
+
+#[tokio::test]
+async fn ambiguous_hunks_offer_continuation_after_six_matches() {
+    let dir = TestDir::new("hunk-continuation");
+    let path = dir.path().join("lib.rs");
+    let mut source = String::from("fn dispatch() {\n");
+    for i in 1..=7 {
+        source.push_str(&format!("    before{i}();\n    work();\n    after{i}();\n"));
+    }
+    source.push_str("}\n");
+    fs::write(&path, &source).unwrap();
+    let out = apply(
+        &dir,
+        json!({"edits":[{"path":"lib.rs", "target":"work();", "replacement":"changed();"}]}),
+    )
+    .await;
+    assert!(
+        out.is_error && out.text.contains("matched 7 times"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("more match lines") && !out.text.contains("after7();"));
+    let (_, resume) = out.text.split_once("read_slices").expect(&out.text);
+    assert!(resume.contains("lib.rs"), "{}", out.text);
+    assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
 }
 
 #[tokio::test]

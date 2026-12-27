@@ -169,11 +169,7 @@ fn build_exact_not_found_hints(ctx: &HunkMatchContext<'_>, suggest_ignore_indent
     .unwrap_or_default();
     let inline_diff =
         find_closest_region_inline_diff(ctx.normalized_content, ctx.norm_target, None, None);
-    let diff_hint = if inline_diff.is_empty() {
-        String::new()
-    } else {
-        format!("\n  {inline_diff}")
-    };
+    let diff_hint = inline_diff.map_or_else(String::new, |d| format!("\n  {}", d.text));
     let eof_nl_hint = detect_eof_trailing_newline_mismatch_hint(
         ctx.normalized_content,
         ctx.norm_target,
@@ -785,6 +781,11 @@ pub(crate) fn plan_hunks_for_content(
         cursor = span.end;
     }
     out.push_str(&normalized_content[cursor..]);
+    if let Err(error) =
+        super::reindent::check_literal_indents(source, display_path, hunks, &spans, &out)
+    {
+        return HunkPlanResult::failed(normalized_content, vec![error]);
+    }
     if config.is_some()
         && let Err(error) = super::config::Document::parse(source_path, &out)
     {

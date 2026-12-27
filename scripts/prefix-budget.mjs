@@ -17,6 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { renderToolRules } from "./antigravity-rules.mjs";
 import { buildRegistrationEnv, withWindowsEnvOverrides } from "./child-env.mjs";
 import { loadToolManifest } from "./hygiene/manifest.mjs";
 
@@ -33,15 +34,18 @@ const LIMITS = {
 };
 
 const EXPECTED_SKILLS = ["agyrs-code-intel", "agyrs-edit-shell"];
-const PROFILE_NAMES = ["antigravity", "antigravity-code", "codex"];
+const PROFILE_NAMES = ["antigravity", "antigravity-code", "codex", "antigravity-read-only", "antigravity-filtered"];
 
 export function budgetProfiles(manifest) {
+  const unified = {
+    name: "antigravity", host: "antigravity", args: [], rules: "plugin/rules/AGENTS.windows.md",
+    enabled: manifest.profiles.all, eager: [...manifest.defaultEager].sort(),
+    bodyBaseline: { "agyrs-code-intel": 5652, "agyrs-edit-shell": 7603 },
+  };
+  const readOnly = unified.enabled.filter(name => !manifest.readOnlyDeniedTools.includes(name));
+  const filtered = ["batch_search", "apply_edits", "log_read"];
   return [
-    {
-      name: "antigravity", host: "antigravity", args: [], rules: "plugin/rules/AGENTS.windows.md",
-      enabled: manifest.profiles.all, eager: [...manifest.defaultEager].sort(),
-      bodyBaseline: { "agyrs-code-intel": 5652, "agyrs-edit-shell": 7603 },
-    },
+    unified,
     {
       name: "antigravity-code", host: "antigravity", args: ["--profile", "code"], rules: "plugin/rules/AGENTS.windows-code.md",
       enabled: manifest.profiles.code, eager: [...manifest.codeEager].sort(),
@@ -51,6 +55,14 @@ export function budgetProfiles(manifest) {
       name: "codex", host: "codex", args: ["--tools", manifest.codexDefaultTools.join(",")], rules: null,
       enabled: manifest.codexDefaultTools, eager: [...manifest.codexEager].sort(),
       bodyBaseline: { "agyrs-code-intel": 5948, "agyrs-edit-shell": 8660 },
+    },
+    {
+      ...unified, name: "antigravity-read-only", args: ["--read-only"], readOnly: true,
+      enabled: readOnly, eager: unified.eager.filter(name => readOnly.includes(name)),
+    },
+    {
+      ...unified, name: "antigravity-filtered", args: ["--tools", filtered.join(",")],
+      enabled: filtered, eager: unified.eager.filter(name => filtered.includes(name)),
     },
   ];
 }
@@ -321,12 +333,17 @@ function measureSnapshot(binPath, host, env, failures) {
   return { hook, stableBytes, stableSha256: sha256(first.raw), deterministic, staticBeforeGitOk };
 }
 
-function measureProfile(binPath, profile, rules, failures, warnings, state, observation) {
+function measureProfile(binPath, profile, failures, warnings, state, observation) {
   const env = withWindowsEnvOverrides(profileEnv(profile), { AGYRS_PLUGIN_DATA: state, AGYRS_IPC_DIR: state });
   const mcp = measureMcp(binPath, profile, env, failures, observation);
   const skills = measureSkills(binPath, profile, env, failures, warnings);
   const sessionStart = measureSnapshot(binPath, profile.host, env, failures);
-  const ruleBytes = profile.rules ? rules[profile.rules].bytes : 0;
+  const ruleBytes = profile.rules ? Buffer.byteLength(renderToolRules(
+    fs.readFileSync(path.join(ROOT, profile.rules), "utf8"), profile.enabled, profile.readOnly,
+  )) : 0;
+  if (ruleBytes > LIMITS.pluginRuleTemplateBytes) {
+    failures.push(`Rendered rules are ${ruleBytes} B (limit ${LIMITS.pluginRuleTemplateBytes} B)`);
+  }
   const budgetedSchemaBytes = Math.max(mcp.eagerBytes, mcp.hostMeasuredBytes ?? 0);
   const totalBytes = ruleBytes + skills.frontmatterBytes + budgetedSchemaBytes + mcp.instructionsBytes + sessionStart.stableBytes;
   const turn0Summary = {
@@ -451,7 +468,7 @@ function main() {
         const issues = [];
         const state = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-prefix-"));
         try {
-          report.profiles[profile.name] = measureProfile(binPath, profile, report.rules, issues, warnings, state, args.measurements[profile.name]);
+          report.profiles[profile.name] = measureProfile(binPath, profile, issues, warnings, state, args.measurements[profile.name]);
         } catch (error) {
           issues.push(error.message);
         } finally {

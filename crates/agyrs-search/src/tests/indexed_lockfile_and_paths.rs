@@ -1701,6 +1701,84 @@ async fn warm_glob_sort_by_mtime_scans_past_2000_entries_for_newest_file() {
 }
 
 #[tokio::test]
+async fn makefile_types_match_on_disk_and_in_index() {
+    use crate::ast::AstCaches;
+    use crate::parse::parse_single_query;
+    use crate::parse::types::QueryBudget;
+    use crate::runner::execute_indexed_batch;
+
+    let ws = TempWorkspace::new("makefile-types");
+    let make_files = [
+        "GNUmakefile",
+        "Makefile",
+        "Makefile.map",
+        "Makefile.rs",
+        "defs.mk",
+        "rules.mak",
+        "src/GNUMAKEFILE",
+        "src/MakeFile.Debug",
+        "src/Makefile.min.js",
+        "src/Makefile.编译",
+        "src/defs.MK",
+        "src/makefile",
+        "src/rules.MAK",
+    ];
+    for path in make_files.into_iter().chain([
+        "main.rs",
+        "other.make",
+        "other.makefile",
+        "other/Ma\u{212a}efile",
+        "other/rules.m\u{212a}",
+    ]) {
+        ws.write_file(path, "marker\n");
+    }
+    let engine = WorkspaceEngine::new_default();
+    for (kind, expected) in [
+        ("make", make_files.as_slice()),
+        ("makefile", make_files.as_slice()),
+        ("mk", &["defs.mk", "src/defs.MK"]),
+        ("mak", &["rules.mak", "src/rules.MAK"]),
+        ("rs", &["main.rs"]),
+    ] {
+        let raw = json!({
+            "type": "text", "pattern": "marker", "file_type": kind, "output_mode": "files_with_matches"
+        });
+        let disk = run_batch_search(
+            json!({ "queries": [raw] }),
+            &ws.root,
+            ToolRuntimeConfig::default(),
+            Arc::new(NoopAstAnalyzer),
+        )
+        .await;
+        assert!(!disk.is_error, "{}", disk.text);
+
+        let query = parse_single_query(raw.as_object().unwrap()).unwrap();
+        let candidate = (
+            0,
+            String::new(),
+            query,
+            ws.root.clone(),
+            ws.root.metadata().unwrap(),
+        );
+        let (sections, fallbacks) = execute_indexed_batch(
+            vec![candidate],
+            &ws.root,
+            &QueryBudget::from_timeout_secs(10),
+            &NoopAstAnalyzer,
+            &AstCaches::new(),
+            &engine,
+        );
+        assert!(fallbacks.is_empty(), "{kind} fell back to disk");
+        let indexed = &sections[0].1;
+        assert!(!indexed.is_error, "{}", indexed.text);
+        for result in [&disk.text, &indexed.text] {
+            let paths: Vec<_> = result.lines().skip(1).collect();
+            assert_eq!(paths, expected, "{kind}: {result}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn filtered_cold_batch_loads_only_its_subtrees_and_types_then_extends_coverage() {
     use agyrs_core::workspace::IndexedDecodeKind;
 

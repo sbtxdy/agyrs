@@ -7,9 +7,7 @@ use crate::plan::diagnostics::{
     format_ambiguous_match_snippets, get_content_line_count, offset_to_line,
 };
 use crate::plan::matcher::{HunkMatchContext, SingleHunkOutcome, get_line_info};
-use crate::plan::reindent::{
-    detect_file_indent_step, get_leading_whitespace, measure_indent_cols, reindent_replacement,
-};
+use crate::plan::reindent::{get_leading_whitespace, measure_indent_cols, reindent_replacement};
 use crate::types::{MatchSpan, PatchAnchor};
 
 pub(crate) enum PatchMatchOutcome {
@@ -237,7 +235,7 @@ fn build_line_mapped_patch_changes(
     hit: PatchCandidate,
     target_lines: &[&str],
     reindent: bool,
-) -> (Vec<MatchSpan>, bool) {
+) -> Result<(Vec<MatchSpan>, bool), String> {
     let mut out = Vec::with_capacity(anchor.changes.len());
     let mut adjusted = false;
     for change in &anchor.changes {
@@ -274,11 +272,15 @@ fn build_line_mapped_patch_changes(
             )
             .text;
             let file_base_indent = get_leading_whitespace(file_base_line);
-            let file_style = detect_file_indent_step(ctx.normalized_content, file_base_indent);
-            let reindented =
-                reindent_replacement(raw_new, target_base_indent, file_base_indent, file_style);
+            let reindented = reindent_replacement(
+                ctx,
+                raw_new,
+                target_base_indent,
+                file_base_indent,
+                start == end,
+            )?;
             adjusted |= reindented != raw_new || file_base_indent != target_base_indent;
-            reindented
+            reindented.into_owned()
         };
         out.push(MatchSpan {
             start,
@@ -287,7 +289,7 @@ fn build_line_mapped_patch_changes(
             hunk_index: ctx.idx,
         });
     }
-    (out, adjusted)
+    Ok((out, adjusted))
 }
 
 fn format_patch_ambiguous_error(
@@ -426,7 +428,10 @@ pub(crate) fn match_patch(ctx: &HunkMatchContext<'_>, stale: bool) -> PatchMatch
                 return PatchMatchOutcome::Error(err);
             }
             let (change_spans, adjusted) =
-                build_line_mapped_patch_changes(ctx, anchor, hit, &target_lines, reindent);
+                match build_line_mapped_patch_changes(ctx, anchor, hit, &target_lines, reindent) {
+                    Ok(changes) => changes,
+                    Err(error) => return PatchMatchOutcome::Error(error),
+                };
             let note = if adjusted {
                 "indent-adjusted"
             } else {

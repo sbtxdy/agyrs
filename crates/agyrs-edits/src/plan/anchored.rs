@@ -9,9 +9,7 @@ use crate::plan::matcher::{
     HunkMatchContext, SingleHunkOutcome, disambiguate_by_start_line_only, get_line_info,
     is_ident_char,
 };
-use crate::plan::reindent::{
-    detect_file_indent_step, get_leading_whitespace, measure_indent_cols, reindent_replacement,
-};
+use crate::plan::reindent::{get_leading_whitespace, measure_indent_cols, reindent_replacement};
 use crate::types::{InsertMode, MatchSpan};
 use std::collections::HashSet;
 
@@ -214,9 +212,9 @@ fn reindent_anchored_replacement(
     ctx: &HunkMatchContext<'_>,
     s_line: usize,
     start_anchor_lines: &[&str],
-) -> (String, bool) {
+) -> Result<(String, bool), String> {
     if !ctx.hunk.ignore_indentation || ctx.norm_replacement.is_empty() {
-        return (ctx.norm_replacement.to_string(), false);
+        return Ok((ctx.norm_replacement.to_string(), false));
     }
     let Some(base_line_idx) = start_anchor_lines
         .iter()
@@ -226,7 +224,7 @@ fn reindent_anchored_replacement(
         .min_by_key(|(idx, line)| (measure_indent_cols(get_leading_whitespace(line), 4), *idx))
         .map(|(idx, _)| idx)
     else {
-        return (ctx.norm_replacement.to_string(), false);
+        return Ok((ctx.norm_replacement.to_string(), false));
     };
     let target_base_indent = get_leading_whitespace(start_anchor_lines[base_line_idx]);
     let file_base_line = get_line_info(
@@ -235,15 +233,15 @@ fn reindent_anchored_replacement(
         s_line + base_line_idx,
     );
     let file_base_indent = get_leading_whitespace(file_base_line.text);
-    let file_style = detect_file_indent_step(ctx.normalized_content, file_base_indent);
     let replacement = reindent_replacement(
+        ctx,
         ctx.norm_replacement,
         target_base_indent,
         file_base_indent,
-        file_style,
-    );
+        false,
+    )?;
     let adjusted = replacement != ctx.norm_replacement || target_base_indent != file_base_indent;
-    (replacement, adjusted)
+    Ok((replacement.into_owned(), adjusted))
 }
 
 fn finish_anchored_range_match(
@@ -254,7 +252,10 @@ fn finish_anchored_range_match(
     extra_note: Option<String>,
 ) -> SingleHunkOutcome {
     let (replacement, indent_adjusted) =
-        reindent_anchored_replacement(ctx, s_line, start_anchor_lines);
+        match reindent_anchored_replacement(ctx, s_line, start_anchor_lines) {
+            Ok(value) => value,
+            Err(error) => return SingleHunkOutcome::Error(error),
+        };
     let mut notes = vec!["anchored-range".to_string()];
     if indent_adjusted {
         notes.push("indent-adjusted".to_string());
@@ -441,6 +442,17 @@ pub(crate) fn match_anchored_range_hunk(
     )
 }
 
+pub(super) fn frame_insertion(mut text: String, after_unterminated: bool) -> String {
+    if after_unterminated {
+        let body = text.strip_suffix('\n').unwrap_or(&text);
+        return format!("\n{body}");
+    }
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
 pub(crate) fn convert_spans_to_line_insertions(
     spans: Vec<MatchSpan>,
     normalized_content: &str,
@@ -470,17 +482,10 @@ pub(crate) fn convert_spans_to_line_insertions(
             );
             continue;
         }
-        let with_trailing_nl = |s: String| {
-            if s.ends_with('\n') {
-                s
-            } else {
-                format!("{s}\n")
-            }
-        };
         if mode == InsertMode::Before {
             push_unique(
                 line_starts[anchor_start_line - 1],
-                with_trailing_nl(span.replacement),
+                frame_insertion(span.replacement, false),
                 span.hunk_index,
             );
             continue;
@@ -489,19 +494,11 @@ pub(crate) fn convert_spans_to_line_insertions(
         let end_probe = span.end.saturating_sub(1).max(span.start);
         let anchor_end_line = offset_to_line(line_starts, end_probe);
         let end_info = get_line_info(normalized_content, line_starts, anchor_end_line);
-        if end_info.full_end > end_info.text_end {
-            push_unique(
-                end_info.full_end,
-                with_trailing_nl(span.replacement),
-                span.hunk_index,
-            );
-        } else {
-            let body = span
-                .replacement
-                .strip_suffix('\n')
-                .unwrap_or(&span.replacement);
-            push_unique(end_info.text_end, format!("\n{body}"), span.hunk_index);
-        }
+        push_unique(
+            end_info.full_end,
+            frame_insertion(span.replacement, end_info.full_end == end_info.text_end),
+            span.hunk_index,
+        );
     }
     deduped
 }

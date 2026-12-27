@@ -94,7 +94,7 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
 
     fn snapshot_abi(&self) -> Option<&'static str> {
         // Bump when grammar revisions or outline semantics change between releases.
-        Some(concat!(env!("CARGO_PKG_VERSION"), "/outline-1/full"))
+        Some(concat!(env!("CARGO_PKG_VERSION"), "/outline-2/full"))
     }
 
     fn call_graph_abi(&self) -> Option<&'static str> {
@@ -194,6 +194,14 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
 
     fn extract_noise_spans(&self, path: &Path, source: &str) -> Vec<NoiseSpan> {
         ts::noise::extract_noise_spans(path, source)
+    }
+
+    fn literal_indent_ranges(
+        &self,
+        path: &Path,
+        source: &str,
+    ) -> Option<Vec<std::ops::RangeInclusive<usize>>> {
+        ts::noise::literal_indent_ranges(path, source)
     }
 
     fn extract_imports(&self, path: &Path, source: &str) -> Vec<ImportedModule> {

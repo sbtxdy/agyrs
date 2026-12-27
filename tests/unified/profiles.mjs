@@ -530,6 +530,16 @@ test('prefix budget counts rendered headers and instructions but excludes on-dem
     assert.equal(turn0Summary.totalBytes, (rule ? report.rules[rule].bytes : 0) + headers +
       mcp.instructionsBytes + mcp.eagerBytes + sessionStart.stableBytes)
   }
+  for (const [name, count, eager] of [
+    ['antigravity-read-only', 9, ['batch_search', 'quick_outline', 'read_slices']],
+    ['antigravity-filtered', 3, ['apply_edits', 'batch_search']],
+  ]) {
+    const { mcp, turn0Summary } = report.profiles[name]
+    assert.equal(mcp.toolCount, count)
+    assert.deepEqual(mcp.eagerTools.sort(), eager)
+    assert.ok(turn0Summary.ruleBytes > 0 && turn0Summary.ruleBytes < report.turn0Summary.ruleBytes)
+    assert.ok(turn0Summary.totalBytes <= report.turn0Summary.limitBytes)
+  }
 })
 
 test('profile skills agree across CLI export, prompts and resource fingerprints', options, async t => {

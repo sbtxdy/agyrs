@@ -34,11 +34,13 @@ $releaseScripts = @(
     "sync-plugin.ps1"
     "sync-codex.ps1"
     "sync-transaction.ps1"
+    "sync-destination.ps1"
     "build-snapshot.ps1"
     "test-guards.ps1"
     "verify-install.mjs"
     "verify-antigravity.mjs"
     "antigravity-boundary.mjs"
+    "antigravity-rules.mjs"
     "child-env.mjs"
     "verify-release.ps1"
 )

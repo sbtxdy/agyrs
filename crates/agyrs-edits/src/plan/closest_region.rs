@@ -1,7 +1,7 @@
 //! Closest-region scoring and nearby-line snippet rendering for failed hunks.
 
 use crate::plan::diagnostics::{
-    clip_chars_with_ellipsis, detect_eof_trailing_newline_mismatch_hint,
+    Mismatch, clip_chars_with_ellipsis, detect_eof_trailing_newline_mismatch_hint,
     detect_whitespace_mismatch, format_char_level_mismatch_diagnostic, split_content_lines,
 };
 use regex::Regex;
@@ -26,7 +26,44 @@ fn visualize_leading_tabs(line_text: &str) -> (String, bool) {
     }
 }
 
-fn render_clipped_snippet_lines(lines: &[&str], from: usize, to: usize) -> (Vec<String>, bool) {
+// Keep familiar context when the first difference is already visible. Otherwise
+// slide the same number of lines, including at EOF where a line may be missing.
+fn focus_window(
+    from: usize,
+    to: usize,
+    (lower, upper): (usize, usize),
+    diff: Option<&Mismatch>,
+) -> (usize, usize) {
+    let Some(line) = diff.map(|d| d.line.clamp(lower, upper)) else {
+        return (from, to);
+    };
+    if (from..=to).contains(&line) {
+        return (from, to);
+    }
+    let span = (to - from).min(upper - lower);
+    let first = line.saturating_sub(span / 2).clamp(lower, upper - span);
+    (first, first + span)
+}
+
+fn clip_snippet(line: &str, number: usize, limit: usize, diff: Option<&Mismatch>) -> String {
+    // The usual clip reserves three characters for the final ellipsis.
+    if let Some(d) = diff.filter(|d| d.line == number && d.column >= limit - 3) {
+        let len = line.chars().count();
+        if len > limit {
+            let start = d.column.saturating_sub(limit / 2).min(len - (limit - 3));
+            let tail = agyrs_core::budget::slice_safe_chars_tail(line, len - start);
+            return format!("...{}", clip_chars_with_ellipsis(tail, limit - 3));
+        }
+    }
+    clip_chars_with_ellipsis(line, limit)
+}
+
+fn render_clipped_snippet_lines(
+    lines: &[&str],
+    from: usize,
+    to: usize,
+    diff: Option<&Mismatch>,
+) -> (Vec<String>, bool) {
     let mut snippet = Vec::new();
     let mut has_leading_tab = false;
     for ln in from..=to {
@@ -35,23 +72,23 @@ fn render_clipped_snippet_lines(lines: &[&str], from: usize, to: usize) -> (Vec<
         has_leading_tab |= had_tab;
         snippet.push(format!(
             "    {ln}: {}",
-            clip_chars_with_ellipsis(&rendered, 160)
+            clip_snippet(&rendered, ln, 160, diff)
         ));
     }
     (snippet, has_leading_tab)
 }
 
-pub(crate) fn format_nearby_lines(
+pub(super) fn format_nearby_lines(
     text: &str,
     start_line: Option<usize>,
     end_line: Option<usize>,
-    inline_diff: &str,
+    diff: Option<&Mismatch>,
 ) -> String {
     if text.is_empty() || (start_line.is_none() && end_line.is_none()) {
         return String::new();
     }
     let lines = split_content_lines(text);
-    let from = start_line
+    let raw_from = start_line
         .or(end_line)
         .unwrap_or(1)
         .saturating_sub(2)
@@ -61,29 +98,29 @@ pub(crate) fn format_nearby_lines(
         .unwrap_or(1)
         .saturating_add(2)
         .min(lines.len());
-    if raw_to < from {
+    if raw_to < raw_from {
         return String::new();
     }
-    let truncated = raw_to - from + 1 > MAX_NEARBY_LINES;
-    let to = if truncated {
-        from + MAX_NEARBY_LINES - 1
-    } else {
-        raw_to
-    };
-    let (snippet, has_leading_tab) = render_clipped_snippet_lines(&lines, from, to);
+    let to = raw_to.min(raw_from + MAX_NEARBY_LINES - 1);
+    let (from, to) = focus_window(raw_from, to, (raw_from, raw_to), diff);
+    let (snippet, has_leading_tab) = render_clipped_snippet_lines(&lines, from, to, diff);
     let tab_legend = if has_leading_tab { " (→ = tab)" } else { "" };
-    let extra = if truncated {
+    let before = if from > raw_from {
+        format!(
+            "\n    ... ({} earlier lines in range omitted)",
+            from - raw_from
+        )
+    } else {
+        String::new()
+    };
+    let after = if to < raw_to {
         format!("\n    ... ({} more lines in range omitted)", raw_to - to)
     } else {
         String::new()
     };
-    let diff_section = if inline_diff.is_empty() {
-        String::new()
-    } else {
-        format!("\n  {inline_diff}")
-    };
+    let diff_section = diff.map_or_else(String::new, |d| format!("\n  {}", d.text));
     format!(
-        "\n  Nearby lines ({from}-{to}){tab_legend}:{diff_section}\n{}{extra}",
+        "\n  Nearby lines ({from}-{to}){tab_legend}:{diff_section}{before}\n{}{after}",
         snippet.join("\n")
     )
 }
@@ -224,7 +261,7 @@ struct ClosestRegionMatch<'a> {
     file_lines: Vec<&'a str>,
     target_line_count: usize,
     best_start: usize,
-    inline_diff: String,
+    diff: Option<Mismatch>,
     eof_missing_trailing_nl: bool,
 }
 
@@ -372,12 +409,16 @@ fn find_closest_region_match<'a>(
     let eof_missing_trailing_nl = norm_target.ends_with('\n')
         && candidate_end == file_lines.len()
         && !normalized_content.ends_with('\n');
-    let mut inline_diff =
+    let mut diff =
         format_char_level_mismatch_diagnostic(raw_target_body, &candidate_slice, aligned_start + 1);
-    if inline_diff.is_empty() && eof_missing_trailing_nl {
-        inline_diff = format!(
-            "Diff L{candidate_end}: trailing newline mismatch ({{-\\n-}}{{+<no trailing newline at EOF>+}})"
-        );
+    if diff.is_none() && eof_missing_trailing_nl {
+        diff = Some(Mismatch {
+            line: candidate_end,
+            column: file_lines[candidate_end - 1].chars().count(),
+            text: format!(
+                "Diff L{candidate_end}: trailing newline mismatch ({{-\\n-}}{{+<no trailing newline at EOF>+}})"
+            ),
+        });
     }
 
     Some(ClosestRegionMatch {
@@ -387,7 +428,7 @@ fn find_closest_region_match<'a>(
             .saturating_sub(first_non_empty_idx)
             .max(1),
         best_start: display_start,
-        inline_diff,
+        diff,
         eof_missing_trailing_nl,
     })
 }
@@ -409,44 +450,45 @@ pub(crate) fn revision_context(text: &str, target: &str, hint: Option<usize>) ->
             }
         })
         .flatten();
+    let closest = if exact_line.is_none() && !target.is_empty() {
+        find_closest_region_match(text, target, None, None)
+    } else {
+        None
+    };
+    let diff = closest.as_ref().and_then(|m| m.diff.as_ref());
     let center = exact_line
-        .or_else(|| {
-            (!target.is_empty())
-                .then(|| {
-                    find_closest_region_match(text, target, None, None).map(|m| m.best_start + 1)
-                })
-                .flatten()
-        })
+        .or_else(|| closest.as_ref().map(|m| m.best_start + 1))
         .or(hint)
         .unwrap_or(1)
         .clamp(1, lines.len());
     let from = center.saturating_sub(8).max(1);
     let to = center.saturating_add(8).min(lines.len());
+    let (from, to) = focus_window(from, to, (1, lines.len()), diff);
     let mut out = format!("Current lines {from}-{to}:");
     for (i, line) in lines[from - 1..to].iter().enumerate() {
         let _ = write!(
             out,
             "\n  {} | {}",
             from + i,
-            clip_chars_with_ellipsis(line, 240)
+            clip_snippet(line, from + i, 240, diff)
         );
     }
     out
 }
 
-pub(crate) fn find_closest_region_inline_diff(
+pub(super) fn find_closest_region_inline_diff(
     normalized_content: &str,
     norm_target: &str,
     range_start_line: Option<usize>,
     range_end_line: Option<usize>,
-) -> String {
+) -> Option<Mismatch> {
     find_closest_region_match(
         normalized_content,
         norm_target,
         range_start_line,
         range_end_line,
     )
-    .map_or_else(String::new, |m| m.inline_diff)
+    .and_then(|m| m.diff)
 }
 
 pub(crate) fn find_closest_region_snippet(
@@ -468,7 +510,14 @@ pub(crate) fn find_closest_region_snippet(
     let to = (m.best_start + 1 + span + 2)
         .min(from + 13)
         .min(m.file_lines.len());
-    let (mut snippet, has_leading_tab) = render_clipped_snippet_lines(&m.file_lines, from, to);
+    let lower = range_start_line.unwrap_or(1).saturating_sub(2).max(1);
+    let upper = range_end_line
+        .unwrap_or(m.file_lines.len())
+        .saturating_add(2)
+        .min(m.file_lines.len());
+    let (from, to) = focus_window(from, to.min(upper), (lower, upper), m.diff.as_ref());
+    let (mut snippet, has_leading_tab) =
+        render_clipped_snippet_lines(&m.file_lines, from, to, m.diff.as_ref());
     if m.eof_missing_trailing_nl
         && to == m.file_lines.len()
         && let Some(last_line) = snippet.last_mut()
@@ -476,11 +525,9 @@ pub(crate) fn find_closest_region_snippet(
         last_line.push_str(" <no trailing newline at EOF>");
     }
     let tab_legend = if has_leading_tab { " (→ = tab)" } else { "" };
-    let diff_section = if m.inline_diff.is_empty() {
-        String::new()
-    } else {
-        format!("\n  {}", m.inline_diff)
-    };
+    let diff_section = m
+        .diff
+        .map_or_else(String::new, |d| format!("\n  {}", d.text));
     format!(
         "\n  Closest match near line {} (lines {from}-{to}){tab_legend}:{diff_section}\n{}",
         m.best_start + 1,
@@ -545,7 +592,7 @@ pub(crate) fn build_target_miss_hint(ctx: TargetMissHintContext<'_>) -> String {
             ctx.content,
             Some(ws.start_line),
             Some(ws.end_line),
-            &inline_diff,
+            inline_diff.as_ref(),
         );
         return format!("{ws_hint}{nearby}{eof_nl_hint}");
     }
@@ -560,7 +607,7 @@ pub(crate) fn build_target_miss_hint(ctx: TargetMissHintContext<'_>) -> String {
                 ctx.content,
                 Some(ctx.line_count.saturating_sub(5).max(1)),
                 Some(ctx.line_count),
-                "",
+                None,
             );
         }
         return format!("{ws_hint}{snippet}{eof_nl_hint}");
@@ -578,7 +625,7 @@ pub(crate) fn build_target_miss_hint(ctx: TargetMissHintContext<'_>) -> String {
             snippet = find_closest_region_snippet(ctx.content, ctx.norm_target, None, None);
         }
         if snippet.is_empty() {
-            snippet = format_nearby_lines(ctx.content, Some(ctx.search_start), Some(eff_end), "");
+            snippet = format_nearby_lines(ctx.content, Some(ctx.search_start), Some(eff_end), None);
         }
         return format!("{ws_hint}{snippet}{eof_nl_hint}");
     }
@@ -593,7 +640,7 @@ pub(crate) fn build_target_miss_hint(ctx: TargetMissHintContext<'_>) -> String {
         ctx.content,
         Some(ctx.search_start),
         Some(eff_end),
-        &inline_diff,
+        inline_diff.as_ref(),
     );
     format!("{ws_hint}{nearby}{eof_nl_hint}")
 }

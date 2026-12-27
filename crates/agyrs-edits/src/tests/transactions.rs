@@ -375,6 +375,43 @@ async fn edit_size_limit_skips_formatter_output_that_expands_after_encoding() {
 }
 
 #[tokio::test]
+async fn reindent_failure_keeps_batch_atomic_unless_best_effort_is_explicit() {
+    let dir = TestDir::new("reindent-batch");
+    let safe = dir.path().join("safe.txt");
+    let risky = dir.path().join("risky.rs");
+    let before = b"\xef\xbb\xbffn f() {\r\n    old();\r\n}\r\n";
+    fs::write(&safe, b"old\r\n").unwrap();
+    fs::write(&risky, before).unwrap();
+    for (preview, partial) in [(true, false), (false, false), (false, true)] {
+        let mut args = json!({"dry_run":preview, "edits":[
+            {"path":"safe.txt","target":"old","replacement":"new"},
+            {"path":"risky.rs","target":"old();","ignore_indentation":true,
+             "replacement":"let s = r#\"\nbody\n\"#;"}
+        ]});
+        if partial {
+            args["best_effort"] = true.into();
+        }
+        let out = if preview {
+            // Library callers without a parser must also fail closed.
+            run_apply_edits(args, dir.path(), default_cfg()).await
+        } else {
+            super::run_with_ast(&dir, args).await
+        };
+        assert!(
+            out.is_error && out.text.contains("reindent"),
+            "{}",
+            out.text
+        );
+        assert_eq!(
+            fs::read(&safe).unwrap(),
+            if partial { b"new\r\n" } else { b"old\r\n" }
+        );
+        assert_eq!(fs::read(&risky).unwrap(), before);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+}
+
+#[tokio::test]
 async fn best_effort_commits_valid_files_and_reports_failed_ones() {
     let dir = TestDir::new("best-effort");
     let ok_file = dir.path().join("ok.txt");

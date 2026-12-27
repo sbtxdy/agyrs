@@ -95,6 +95,136 @@ async fn regex_backslash_backreferences_expand_safely_and_preserve_paths() {
 }
 
 #[tokio::test]
+async fn mismatch_window_moves_only_for_a_hidden_difference_or_eof() {
+    let dir = TestDir::new("diagnostic-window");
+    let file = dir.path().join("block.txt");
+    let rows: Vec<_> = (1..=240)
+        .map(|n| format!("let k{n:03} = calc({n:03});"))
+        .collect();
+    let source = rows.join("\n");
+    fs::write(&file, &source).unwrap();
+    let block = rows[196..230].join("\n");
+    for (target, line, snippet) in [
+        (
+            block.replace("calc(220)", "calc(999)"),
+            220,
+            "    220: let k220 = calc(220);",
+        ),
+        (
+            block.replace("calc(206)", "calc(999)"),
+            206,
+            "(lines 195-207)",
+        ),
+        (
+            format!("{}\n", rows[207..].join("\n")),
+            240,
+            "    240: let k240 = calc(240); <no trailing newline at EOF>",
+        ),
+    ] {
+        let out = run_apply_edits(
+            json!({"edits":[{"path":"block.txt","target":target,"replacement":"wrong"}]}),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            out.is_error && out.text.contains("[effects: none]"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains(&format!("Diff L{line}:")) && out.text.contains(snippet),
+            "{}",
+            out.text
+        );
+        assert!(out.text.lines().filter(|l| l.starts_with("    ")).count() <= 13);
+        assert_eq!(fs::read_to_string(&file).unwrap(), source);
+    }
+}
+
+#[tokio::test]
+async fn mismatch_window_stays_inside_the_range_with_two_context_lines() {
+    let dir = TestDir::new("bounded-diagnostic");
+    let file = dir.path().join("range.txt");
+    let rows: Vec<_> = (1..=240)
+        .map(|n| format!("let k{n:03} = calc({n:03});"))
+        .collect();
+    let source = rows.join("\n");
+    let block = rows[129..160].join("\n");
+    fs::write(&file, &source).unwrap();
+    for (start, end, target) in [
+        (100, 160, block.replace("calc(160)", "calc(999)")),
+        (1, 5, block.replace("let k160", "   let k160")),
+    ] {
+        let out = run_apply_edits(
+            json!({"edits":[{"path":"range.txt","start_line":start,"end_line":end,
+                "target":target,"replacement":"wrong"}]}),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            out.is_error && out.text.contains("Diff L160:"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("    160: let k160") && !out.text.contains("    163:"),
+            "{}",
+            out.text
+        );
+        if start == 1 {
+            let (leading, rest) = out.text.split_once("    137:").expect(&out.text);
+            assert!(
+                leading.contains("9 earlier lines") && !rest.contains("omitted"),
+                "{}",
+                out.text
+            );
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), source);
+    }
+}
+
+#[tokio::test]
+async fn mismatch_window_keeps_a_late_unicode_character_and_respects_line_budget() {
+    let dir = TestDir::new("diagnostic-long-line");
+    let file = dir.path().join("wide.txt");
+    for (width, range, stale) in [(198, false, false), (198, true, false), (298, false, true)] {
+        let line = format!("\t{}新{}", "中".repeat(width), "x".repeat(181));
+        let source = format!("first\n{line}\nend\n");
+        fs::write(&file, &source).unwrap();
+        let mut edit =
+            json!({"path":"wide.txt","target":line.replace('新',"旧"),"replacement":"wrong"});
+        if range {
+            edit["start_line"] = json!(2);
+            edit["end_line"] = json!(2);
+        }
+        if stale {
+            edit["expected_rev"] = json!("000000000000");
+        }
+        let out = run_apply_edits(json!({"edits":[edit]}), dir.path(), default_cfg()).await;
+        assert!(
+            out.is_error && out.text.contains("Diff L2:") && out.text.contains("{-旧-}{+新+}"),
+            "{}",
+            out.text
+        );
+        let header = if stale { "  2 | " } else { "    2: " };
+        let shown = out
+            .text
+            .lines()
+            .find_map(|l| l.strip_prefix(header))
+            .unwrap();
+        assert!(
+            shown.starts_with("...") && shown.contains('新'),
+            "{}",
+            out.text
+        );
+        assert!(shown.chars().count() <= if stale { 240 } else { 160 });
+        assert_eq!(fs::read_to_string(&file).unwrap(), source);
+    }
+}
+
+#[tokio::test]
 async fn eof_missing_trailing_newline_reports_clear_diff_and_hint() {
     let dir = TestDir::new("eof-trailing-nl");
     let no_nl_file = dir.path().join("no_nl.txt");

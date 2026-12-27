@@ -154,6 +154,32 @@ fn read_stamped_text_checked_propagates_io_errors_and_skips_non_text() {
 }
 
 #[test]
+fn makefile_scope_covers_its_alias_without_loading_other_languages() {
+    let scope = SearchContentScope::new("", Some("MAKE")).unwrap();
+    assert!(scope.covers("src", Some("makefile")));
+    assert!(scope.covers("src", Some("mk")));
+    assert!(scope.covers("src", Some("mak")));
+    assert!(
+        !SearchContentScope::new("", Some("mk"))
+            .unwrap()
+            .covers("", Some("make"))
+    );
+    assert!(!scope.covers("", None));
+    assert!(!scope.covers("src", Some("rs")));
+    for file in [
+        "Makefile",
+        "src/GNUMakefile",
+        "src/Makefile.rs",
+        "rules.MK",
+        "rules.mak",
+    ] {
+        assert!(scope.matches(file), "{file}");
+    }
+    assert!(!scope.matches("src/lib.rs"));
+    assert!(!scope.matches("Makefile/src.txt"));
+}
+
+#[test]
 fn unwatched_replacement_with_same_length_and_modified_time_matches_cold_read() {
     let root = make_local_test_dir("unwatched-replacement");
     let file = root.join("api.rs");

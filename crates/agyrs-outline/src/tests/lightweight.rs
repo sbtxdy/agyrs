@@ -122,6 +122,58 @@ export function greet(name: string) {
 }
 
 #[test]
+fn makefile_skips_assignments_and_nested_defines_but_keeps_rule_ranges() {
+    let make = extract(
+        "Makefile",
+        concat!(
+            "A := one\nB ::= two\nC :::= three\n",
+            "define OUTER\nfake:\n  define INNER\nnested:\n  endef\nalso_fake:\nendef # outer\n",
+            "clean:: first \\\nsecond\n",
+            "\t@echo \\\ncontinued:\n",
+            "# between recipes\n\t@rm temp\n",
+            "define UNFINISHED\nbuild:\n\t@echo done",
+        ),
+    );
+    let targets: Vec<_> = make
+        .iter()
+        .map(|s| (s.name.as_str(), s.start_line, s.end_line))
+        .collect();
+    assert_eq!(targets, [("clean", 11, 16), ("build", 18, 19)]);
+}
+
+#[test]
+fn makefile_only_joins_unescaped_backslashes_at_the_physical_line_end() {
+    let make = extract(
+        "Makefile",
+        concat!(
+            "define BODY\nfake:\n\t@echo \\\nendef\nstill_hidden:\nendef\n",
+            "VAR := value\\ \nclean::\n\t@echo ok\\\t\nbuild:\n\t@echo done",
+        ),
+    );
+    let targets: Vec<_> = make
+        .iter()
+        .map(|s| (s.name.as_str(), s.start_line, s.end_line))
+        .collect();
+    assert_eq!(targets, [("clean", 8, 9), ("build", 10, 11)]);
+}
+
+#[test]
+fn makefile_unclosed_define_keeps_rules_around_a_closed_inner_block() {
+    let make = extract(
+        "sub/Makefile",
+        concat!(
+            "define UNFINISHED\n",
+            "DIR := bin\\\\\n",
+            "define:\n",
+            "override define INNER\n\tendef\nhidden:\nendef\n",
+            "endef::",
+        ),
+    );
+    let names: Vec<_> = make.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["define", "endef"]);
+}
+
+#[test]
 fn extracts_kotlin_and_swift_inline_annotations_and_deeply_indented_methods() {
     let kt_src = "\
 @Composable fun Header(title: String) {

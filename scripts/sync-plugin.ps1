@@ -40,6 +40,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "build-snapshot.ps1")
 . (Join-Path $PSScriptRoot "test-guards.ps1")
+. (Join-Path $PSScriptRoot "sync-destination.ps1")
 . (Join-Path $PSScriptRoot "sync-transaction.ps1")
 
 $ExplicitReadPreview = $PSBoundParameters.ContainsKey('ReadPreviewLines')
@@ -393,14 +394,32 @@ function Test-ReadPreviewEngine {
     }
 }
 
-if ($HostTarget -ne 'Codex' -and ($ExplicitReadPreview -or -not $Verify)) {
-    if (-not $Verify -and -not $DryRun) {
-        $agPlan = New-SyncPlan $PluginDir 'Antigravity local'
-        Watch-SyncPath $agPlan $TargetHooksConfig
-        Watch-SyncPath $agPlan $TargetMcpConfig
-        Watch-SyncPath $agPlan $TargetInstallManifest
+function Assert-AntigravityVerifyTarget {
+    if ($agPlan.Kind -eq 'New') { throw "Antigravity plugin not installed at $PluginDir" }
+    if ($HostTarget -eq 'All') {
+        # Keep the legacy engine mismatch diagnostic without launching either
+        # binary before both targets are known to be complete installations.
+        $codexEngine = Join-Path $CodexDir 'plugins\agyrs\bin\agyrs.exe'
+        Watch-SyncPath $agPlan $TargetExe
+        Watch-SyncPath $marketPlan $codexEngine
+        if ([IO.File]::Exists($TargetExe) -and [IO.File]::Exists($codexEngine) -and
+            $agPlan.Expected[$TargetExe] -ne $marketPlan.Expected[$codexEngine]) {
+            throw 'Antigravity and Codex have different engine binaries. Run sync-plugin.ps1 to update both.'
+        }
     }
-    $hooksPlan = Get-AntigravityHookPlan
+    if ($agPlan.Kind -ne 'Antigravity') {
+        throw "Missing Antigravity plugin manifest at $PluginDir. Complete the upgrade before verification."
+    }
+    if (-not [IO.File]::Exists($TargetExe)) { throw "Missing Antigravity engine at $TargetExe" }
+}
+
+# Identity and containment are prerequisites in every mode. No installation
+# directory, sync lock or recovery area has been created at this point.
+if ($HostTarget -ne 'Codex') {
+    $agPlan = New-SyncPlan $PluginDir 'Antigravity local'
+    foreach ($path in @($TargetManifestPath, $TargetHooksConfig, $TargetMcpConfig, $TargetInstallManifest)) {
+        Watch-SyncPath $agPlan $path
+    }
 }
 if ($HostTarget -ne "Antigravity") {
     if (-not $CodexDir) { $CodexDir = Join-Path (Split-Path $RepoRoot -Parent) "agyrs-codex" }
@@ -408,12 +427,13 @@ if ($HostTarget -ne "Antigravity") {
     if ($SkipShell -or $SkipSkills) { throw "Codex requires the full plugin. Use -HostTarget Antigravity for partial sync." }
     . (Join-Path $PSScriptRoot "sync-codex.ps1")
     try {
-        if (-not $Verify -and -not $DryRun) {
-            $marketPlan = New-SyncPlan $CodexDir 'Codex marketplace' -Marketplace
-            foreach ($name in @('.agents\plugins\marketplace.json', 'plugins\agyrs\hooks\hooks.json', 'plugins\agyrs\.codex-plugin\plugin.json')) {
-                Watch-SyncPath $marketPlan (Join-Path $CodexDir $name)
-            }
+        $marketPlan = New-SyncPlan $CodexDir 'Codex marketplace' -Marketplace
+        if ($HostTarget -eq 'All') { Connect-SyncPlans $agPlan $marketPlan }
+        foreach ($name in @('.agents\plugins\marketplace.json', 'plugins\agyrs\hooks\hooks.json', 'plugins\agyrs\.codex-plugin\plugin.json')) {
+            Watch-SyncPath $marketPlan (Join-Path $CodexDir $name)
         }
+        if ($Verify -and $marketPlan.Kind -ne 'Codex') { throw "Codex plugin not installed at $CodexDir" }
+        if ($Verify -and $HostTarget -eq 'All') { Assert-AntigravityVerifyTarget }
         Test-CodexDestination
         if ($Verify -or $DryRun) {
             Sync-CodexMarketplace
@@ -426,15 +446,15 @@ if ($HostTarget -ne "Antigravity") {
 } elseif ($InstallCodex -or $CodexDir) {
     throw "Select -HostTarget Codex or All to use Codex options."
 }
+if ($HostTarget -ne 'Codex') {
+    if ($Verify -and $HostTarget -eq 'Antigravity') { Assert-AntigravityVerifyTarget }
+    if ($ExplicitReadPreview -or -not $Verify) { $hooksPlan = Get-AntigravityHookPlan }
+}
 
 function Test-AntigravityInstall {
     param([switch]$LocalOnly)
-    if ($HostTarget -eq 'All' -and -not $LocalOnly) {
-        $codexEngine = Join-Path $CodexDir 'plugins\agyrs\bin\agyrs.exe'
-        if ((Get-FileHash -LiteralPath $TargetExe).Hash -ne (Get-FileHash -LiteralPath $codexEngine).Hash) {
-            throw 'Antigravity and Codex have different engine binaries. Run sync-plugin.ps1 to update both.'
-        }
-    }
+    if (-not $LocalOnly) { Assert-SyncReady $agPlan }
+    if ($HostTarget -eq 'All' -and -not $LocalOnly) { Assert-SyncReady $marketPlan }
     if (-not (Test-Path -LiteralPath $VerifyScriptPath -PathType Leaf)) {
         throw "Install verification script not found: $VerifyScriptPath"
     }
@@ -626,6 +646,28 @@ function Read-RulesHashManifest {
     return $hashes
 }
 
+function Get-RenderedRule {
+    param([string]$Path, $Selection)
+    # Each tool bullet declares its requirements at the start of the line.
+    # Remove whole bullets, retaining the template's original line endings.
+    $pattern = '(?m)^- `([a-z_]+)`(?: \+ `([a-z_]+)`)?[^\n]*(?:\n|\z)'
+    $text = [regex]::Replace([IO.File]::ReadAllText($Path), $pattern, {
+        param($bullet)
+        foreach ($part in $bullet.Groups[1], $bullet.Groups[2]) {
+            if ($part.Success -and $part.Value -notin $Selection.Enabled) { return '' }
+        }
+        return $bullet.Value
+    })
+    $jobs = @($Selection.Enabled | Where-Object { $_ -like 'job_*' } | Sort-Object -Unique | ForEach-Object { '`' + $_ + '`' })
+    if ($jobs.Count) {
+        $text += "`nAvailable background job tools include $($jobs -join ', ').`n"
+    }
+    if ($Selection.ReadOnly) {
+        $text += "`n**Read-only MCP** is active. Respect these restrictions in host tools too.`n"
+    }
+    return $text
+}
+
 function Get-RuleSyncAction {
     param([string]$Destination, [string]$SourceHash, [hashtable]$PreviousHashes)
     if (-not (Test-Path -LiteralPath $Destination)) { return "create" }
@@ -634,6 +676,14 @@ function Get-RuleSyncAction {
     if ($installedHash -eq $SourceHash) { return "unchanged" }
     $name = Split-Path -Leaf $Destination
     if ($PreviousHashes[$name] -eq $installedHash) { return "upgrade default" }
+    # Older installations without a baseline can still prove exact ownership.
+    # These are the 6.1.0 unified and code-only templates in LF and CRLF form.
+    if (-not $PreviousHashes.ContainsKey($name) -and $installedHash -in @(
+        '2c5f35cda0d3ad7c0db869c78c27a71f8b340f8b2cd579cbfac07f4873819614'
+        '27f17552a9c036ff3a5b79f32dad20907bc2bfb4dc60b85c9a1fc3c5e9192348'
+        '2ee42eed1481b58810c1a47b2dd1e6374afaa63574cda7bf90d7ba46a3262032'
+        'dd29733b4eb2f3aaf84a58b531418250d16d66ce638086e132ec5f158470f319'
+    )) { return "upgrade default" }
     if ($ForceRules) { return "overwrite customized rule" }
     return "preserve customized rule"
 }
@@ -727,7 +777,12 @@ function Read-ToolSelection {
         $enabled = @($enabled | Where-Object { $_ -notin $ValidShellTools })
         if ($profile -eq "code") { $enabled = @($enabled | Where-Object { $_ -in $ToolManifest.profiles.code }) }
     } elseif ($profile -eq "shell") {
-        $enabled = @($enabled | Where-Object { $_ -in $ValidShellTools })
+        # Without --tools the shell profile includes opt-in jobs omitted by "all".
+        if ($hasExplicitTools) {
+            $enabled = @($enabled | Where-Object { $_ -in $ValidShellTools })
+        } else {
+            $enabled = @($ToolManifest.profiles.shell)
+        }
     }
     if ($readOnly) {
         $enabled = @($enabled | Where-Object { $_ -notin $ReadOnlyDeniedTools })
@@ -1377,10 +1432,23 @@ try {
     }
     $serverEnv = Get-ConfigField $configDoc.mcpServers.agyrs 'env'
     $HasShell = ($candidateSelection.Profile -ne "code") -and (@($candidateSelection.Enabled | Where-Object { $_ -in $ValidShellTools }).Count -gt 0)
-    $EffectiveRulePath = if ($HasShell) {
+    $EffectiveRulePath = if ($HasShell -or $candidateSelection.Enabled -contains 'verify_delta') {
         $SourceWindowsRulePath
     } else {
         $SourceWindowsCodeRulePath
+    }
+
+    $ruleName = 'AGENTS.md'
+    $destRule = Join-Path $TargetRulesDir $ruleName
+    $hasRuleTemplate = Test-Path -LiteralPath $EffectiveRulePath -PathType Leaf
+    if ($hasRuleTemplate -and $HostTarget -ne 'Codex') {
+        $ruleText = Get-RenderedRule $EffectiveRulePath $candidateSelection
+        $ruleHash = Get-BytesSha256Hex ([Text.Encoding]::UTF8.GetBytes($ruleText))
+        if (-not $SkipRules) {
+            Watch-SyncPath $agPlan $destRule
+            Watch-SyncPath $agPlan $TargetRulesManifest
+            $ruleAction = Get-RuleSyncAction $destRule $ruleHash (Read-RulesHashManifest $TargetRulesManifest)
+        }
     }
 
     Test-ReadPreviewEngine $ReleaseExe
@@ -1448,10 +1516,9 @@ try {
         }
         if ($SkipRules) {
             Write-Host "[DryRun] Skip rules (-SkipRules)"
-        } elseif (Test-Path -LiteralPath $EffectiveRulePath -PathType Leaf) {
-            $destRule = Join-Path $TargetRulesDir "AGENTS.md"
-            $action = Get-RuleSyncAction $destRule (Get-FileSha256Hex $EffectiveRulePath) (Read-RulesHashManifest $TargetRulesManifest)
-            Write-Host "[DryRun] Rule action: $action ($destRule)"
+        } elseif ($hasRuleTemplate) {
+            Write-Host "[DryRun] Rule action: $ruleAction ($destRule)" -ForegroundColor Yellow
+            Write-Host "[DryRun] Rule SHA-256 for selected tools: $ruleHash"
             if (Test-Path -LiteralPath $TargetRulesDir -PathType Container) {
                 Get-ChildItem -LiteralPath $TargetRulesDir | Where-Object { $_.Name -ne "AGENTS.md" } | ForEach-Object {
                     Write-Host "[DryRun] Would remove stale rule entry: $($_.FullName)"
@@ -1459,10 +1526,11 @@ try {
             }
         }
         Write-Host "[DryRun] Would write dual-fingerprint install manifest -> $TargetInstallManifest" -ForegroundColor Yellow
+        Assert-SyncReady $agPlan
         if (Test-Path -LiteralPath $TargetExe -PathType Leaf) {
-            $disk = Invoke-PluginEngine $TargetExe @('--version') 'antigravity' $serverEnv
-            if ($disk.ExitCode -eq 0 -and $disk.Stdout) {
-                Write-Host "[DryRun] Antigravity disk version: $($disk.Stdout)"
+            $disk = [Diagnostics.FileVersionInfo]::GetVersionInfo($TargetExe)
+            if ($disk.ProductName -ceq 'agyrs' -and $disk.ProductVersion) {
+                Write-Host "[DryRun] Antigravity disk version: agyrs $($disk.ProductVersion)"
             } else {
                 Write-Warning '[DryRun] Antigravity disk version unknown.'
             }
@@ -1549,32 +1617,22 @@ try {
     }
 
     $RulesCustomized = $false
-    if (-not $SkipRules -and (Test-Path -LiteralPath $EffectiveRulePath -PathType Leaf)) {
+    if (-not $SkipRules -and $hasRuleTemplate) {
         Write-Host "==> Syncing rules/ -> $TargetRulesDir" -ForegroundColor Cyan
         Add-SyncDirectory $agPlan $TargetRulesDir
-        Watch-SyncPath $agPlan $TargetRulesManifest
-        $oldHashes = Read-RulesHashManifest -Path $TargetRulesManifest
-        $newHashes = @{}
-        $ruleName = "AGENTS.md"
-        $destRule = Join-Path $TargetRulesDir $ruleName
-        $srcHash = Get-FileSha256Hex -Path $EffectiveRulePath
-
-        Watch-SyncPath $agPlan $destRule
-        $action = Get-RuleSyncAction $destRule $srcHash $oldHashes
-        if ($action -eq "preserve customized rule") {
+        if ($ruleAction -eq "preserve customized rule") {
             Write-Host "    Preserving customized rule: $ruleName (pass -ForceRules to overwrite)" -ForegroundColor Yellow
             $RulesCustomized = $true
-            if ($oldHashes.ContainsKey($ruleName)) { $newHashes[$ruleName] = $oldHashes[$ruleName] }
         } else {
-            if ($action -ne "unchanged") {
-                if ($action -eq "upgrade default") {
+            if ($ruleAction -ne "unchanged") {
+                if ($ruleAction -eq "upgrade default") {
                     Write-Host "    Upgrading unmodified default rule: $ruleName" -ForegroundColor Cyan
-                } elseif ($action -eq "overwrite customized rule") {
+                } elseif ($ruleAction -eq "overwrite customized rule") {
                     Write-Host "    Overwriting rule (-ForceRules): $ruleName" -ForegroundColor DarkYellow
                 }
-                Add-SyncItem $agPlan $destRule -Source $EffectiveRulePath -Hash $srcHash
+                Add-SyncItem $agPlan $destRule -Text $ruleText
             }
-            $newHashes[$ruleName] = $srcHash
+            Add-RulesHashManifest -Path $TargetRulesManifest -Hashes @{ $ruleName = $ruleHash }
         }
 
         if ([IO.Directory]::Exists($TargetRulesDir)) {
@@ -1585,25 +1643,6 @@ try {
                 }
             }
         }
-        Add-RulesHashManifest -Path $TargetRulesManifest -Hashes $newHashes
-    } elseif ($SkipRules) {
-        $destRule = Join-Path $TargetRulesDir "AGENTS.md"
-        if (Test-Path -LiteralPath $destRule -PathType Leaf) {
-            if (Test-Path -LiteralPath $EffectiveRulePath -PathType Leaf) {
-                $dstNorm = Get-NormalizedFileSha256Hex -Path $destRule
-                $srcNorm = Get-NormalizedFileSha256Hex -Path $EffectiveRulePath
-                if ($dstNorm -ne $srcNorm) {
-                    $RulesCustomized = $true
-                }
-            } elseif (Test-Path -LiteralPath $TargetInstallManifest -PathType Leaf) {
-                try {
-                    $prevManifest = Get-Content -LiteralPath $TargetInstallManifest -Raw -Encoding UTF8 | ConvertFrom-Json
-                    if ($prevManifest.rules_customized -eq $true) {
-                        $RulesCustomized = $true
-                    }
-                } catch {}
-            }
-        }
     }
 
     # Hooks become live only after all their dependencies have been published.
@@ -1611,7 +1650,7 @@ try {
         Add-SyncItem $agPlan $TargetHooksConfig -Text $hooksPlan.Text
     }
     Write-Host "    finalize $TargetInstallManifest"
-    Invoke-SyncPlan $agPlan {
+    $validateAntigravity = {
         Write-Host "==> Running smoke checks against installed binary" -ForegroundColor Cyan
         $ver = (& $TargetExe --version) -join " "
         if ($LASTEXITCODE -ne 0) {
@@ -1643,6 +1682,21 @@ try {
                 build_info = $codeBuildInfo
             }
         }
+        if ($SkipRules) {
+            # No rule write depends on the planning-time contents. Freeze the files
+            # only while recording their actual state in the installation manifest.
+            Watch-SyncPath $agPlan $destRule
+            if (Test-Path -LiteralPath $destRule -PathType Leaf) {
+                if ($hasRuleTemplate) {
+                    Watch-SyncPath $agPlan $TargetRulesManifest
+                    $action = Get-RuleSyncAction $destRule $ruleHash (Read-RulesHashManifest $TargetRulesManifest)
+                    $RulesCustomized = $action -in 'preserve customized rule','overwrite customized rule'
+                } elseif (Test-Path -LiteralPath $TargetInstallManifest -PathType Leaf) {
+                    $previous = Get-Content -LiteralPath $TargetInstallManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $RulesCustomized = (Get-ConfigField $previous rules_customized) -eq $true
+                }
+            }
+        }
         $bundleFp = Collect-ManagedFileFingerprints -InstallDir $PluginDir
         $installManifestObj = [ordered]@{
             schema_version = 1
@@ -1654,6 +1708,7 @@ try {
             binaries = $binariesMap
             bundle_sha256 = $bundleFp.bundle_sha256
             rules_customized = $RulesCustomized
+            rules_skipped = [bool]$SkipRules
             hooks_customized = $hooksPlan.Customized
             managed_files = $bundleFp.files
         }
@@ -1670,7 +1725,11 @@ try {
         if ($HostTarget -eq "All") { Test-AntigravityInstall -LocalOnly }
     }
     if ($HostTarget -eq "All") {
-        Sync-CodexMarketplace -Candidate $codexCandidate
+        Sync-CodexMarketplace -Candidate $codexCandidate -BeforePublish {
+            Invoke-SyncPlan $agPlan $validateAntigravity
+        }
+    } else {
+        Invoke-SyncPlan $agPlan $validateAntigravity
     }
 } finally {
     Pop-Location

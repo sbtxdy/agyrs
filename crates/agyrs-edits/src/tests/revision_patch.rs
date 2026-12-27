@@ -1981,6 +1981,36 @@ async fn codex_patch_anchor_multiline_signatures_and_literals_remain_bounded() {
 }
 
 #[tokio::test]
+async fn reindent_patch_protects_literal_body_and_preserves_aligned_changes() {
+    let dir = TestDir::new("reindent-patch");
+    let path = dir.path().join("demo.py");
+    let before = "def demo():\n    s = '''\n    old\n    '''\n    call()\n";
+    fs::write(&path, before).unwrap();
+    let run = |patch: &str| {
+        super::run_with_ast(
+            &dir,
+            json!({"edits":[{
+                "path":"demo.py", "expected_rev":content_rev(before),
+                "patch":patch, "ignore_indentation":true
+            }]}),
+        )
+    };
+    let err = run("@@\n-old\n+new\n").await;
+    assert!(
+        err.is_error && err.text.contains("reindent"),
+        "{}",
+        err.text
+    );
+    assert_eq!(fs::read(&path).unwrap(), before.as_bytes());
+    let ok = run("@@\n-call()\n+    changed()\n").await;
+    assert!(!ok.is_error, "{}", ok.text);
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        before.replace("call()", "changed()").as_bytes()
+    );
+}
+
+#[tokio::test]
 async fn patch_opt_in_ignore_indentation_handles_trailing_ws_reindent_and_preserves_context() {
     let dir = TestDir::new("patch-ignore-indent");
 

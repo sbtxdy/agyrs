@@ -16,8 +16,8 @@ use crate::plan::matcher::{
 use crate::plan::planner::{HunkOptions, HunkSource};
 use crate::plan::regex_match::match_regex_hunk;
 use crate::plan::reindent::{
-    FileIndentStyle, detect_file_indent_step, get_leading_whitespace, measure_indent_cols,
-    reindent_replacement,
+    FileIndentStyle, apply_indent_shift, detect_file_indent_step, get_leading_whitespace,
+    measure_indent_cols,
 };
 use crate::plan::rename_plan::plan_rename_batch;
 use crate::tests::TestDir;
@@ -341,7 +341,7 @@ proptest! {
         prop_assert!(detected.step >= 1);
 
         let file_style = FileIndentStyle { uses_tabs, step };
-        let out = reindent_replacement(&norm_replacement, &target_base, &file_base, file_style);
+        let out = apply_indent_shift(&norm_replacement, &target_base, &file_base, file_style);
         let last_line_non_blank = norm_replacement
             .split('\n')
             .next_back()
@@ -436,7 +436,7 @@ proptest! {
         // 2-space source block (base=2, +2, +4, +2, +3 cont, -2 dedent)
         let space_src =
             format!("  base\n    lvl1a\n      lvl2\n    lvl1b\n     cont\ndedent{suffix}");
-        let space_out = reindent_replacement(&space_src, "  ", &clean_file_base, file_style);
+        let space_out = apply_indent_shift(&space_src, "  ", &clean_file_base, file_style);
         let expected_space_leads = [
             level_lead(base_levels, 0),
             level_lead(base_levels + 1, 0),
@@ -469,7 +469,7 @@ proptest! {
 
         // Tab source block (base=\t, +4, +6 cont, -4 dedent)
         let tab_src = format!("\tbase\n\t\tlvl1\n\t\t  cont\ndedent{suffix}");
-        let tab_out = reindent_replacement(&tab_src, "\t", &clean_file_base, file_style);
+        let tab_out = apply_indent_shift(&tab_src, "\t", &clean_file_base, file_style);
         let expected_tab_leads = [
             level_lead(base_levels, 0),
             level_lead(base_levels + 1, 0),

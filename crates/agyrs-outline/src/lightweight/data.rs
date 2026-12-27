@@ -626,58 +626,74 @@ const MAKE_SPECIAL_TARGETS: &[&str] = &[
     ".POSIX",
 ];
 
+fn is_make_define(line: &str) -> bool {
+    let mut words = line.split_ascii_whitespace();
+    let keyword = words.find(|w| !matches!(*w, "override" | "export" | "private" | "unexport"));
+    keyword == Some("define")
+        && words.next().is_some_and(|name| {
+            !name.starts_with([':', '='])
+                && !name.starts_with("+=")
+                && !name.starts_with("?=")
+                && !name.starts_with("!=")
+        })
+}
+
+fn make_line_continues(line: &str) -> bool {
+    // A backslash followed by spaces or tabs escapes whitespace, not the newline.
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    line.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
 pub(crate) fn extract_makefile_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
     let mut symbols = Vec::new();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let line = lines[i];
-        if line.is_empty() || line.starts_with('\t') || line.trim_start().starts_with('#') {
+    let mut define_starts = Vec::new();
+    let mut active_rule: Option<&mut OutlineSymbol> = None;
+    let mut i = 0;
+    while let Some(&line) = lines.get(i) {
+        let start = i + 1;
+        i += 1;
+        while i < lines.len() && make_line_continues(lines[i - 1]) {
             i += 1;
+        }
+        if line.starts_with('\t') {
+            if let Some(rule) = active_rule.as_mut() {
+                rule.end_line = i;
+            }
             continue;
         }
-        let Some(colon_idx) = line.find(':') else {
-            i += 1;
+        let code = line.split('#').next().unwrap_or_default().trim();
+        if code.is_empty() {
+            continue;
+        }
+        active_rule = None;
+        // Discard provisional rules only on a matching endef. An unfinished
+        // outer define must not hide later rules or undo a closed inner block.
+        if is_make_define(code) {
+            define_starts.push(symbols.len());
+            continue;
+        }
+        if code == "endef" {
+            if let Some(start) = define_starts.pop() {
+                symbols.truncate(start);
+            }
+            continue;
+        }
+        let Some((target, suffix)) = code.split_once(':') else {
             continue;
         };
-        let after_colon = &line[colon_idx + 1..];
-        if after_colon.starts_with('=') || after_colon.starts_with(":=") {
-            i += 1;
+        if suffix.starts_with('=') || suffix.starts_with(":=") || suffix.starts_with("::=") {
             continue;
         }
-        let target = line[..colon_idx].trim();
+        let target = target.trim_end();
         let valid_target = !target.is_empty()
             && target.bytes().all(|b| {
                 b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'%' | b'-')
             });
         if !valid_target || MAKE_SPECIAL_TARGETS.contains(&target) {
-            i += 1;
             continue;
         }
-
-        let mut last_end = i;
-        while last_end + 1 < lines.len() && lines[last_end].trim_end().ends_with('\\') {
-            last_end += 1;
-        }
-        let mut j = last_end + 1;
-        while j < lines.len() {
-            let next_line = lines[j];
-            if next_line.starts_with('\t') {
-                last_end = j;
-                while last_end + 1 < lines.len() && lines[last_end].trim_end().ends_with('\\') {
-                    last_end += 1;
-                }
-                j = last_end + 1;
-                continue;
-            }
-            let t = next_line.trim();
-            if t.is_empty() || t.starts_with('#') {
-                j += 1;
-                continue;
-            }
-            break;
-        }
-        symbols.push(leaf_symbol("target", target, (i + 1, last_end + 1), true));
-        i = last_end + 1;
+        symbols.push(leaf_symbol("target", target, (start, i), true));
+        active_rule = symbols.last_mut();
     }
     symbols
 }

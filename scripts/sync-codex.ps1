@@ -28,25 +28,63 @@ function Test-CustomCodexHooks {
     return $hash -notin $managed
 }
 
+function Get-CodexSemVerMatch {
+    param([string]$Version)
+    # Windows PowerShell 5.1 has no [semver]. Numeric identifiers cannot
+    # start with zero, except in build metadata.
+    $number = '(?:0|[1-9][0-9]*)'
+    $part = "(?:$number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    $metadata = '[0-9A-Za-z-]+'
+    return [regex]::Match($Version, "\A($number)\.($number)\.($number)(?:-$part(?:\.$part)*)?(?:\+$metadata(?:\.$metadata)*)?\z")
+}
+
+function Get-CodexIdentity {
+    param($Plan, [object[]]$Entries)
+    $root = $Plan.Root
+    if ($Entries.Name -contains 'plugin.json' -or $Entries.Name -contains '.codex-plugin') {
+        throw "Conflicting plugin and marketplace roots at $root"
+    }
+    $market = Read-SyncIdentity $Plan '.agents\plugins\marketplace.json'
+    if ($null -ne $market) {
+        $plugins = Get-IdentityField $market plugins
+        $name = Get-IdentityField $market name
+        if ($name -isnot [string] -or $name -cne 'agyrs-local' -or
+            $plugins -isnot [array] -or $plugins.Count -ne 1) {
+            throw "Use a dedicated agyrs-local marketplace directory: $root"
+        }
+        $plugin = Get-IdentityField $plugins[0] name
+        $source = Get-IdentityField $plugins[0] source
+        $kind = Get-IdentityField $source source
+        $path = Get-IdentityField $source path
+        if ($plugin -isnot [string] -or $plugin -cne 'agyrs' -or $kind -isnot [string] -or $kind -cne 'local' -or
+            $path -isnot [string] -or $path -cne './plugins/agyrs') {
+            throw "Invalid agyrs marketplace identity or source path in $root\.agents\plugins\marketplace.json"
+        }
+    }
+    $manifest = Read-SyncIdentity $Plan 'plugins\agyrs\.codex-plugin\plugin.json'
+    if ($null -ne $manifest) {
+        $name = Get-IdentityField $manifest name
+        $version = Get-IdentityField $manifest version
+        if ($name -isnot [string] -or $name -cne 'agyrs' -or $version -isnot [string] -or
+            -not (Get-CodexSemVerMatch $version).Success) {
+            throw "Invalid plugin name or version in $root\plugins\agyrs\.codex-plugin\plugin.json"
+        }
+    } elseif ($null -eq $market) {
+        throw "Unknown non-empty Codex marketplace directory: $root"
+    } else {
+        $package = Join-Path $root 'plugins\agyrs'
+        if ([IO.Directory]::Exists($package) -and (Get-ChildItem -LiteralPath $package -Force | Select-Object -First 1)) {
+            throw "Missing agyrs plugin identity in non-empty directory: $package"
+        }
+    }
+    return 'Codex'
+}
+
 function Test-CodexDestination {
-    $market = Join-Path $CodexDir ".agents\plugins\marketplace.json"
     $hooks = Join-Path $CodexDir 'plugins\agyrs\hooks\hooks.json'
     $template = Join-Path $RepoRoot 'codex\hooks.json'
     if (Test-CustomCodexHooks $hooks $template) {
         Write-Warning "Preserving existing Codex hooks at $hooks; pass -ForceTemplates to replace them."
-    }
-    if (Test-Path -LiteralPath $market) {
-        $existing = Read-InstallConfig $market
-        $plugins = $existing.PSObject.Properties['plugins']
-        if ((Get-ConfigField $existing name) -ne 'agyrs-local' -or $null -eq $plugins -or
-            $plugins.Value -isnot [array] -or $plugins.Value.Count -ne 1 -or (Get-ConfigField $plugins.Value[0] name) -ne 'agyrs') {
-            throw "Use a dedicated agyrs-local marketplace directory: $CodexDir"
-        }
-    }
-    $manifest = Join-Path $CodexDir 'plugins\agyrs\.codex-plugin\plugin.json'
-    if (Test-Path -LiteralPath $manifest) {
-        $version = Get-ConfigField (Read-InstallConfig $manifest) version
-        if ([string]::IsNullOrWhiteSpace($version)) { throw "Missing version in $manifest. Repair it before syncing." }
     }
     if ($InstallCodex) {
         if (-not (Get-Command codex -ErrorAction SilentlyContinue)) {
@@ -316,7 +354,7 @@ function Read-CodexCandidate {
 }
 
 function Sync-CodexMarketplace {
-    param($Candidate)
+    param($Candidate, [scriptblock]$BeforePublish)
     $source = Join-Path $RepoRoot "codex"
     $package = Join-Path $CodexDir "plugins\agyrs"
     $market = Join-Path $CodexDir ".agents\plugins\marketplace.json"
@@ -343,6 +381,12 @@ function Sync-CodexMarketplace {
         Write-Warning "No external engine binary is available; verifying the installed version and package files only."
     }
     $image = if ($Verify) { $engine } else { $ReleaseExe }
+    if ($Verify) {
+        Assert-SyncReady $marketPlan
+        if (-not [IO.File]::Exists($manifest) -or -not [IO.File]::Exists($market) -or -not [IO.File]::Exists($engine)) {
+            throw "Codex plugin not installed or missing managed files at $CodexDir"
+        }
+    }
     $actual = & $image --version
     if ($LASTEXITCODE -ne 0 -or $actual.Trim() -ne "agyrs $version") { throw "Unexpected Codex binary version: $actual" }
     if ($Verify) { $Candidate = Read-CodexCandidate $image -Skills }
@@ -396,7 +440,7 @@ function Sync-CodexMarketplace {
     }
     $identity = ($identityHashes.Values -join '') + ($renderedSkills.Values -join '') + $mcp + $template
     $suffix = (Get-BytesSha256Hex $utf8.GetBytes($identity)).Substring(0, 12)
-    $versionMatch = [regex]::Match($version, '^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$')
+    $versionMatch = Get-CodexSemVerMatch $version
     if (-not $versionMatch.Success) { throw "Unsupported engine SemVer: $version" }
     $major = [int]$versionMatch.Groups[1].Value
     $minor = [int]$versionMatch.Groups[2].Value
@@ -443,6 +487,8 @@ function Sync-CodexMarketplace {
         }
         Add-SyncItem $marketPlan $manifest -Text $generated[$manifest]
         Add-SyncItem $marketPlan $market -Source $marketSource -Hash $hashes[$market]
+        # Finish planning and checking both hosts before publishing either.
+        if ($BeforePublish) { & $BeforePublish }
         Invoke-SyncPlan $marketPlan {
             $diskVersion = & $engine --version
             if ($LASTEXITCODE -ne 0 -or $diskVersion.Trim() -ne "agyrs $version") {

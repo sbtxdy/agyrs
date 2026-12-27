@@ -1,5 +1,12 @@
 //! Indentation detection and replacement re-indentation for `ignore_indentation: true`.
 
+use super::matcher::HunkMatchContext;
+use super::planner::HunkSource;
+use crate::types::{EditHunk, InsertMode, MatchSpan};
+use agyrs_core::encoding::normalize_crlf_cow;
+use agyrs_core::lang::{FileLang, detect_file_lang};
+use std::borrow::Cow;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileIndentStyle {
     pub(crate) uses_tabs: bool,
@@ -130,7 +137,210 @@ pub(crate) fn detect_file_indent_step(
     }
 }
 
-pub(crate) fn reindent_replacement(
+fn unsafe_indent(path: &str, idx: usize, reason: &str) -> String {
+    format!(
+        "{path} hunk #{}: cannot safely reindent ({reason}). Read the current lines and retry with exact indentation and ignore_indentation: false.",
+        idx + 1
+    )
+}
+
+/// Match the base against the entire block. An already aligned block can include
+/// deeper lines, and a relative block can begin with a continuation or a closer.
+pub(super) fn reindent_replacement<'a>(
+    ctx: &HunkMatchContext<'_>,
+    raw: &'a str,
+    target_base: &str,
+    file_base: &str,
+    insertion: bool,
+) -> Result<Cow<'a, str>, String> {
+    let file_cols = measure_indent_cols(file_base, 4);
+    let mut at_file_base = false;
+    let mut under_file_base = true;
+    let mut at_target_base = false;
+    let mut flush_left = true;
+    for line in raw.split('\n').filter(|l| !l.trim().is_empty()) {
+        let lead = get_leading_whitespace(line);
+        at_file_base |= lead == file_base;
+        under_file_base &= lead == file_base || measure_indent_cols(lead, 4) > file_cols;
+        at_target_base |= lead == target_base;
+        flush_left &= lead.is_empty();
+    }
+    let aligned = at_file_base && under_file_base;
+    if raw.trim().is_empty() || (aligned && file_base == target_base) {
+        return Ok(Cow::Borrowed(raw));
+    }
+    // An insertion has no replaced line that proves the intended depth.
+    // A block containing both bases could instead be a relative dedent.
+    if aligned && !at_target_base && !insertion {
+        return Ok(Cow::Borrowed(raw));
+    }
+    // A completely flush-left block has no supplied nesting to disambiguate.
+    // Keep the existing signed-offset behaviour for shallower replacements.
+    if file_base != target_base && (aligned || (!at_target_base && !flush_left)) {
+        return Err(unsafe_indent(
+            ctx.display_path,
+            ctx.idx,
+            "ambiguous replacement indentation",
+        ));
+    }
+    let style = detect_file_indent_step(ctx.normalized_content, file_base);
+    let shifted = apply_indent_shift(raw, target_base, file_base, style);
+    Ok(if shifted == raw {
+        Cow::Borrowed(raw)
+    } else {
+        // Literal boundaries are checked once on the assembled file. Another
+        // hunk can supply either delimiter, including across patch change runs.
+        Cow::Owned(shifted)
+    })
+}
+
+/// Only parse if there is a possible multiline delimiter. The parser, not
+/// the delimiter test, distinguishes comments, single-line strings and bodies.
+fn may_contain_literal(lang: FileLang, text: &str) -> bool {
+    match lang {
+        FileLang::Rust | FileLang::CSharp => text.contains('"'),
+        FileLang::Python => {
+            text.contains("\"\"\"") || text.contains("'''") || text.contains("\\\n")
+        }
+        FileLang::JavaScript | FileLang::TypeScript | FileLang::Tsx => {
+            text.contains('\x60') || text.contains("\\\n")
+        }
+        FileLang::Go => text.contains('\x60'),
+        FileLang::Toml => text.contains("\"\"\"") || text.contains("'''"),
+        FileLang::Java => text.contains("\"\"\""),
+        FileLang::Cpp => text.contains("R\"") || text.contains("\\\n"),
+        FileLang::C => text.contains("\\\n"),
+        FileLang::Bash | FileLang::Ruby => {
+            text.contains("<<") || text.contains('\'') || text.contains('"')
+        }
+        FileLang::PowerShell => text.contains('"') || text.contains('\''),
+        FileLang::Php => text.contains("<<<") || text.contains('\'') || text.contains('"'),
+        FileLang::Yaml => text.contains(['|', '>', '\'', '"']),
+        _ => false,
+    }
+}
+
+fn unshifted_replacement<'a>(
+    hunk: &'a EditHunk,
+    run: usize,
+    span: &MatchSpan,
+    text: &str,
+) -> Cow<'a, str> {
+    if let Some(anchor) = &hunk.patch_anchor {
+        return Cow::Borrowed(&hunk.replacement[anchor.changes[run].new_bytes.clone()]);
+    }
+    let raw = normalize_crlf_cow(&hunk.replacement);
+    if hunk.insert.is_some() && !raw.is_empty() {
+        let eof = hunk.insert == Some(InsertMode::After)
+            && span.start == text.len()
+            && !text.ends_with('\n');
+        return Cow::Owned(super::anchored::frame_insertion(raw.into_owned(), eof));
+    }
+    raw
+}
+
+/// Match spans are in source order, with one contiguous group per patch.
+/// Reindentation never adds or removes a line. Compare just the changed
+/// prefixes against the final parse, excluding insertion framing and context.
+pub(super) fn check_literal_indents(
+    source: &HunkSource<'_>,
+    display_path: &str,
+    hunks: &[EditHunk],
+    spans: &[MatchSpan],
+    out: &str,
+) -> Result<(), String> {
+    if !hunks.iter().any(|h| h.ignore_indentation) {
+        return Ok(());
+    }
+    let Some(lang) = detect_file_lang(source.path) else {
+        return Ok(());
+    };
+    let check_original = lang == FileLang::Yaml && may_contain_literal(lang, source.text);
+    if !check_original && !may_contain_literal(lang, out) {
+        return Ok(());
+    }
+    let mut changed = Vec::new();
+    // Dedenting YAML can turn a scalar body into valid sibling keys. Check
+    // both interpretations even if the resulting document parses cleanly.
+    let mut original = Vec::new();
+    let mut original_line = 1;
+    let mut line = 1;
+    let mut cursor = 0;
+    for group in spans.chunk_by(|a, b| a.hunk_index == b.hunk_index) {
+        for (run, span) in group.iter().enumerate() {
+            let gap = &source.text[cursor..span.start];
+            let gap_lines = gap.matches('\n').count();
+            line += gap_lines;
+            original_line += gap_lines;
+            let removed = &source.text[span.start..span.end];
+            let removed_breaks = removed.matches('\n').count();
+            let raw = match hunks.get(span.hunk_index).filter(|h| h.ignore_indentation) {
+                Some(hunk) => unshifted_replacement(hunk, run, span, source.text),
+                None => Cow::Borrowed(span.replacement.as_str()),
+            };
+            if raw != span.replacement {
+                if check_original && !removed.is_empty() {
+                    let end = original_line + removed_breaks - usize::from(removed.ends_with('\n'));
+                    original.push((original_line..=end, span.hunk_index));
+                }
+                for (i, (before, after)) in raw
+                    .split('\n')
+                    .zip(span.replacement.split('\n'))
+                    .enumerate()
+                {
+                    if get_leading_whitespace(before) != get_leading_whitespace(after) {
+                        changed.push((line + i..=line + i, span.hunk_index));
+                    }
+                }
+            }
+            line += span.replacement.matches('\n').count();
+            original_line += removed_breaks;
+            cursor = span.end;
+        }
+    }
+    if changed.is_empty() {
+        return Ok(());
+    }
+    check_literal_rows(source, display_path, out, &changed)?;
+    if !original.is_empty() {
+        check_literal_rows(source, display_path, source.text, &original)?;
+    }
+    Ok(())
+}
+
+fn check_literal_rows(
+    source: &HunkSource<'_>,
+    display_path: &str,
+    out: &str,
+    changed: &[(std::ops::RangeInclusive<usize>, usize)],
+) -> Result<(), String> {
+    let ranges = source
+        .analyzer
+        .and_then(|a| a.literal_indent_ranges(source.path, out))
+        .ok_or_else(|| {
+            unsafe_indent(
+                display_path,
+                changed[0].1,
+                "cannot verify multiline literal boundaries",
+            )
+        })?;
+    for range in ranges {
+        let pos = changed.partition_point(|(lines, _)| lines.end() < range.start());
+        if let Some((lines, hunk)) = changed.get(pos)
+            && lines.start() <= range.end()
+        {
+            let row = range.start().max(lines.start());
+            return Err(unsafe_indent(
+                display_path,
+                *hunk,
+                &format!("would change multiline literal content at L{row}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_indent_shift(
     norm_replacement: &str,
     target_base_indent: &str,
     file_base_indent: &str,
@@ -192,7 +402,7 @@ pub(crate) fn reindent_replacement(
     let mut lines: Vec<String> = Vec::with_capacity(raw_lines.len());
     for &line in &raw_lines {
         if line.trim().is_empty() {
-            lines.push(String::new());
+            lines.push(line.to_string());
             continue;
         }
         let lead = get_leading_whitespace(line);

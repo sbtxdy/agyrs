@@ -3,6 +3,7 @@
 use super::repo::{IndexedDecodeKind, MAX_INDEXED_FILE_BYTES};
 use super::sync::{batch_update_trigrams_on_sync_pool, estimate_file_index_bytes};
 use super::{RepoHandle, RepoState};
+use crate::lang::{MAKEFILE_GLOBS, is_makefile_name, resolve_file_type_globs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,28 +16,40 @@ const MAX_TRACKED_SCOPES: usize = 64;
 pub struct SearchContentScope {
     sub_prefix: String,
     file_type: Option<String>,
-    extensions: Vec<String>,
+    names: ScopeNames,
     last_used: Arc<AtomicU64>,
+}
+
+#[derive(Clone)]
+enum ScopeNames {
+    All,
+    Makefiles,
+    Extensions(Vec<String>),
 }
 
 impl SearchContentScope {
     pub fn new(sub_prefix: &str, file_type: Option<&str>) -> Result<Self, String> {
-        // Current file types expand to simple ASCII extension globs. If a future
-        // type has a more general glob, keep all names in scope for the query matcher.
-        let patterns = crate::lang::resolve_file_type_globs(file_type)?.unwrap_or_default();
-        let extensions = patterns
-            .iter()
-            .map(|p| {
-                p.strip_prefix("*.")
-                    .filter(|ext| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
-                    .map(str::to_owned)
-            })
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
+        // Do not turn a basename filter into a full content index. Keep the
+        // conservative fallback for unknown patterns that require a full matcher.
+        let names = match resolve_file_type_globs(file_type)? {
+            Some(patterns) if patterns == MAKEFILE_GLOBS => ScopeNames::Makefiles,
+            Some(patterns) => patterns
+                .iter()
+                .map(|p| {
+                    p.strip_prefix("*.")
+                        .filter(|ext| {
+                            !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                        })
+                        .map(str::to_owned)
+                })
+                .collect::<Option<Vec<_>>>()
+                .map_or(ScopeNames::All, ScopeNames::Extensions),
+            None => ScopeNames::All,
+        };
         Ok(Self {
             sub_prefix: sub_prefix.to_owned(),
             file_type: file_type.map(str::to_owned),
-            extensions,
+            names,
             last_used: Arc::default(),
         })
     }
@@ -51,23 +64,28 @@ impl SearchContentScope {
         if prefix != self.sub_prefix && !self.contains_path(prefix) {
             return false;
         }
-        if self.extensions.is_empty() || self.file_type.as_deref() == file_type {
+        if matches!(self.names, ScopeNames::All) || self.file_type.as_deref() == file_type {
             return true;
         }
         // The same glob expansion covers aliases, case, and overlapping types such
         // as ts (including tsx). Compare expansions only when the common raw key differs.
-        crate::lang::resolve_file_type_globs(file_type).is_ok_and(|globs| {
-            globs.is_some_and(|patterns| {
-                patterns.iter().all(|p| {
-                    p.strip_prefix("*.")
-                        .is_some_and(|ext| self.extensions.iter().any(|s| s == ext))
-                })
-            })
-        })
+        let Ok(Some(patterns)) = resolve_file_type_globs(file_type) else {
+            return false;
+        };
+        match &self.names {
+            ScopeNames::All => true,
+            ScopeNames::Makefiles => patterns
+                .iter()
+                .all(|p| MAKEFILE_GLOBS.contains(&p.as_str())),
+            ScopeNames::Extensions(extensions) => patterns.iter().all(|p| {
+                p.strip_prefix("*.")
+                    .is_some_and(|ext| extensions.iter().any(|s| s == ext))
+            }),
+        }
     }
 
     fn is_unrestricted(&self) -> bool {
-        self.sub_prefix.is_empty() && self.extensions.is_empty()
+        self.sub_prefix.is_empty() && matches!(self.names, ScopeNames::All)
     }
 
     fn contains_path(&self, path: &str) -> bool {
@@ -81,13 +99,14 @@ impl SearchContentScope {
         if !self.contains_path(path) {
             return false;
         }
-        if self.extensions.is_empty() {
-            return true;
-        }
         let name = path.rsplit('/').next().unwrap_or(path);
-        name.rsplit_once('.').is_some_and(|(_, ext)| {
-            !ext.is_ascii() || self.extensions.iter().any(|s| ext.eq_ignore_ascii_case(s))
-        })
+        match &self.names {
+            ScopeNames::All => true,
+            ScopeNames::Makefiles => is_makefile_name(name),
+            ScopeNames::Extensions(extensions) => name.rsplit_once('.').is_some_and(|(_, ext)| {
+                !ext.is_ascii() || extensions.iter().any(|s| ext.eq_ignore_ascii_case(s))
+            }),
+        }
     }
 }
 

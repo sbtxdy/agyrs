@@ -228,6 +228,21 @@ impl FileLang {
     }
 }
 
+pub(crate) const MAKEFILE_GLOBS: &[&str] =
+    &["Makefile", "GNUmakefile", "Makefile.*", "*.mk", "*.mak"];
+
+/// Match a basename, including named variants whose suffix might suggest another language.
+pub fn is_makefile_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Makefile")
+        || name.eq_ignore_ascii_case("GNUmakefile")
+        || name
+            .split_once('.')
+            .is_some_and(|(stem, _)| stem.eq_ignore_ascii_case("Makefile"))
+        || name.rsplit_once('.').is_some_and(|(_, ext)| {
+            ext.eq_ignore_ascii_case("mk") || ext.eq_ignore_ascii_case("mak")
+        })
+}
+
 /// Detects the canonical `FileLang` from filename or extension without reading disk.
 pub fn detect_file_lang(path: &Path) -> Option<FileLang> {
     if let Some(base) = path.file_name()?.to_str() {
@@ -246,7 +261,7 @@ pub fn detect_file_lang(path: &Path) -> Option<FileLang> {
         {
             return Some(FileLang::Bash);
         }
-        if base.eq_ignore_ascii_case("makefile") || base.eq_ignore_ascii_case("gnumakefile") {
+        if is_makefile_name(base) {
             return Some(FileLang::Makefile);
         }
         if base.eq_ignore_ascii_case("dockerfile")
@@ -304,7 +319,7 @@ pub fn detect_file_lang(path: &Path) -> Option<FileLang> {
         "diff" | "patch" => Some(FileLang::Diff),
         "csv" => Some(FileLang::Csv),
         "tsv" => Some(FileLang::Tsv),
-        "mk" => Some(FileLang::Makefile),
+        "mk" | "mak" => Some(FileLang::Makefile),
         "dockerfile" => Some(FileLang::Dockerfile),
         _ => None,
     }
@@ -340,13 +355,14 @@ pub fn is_lockfile_path(path: &Path) -> bool {
         .is_some_and(|name| LOCKFILE_NAMES.iter().any(|l| name.eq_ignore_ascii_case(l)))
 }
 
-fn has_ascii_suffix_with_stem(path: &Path, suffix: &str) -> bool {
+fn has_asset_suffix(path: &Path, suffix: &str) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| {
             name.len() > suffix.len()
                 && name.is_char_boundary(name.len() - suffix.len())
                 && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+                && !is_makefile_name(name)
         })
 }
 
@@ -355,12 +371,12 @@ pub fn is_minified_asset_path(path: &Path) -> bool {
     const MINIFIED_SUFFIXES: [&str; 4] = [".min.js", ".min.css", ".min.mjs", ".min.cjs"];
     MINIFIED_SUFFIXES
         .iter()
-        .any(|suffix| has_ascii_suffix_with_stem(path, suffix))
+        .any(|suffix| has_asset_suffix(path, suffix))
 }
 
 /// Returns true for source-map artifacts (`*.map`) skipped by default in text/regex searches.
 pub fn is_sourcemap_path(path: &Path) -> bool {
-    has_ascii_suffix_with_stem(path, ".map")
+    has_asset_suffix(path, ".map")
 }
 
 /// Returns `true` only when a Rust attribute snippet strictly gates an item to test builds
@@ -464,6 +480,7 @@ pub fn resolve_file_type_globs(file_type: Option<&str>) -> Result<Option<Vec<Str
         "sql" => Some(&["*.sql"]),
         "sh" | "shell" | "bash" => Some(&["*.sh", "*.bash", "*.zsh"]),
         "powershell" | "pwsh" => Some(&["*.ps1", "*.psm1", "*.psd1"]),
+        "make" | "makefile" => Some(MAKEFILE_GLOBS),
         _ => None,
     };
     if let Some(exts) = mapped {
@@ -542,6 +559,40 @@ mod tests {
         ] {
             assert!(!is_test_path(Path::new(file)), "{file}");
         }
+    }
+
+    #[test]
+    fn makefile_aliases_and_named_variants_take_priority_over_extensions() {
+        for name in [
+            "Makefile",
+            "lib/GNUmakefile",
+            "MaKeFiLe.debug",
+            "lib/Makefile.local.RS",
+            "Makefile.构建",
+            "sub/tool.MK",
+            "win/Rules.Mak",
+        ] {
+            assert_eq!(
+                detect_file_lang(Path::new(name)),
+                Some(FileLang::Makefile),
+                "{name}"
+            );
+        }
+        for name in ["NotMakefile.rs", "src/Makefiles.rs", "Makefile/example.rs"] {
+            assert_eq!(
+                detect_file_lang(Path::new(name)),
+                Some(FileLang::Rust),
+                "{name}"
+            );
+        }
+        for alias in ["make", "MAKEFILE", " .Make "] {
+            assert_eq!(
+                resolve_file_type_globs(Some(alias)).unwrap().unwrap(),
+                ["Makefile", "GNUmakefile", "Makefile.*", "*.mk", "*.mak"]
+            );
+        }
+        assert!(!is_sourcemap_path(Path::new("Makefile.map")));
+        assert!(!is_minified_asset_path(Path::new("src/Makefile.min.js")));
     }
 
     #[test]

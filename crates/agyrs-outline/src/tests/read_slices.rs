@@ -9,6 +9,21 @@ fn read(ws: &TempWorkspace, args: Value) -> ToolOutput {
 }
 
 #[test]
+fn makefile_reads_the_real_target_after_a_same_named_macro_rule() {
+    let ws = TempWorkspace::new("makefile");
+    let path = "sub/Makefile";
+    ws.write(
+        path,
+        "define RULE\nbuild: fake\nendef\nbuild: real\n\t@echo done",
+    );
+    let out = read(&ws, json!({"slices":[{"path":path,"symbol":"build"}]}));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("4:build: real"), "{}", out.text);
+    assert!(out.text.contains("5:\t@echo done"), "{}", out.text);
+    assert!(!out.text.contains("fake"), "{}", out.text);
+}
+
+#[test]
 fn dedup_suppresses_only_delivered_ranges_in_the_same_session_and_revision() {
     let ws = TempWorkspace::new("slice-dedup");
     let source = "pub fn old() { first(); }\npub fn new() { second(); }\n";

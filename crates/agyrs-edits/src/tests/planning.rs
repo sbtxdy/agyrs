@@ -1,6 +1,6 @@
 //! Phase 1 hunk planning, encoding preservation, indentation, anchored range, and lifecycle tests.
 
-use super::{TestDir, default_cfg};
+use super::{TestDir, default_cfg, run_with_ast};
 use crate::{EditServices, run_apply_edits, run_apply_edits_with_services};
 use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
 use serde_json::json;
@@ -512,6 +512,217 @@ async fn ignore_indentation_realigns_replacement_and_trailing_ws_tolerates_uniqu
         updated,
         "fn demo() {\n    if ready {\n        let x = 10;\n        let y = 20;\n    }\n    let trail = 30;\n}\n"
     );
+}
+
+#[tokio::test]
+async fn reindent_preserves_aligned_replacements_and_adjusts_new_nesting_once() {
+    let dir = TestDir::new("reindent-safe");
+    let file = dir.path().join("demo.rs");
+    let before = b"\xef\xbb\xbffn demo() {\r\n    old();\r\n}\r\n";
+    for (replacement, expected) in [
+        ("    new();", "    new();"),
+        (
+            "if ok {\n\tlog(r#\"foo\"#);\n} // r#\"",
+            "    if ok {\n        log(r#\"foo\"#);\n    } // r#\"",
+        ),
+    ] {
+        fs::write(&file, before).unwrap();
+        for dry_run in [true, false] {
+            let out = run_with_ast(
+                &dir,
+                json!({"dry_run":dry_run, "show_diff":true, "edits":[{
+                    "path":"demo.rs", "ignore_indentation":true,
+                    "target":"old();", "replacement":replacement
+                }]}),
+            )
+            .await;
+            assert!(!out.is_error, "{}", out.text);
+            let added = expected
+                .lines()
+                .map(|s| format!("\n+{s}"))
+                .collect::<String>();
+            assert!(out.text.contains(&added), "{}", out.text);
+            let after = format!(
+                "\u{feff}fn demo() {{\r\n{}\r\n}}\r\n",
+                expected.replace('\n', "\r\n")
+            );
+            assert_eq!(
+                fs::read(&file).unwrap(),
+                if dry_run { before } else { after.as_bytes() }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn reindent_rejects_ambiguous_offsets_and_literals_opened_by_other_hunks() {
+    let dir = TestDir::new("reindent-hunks");
+    let file = dir.path().join("demo.js");
+    let before = b"function run() {\n    open();\n    old();\n    close();\n}\n";
+    fs::write(&file, before).unwrap();
+    for hunks in [
+        json!([{"target":"old();", "replacement":"      next();", "ignore_indentation":true}]),
+        json!([{"target":"        old();", "replacement":"    next();\n        more();", "ignore_indentation":true}]),
+        json!([{"target":"open();", "end_target":"close();", "replacement":"  maybe();", "ignore_indentation":true}]),
+        json!([
+            {"target":"    open();", "replacement":"    const msg = `"},
+            {"target":"old();", "replacement":"new", "ignore_indentation":true},
+            {"target":"    close();", "replacement":"`;"}
+        ]),
+    ] {
+        let out = run_with_ast(&dir, json!({"edits":[{"path":"demo.js","hunks":hunks}]})).await;
+        assert!(
+            out.is_error && out.text.contains("reindent"),
+            "{}",
+            out.text
+        );
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn reindent_cannot_turn_scalar_content_into_a_sibling_key() {
+    let dir = TestDir::new("reindent-outdent");
+    let file = dir.path().join("data.yml");
+    let before = "s: |\n    old\ntail: ok\n";
+    fs::write(&file, before).unwrap();
+    let out = run_with_ast(
+        &dir,
+        json!({"edits":[{
+            "path":"data.yml", "target":"      old", "ignore_indentation":true,
+            "replacement":"  extra: true\n      more"
+        }]}),
+    )
+    .await;
+    assert!(
+        out.is_error && out.text.contains("reindent"),
+        "{}",
+        out.text
+    );
+    assert_eq!(fs::read(&file).unwrap(), before.as_bytes());
+
+    // Both the supplied replacement and its dedented form look like valid
+    // mapping keys. Only the original parse still contains this body line.
+    let before = "root:\n  script: |\n    echo one\n    old: value\n";
+    fs::write(&file, before).unwrap();
+    let out = run_with_ast(
+        &dir,
+        json!({"edits":[{
+            "path":"data.yml", "target":"      old: value", "ignore_indentation":true,
+            "replacement":"  new:\n      sub: 1"
+        }]}),
+    )
+    .await;
+    assert!(
+        out.is_error && out.text.contains("reindent"),
+        "{}",
+        out.text
+    );
+    assert_eq!(fs::read(&file).unwrap(), before.as_bytes());
+}
+
+#[tokio::test]
+async fn reindent_distinguishes_mixed_columns_and_insertion_from_alignment() {
+    let dir = TestDir::new("reindent-columns");
+    let file = dir.path().join("demo.rs");
+    let block = "\t  if ok {\n\t\t  work();\n\t  }";
+    fs::write(&file, "fn f() {\n\t  old();\n}\n").unwrap();
+    let out = run_with_ast(
+        &dir,
+        json!({"edits":[{
+            "path":"demo.rs","target":"old();","replacement":block,"ignore_indentation":true
+        }]}),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    let expected = format!("fn f() {{\n{block}\n}}\n");
+    assert_eq!(fs::read(&file).unwrap(), expected.as_bytes());
+    let insert = run_with_ast(
+        &dir,
+        json!({"edits":[{
+            "path":"demo.rs","target":"if ok {","insert":"after",
+            "replacement":"\t  added();","ignore_indentation":true
+        }]}),
+    )
+    .await;
+    assert!(
+        insert.is_error && insert.text.contains("ambiguous"),
+        "{}",
+        insert.text
+    );
+    assert_eq!(fs::read(&file).unwrap(), expected.as_bytes());
+
+    let yaml = dir.path().join("good.yml");
+    let before = "meta:\n  title: \"demo\"\n  nested:\n    old: 1\n    keep: 2\n";
+    fs::write(&yaml, before).unwrap();
+    let out = run_with_ast(
+        &dir,
+        json!({"edits":[{
+            "path":"good.yml","target":"old: 1","replacement":"new: 1","ignore_indentation":true
+        }]}),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert_eq!(
+        fs::read(&yaml).unwrap(),
+        before.replace("old:", "new:").as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn reindent_checks_literal_delimiters_outside_the_edit_range() {
+    let dir = TestDir::new("reindent-context");
+    for (name, before) in [
+        (
+            "demo.rs",
+            "const S: &str = r##\"\n    old\n    tail\n\"##;\n",
+        ),
+        ("demo.py", "s = '''\n    old\n    tail\n'''\n"),
+        ("demo.js", "const s = `\n    old\n    tail\n`;\n"),
+        ("demo.yaml", "s: >-\n    old\n    tail\nnext: ok\n"),
+        ("demo.go", "package p\nconst s = `\n    old\n    tail\n`\n"),
+        ("demo.toml", "s = \"\"\"\n    old\n    tail\n\"\"\"\n"),
+        (
+            "demo.cs",
+            "class C {\nstring s = @\"\n    old\n    tail\n\";\n}\n",
+        ),
+        (
+            "Demo.java",
+            "class Demo {\nString s = \"\"\"\n    old\n    tail\n    \"\"\";\n}\n",
+        ),
+        (
+            "demo.cpp",
+            "const char* s = R\"(\n    old\n    tail\n)\";\n",
+        ),
+        ("demo.sh", "cat <<'EOF'\n    old\n    tail\nEOF\n"),
+        ("demo.ps1", "$s = @'\n    old\n    tail\n'@\n"),
+        (
+            "demo.php",
+            "<?php\n$s = <<<'EOD'\n    old\n    tail\nEOD;\n",
+        ),
+        ("demo.rb", "s = <<~'EOF'\n    old\n    tail\n  EOF\n"),
+    ] {
+        let file = dir.path().join(name);
+        fs::write(&file, before).unwrap();
+        for mut edit in [
+            json!({"target":"old","replacement":"new"}),
+            json!({"target":"old","end_target":"tail","replacement":"new\ntail"}),
+        ] {
+            edit["path"] = name.into();
+            edit["ignore_indentation"] = true.into();
+            let out = run_with_ast(&dir, json!({"edits":[edit]})).await;
+            assert!(
+                out.is_error
+                    && out.text.contains(name)
+                    && out.text.contains("hunk #1")
+                    && out.text.contains("reindent")
+                    && out.text.contains("ignore_indentation"),
+                "{name}: {}",
+                out.text
+            );
+            assert_eq!(fs::read(&file).unwrap(), before.as_bytes());
+        }
+    }
 }
 
 #[tokio::test]

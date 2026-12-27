@@ -6,23 +6,24 @@ function New-SyncPlan {
     if ($Root.Length -gt [IO.Path]::GetPathRoot($Root).Length) {
         $Root = $Root.TrimEnd('\','/')
     }
-    return @{
+    $plan = @{
         Root = $Root; Label = $Label; Id = $id
+        Boundary = [AgyrsSyncBoundary]::new($Root)
+        Peer = $null
         Recovery = Join-Path $Root ".agyrs-rollback-$id"
         Expected = @{}; Directories = @{}
         Items = [Collections.Generic.List[object]]::new()
         Stale = @{}; Marketplace = [bool]$Marketplace
     }
+    $plan.Kind = Get-SyncDestinationKind $plan
+    return $plan
 }
 
 function Get-SyncStamp {
     param([string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return 'missing' }
-    $entry = Get-Item -LiteralPath $Path -Force
-    if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        throw "Refusing to replace a linked installation entry: $Path"
-    }
-    if (-not $entry.PSIsContainer) { return Get-FileSha256Hex $Path }
+    $attributes = Get-SyncAttributes $Path
+    if ($null -eq $attributes) { return 'missing' }
+    if (-not ($attributes -band [IO.FileAttributes]::Directory)) { return Get-FileSha256Hex $Path }
     # Only retired subtrees (or file/directory conflicts) need a tree digest.
     $tree = [Text.StringBuilder]::new()
     foreach ($child in (Get-ChildItem -LiteralPath $Path -Force | Sort-Object Name)) {
@@ -34,12 +35,10 @@ function Get-SyncStamp {
 function Assert-SyncParents {
     param([string]$Root, [string]$Path)
     $parent = [IO.Path]::GetDirectoryName($Path)
-    while ($parent -ne $Root) {
+    while ($true) {
         if (-not $parent) { throw "Outside installation root: $Path" }
-        if ([IO.Directory]::Exists($parent) -and
-            ([IO.File]::GetAttributes($parent) -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Refusing to sync through a linked directory: $parent"
-        }
+        $null = Get-SyncAttributes $parent
+        if ($parent -eq $Root) { break }
         $parent = [IO.Path]::GetDirectoryName($parent)
     }
 }
@@ -68,9 +67,7 @@ function Add-SyncDirectory {
     Add-SyncDirectory $Plan ([IO.Path]::GetDirectoryName($Path))
     $Plan.Directories[$Path] = $true
     if ([IO.Directory]::Exists($Path)) {
-        if ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) {
-            throw "Refusing to sync through a linked directory: $Path"
-        }
+        $Plan.Boundary.WatchDirectory($Path)
         return
     }
     Add-SyncItem $Plan $Path -Directory
@@ -124,6 +121,7 @@ function Add-SyncItem {
     if ($before -ceq $after -and (-not $Image -or $Plan.Marketplace)) { return }
     $Plan.Items.Add(@{
         Root = $Plan.Root; Path = $Path; Before = $before; After = $after
+        Boundary = $Plan.Boundary
         Backup = $backup; Stage = $stage; Undo = $undo
         Image = [bool]$Image; Source = $Source; Bytes = $bytes
         Saved = $false; Published = $false
@@ -141,7 +139,9 @@ function Move-SyncEntry {
 function Publish-SyncItem {
     param($Item)
     $path = $Item.Path
+    $Item.Boundary.Check()
     Assert-SyncParents $Item.Root $path
+    Assert-SyncParents $Item.Root $Item.Backup
     $hasOld = $Item.Before -ne 'missing'
     $file = $Item.After -notin 'missing','directory'
     $staged = $false
@@ -159,7 +159,9 @@ function Publish-SyncItem {
             } finally { $out.Dispose() }
             Assert-SyncStamp $Item.Stage $Item.After
         }
+        $Item.Boundary.Check()
         Assert-SyncParents $Item.Root $path
+        Assert-SyncParents $Item.Root $Item.Backup
         Assert-SyncStamp $path $Item.Before
         if ($hasOld -and $file -and -not $Item.Image -and $Item.Before -notlike 'tree:*') {
             # Replace keeps the old ACL. Inspect the actual displaced file too:
@@ -188,7 +190,7 @@ function Publish-SyncItem {
                 $Item.Published = $true
                 $staged = $false
             } elseif ($Item.After -eq 'directory') {
-                [void][IO.Directory]::CreateDirectory($path)
+                $Item.Boundary.CreateChild($path)
                 $Item.Published = $true
             }
         }
@@ -196,6 +198,8 @@ function Publish-SyncItem {
         if ($Item.After -ne 'directory') { Assert-SyncStamp $path $Item.After }
     } finally {
         if ($staged -and [IO.File]::Exists($Item.Stage)) {
+            $Item.Boundary.Check()
+            Assert-SyncParents $Item.Root $Item.Stage
             Remove-Item -LiteralPath $Item.Stage -Force -ErrorAction SilentlyContinue
         }
     }
@@ -204,13 +208,16 @@ function Publish-SyncItem {
 function Undo-SyncItem {
     param($Item)
     $path = $Item.Path
+    $Item.Boundary.Check()
     Assert-SyncParents $Item.Root $path
+    Assert-SyncParents $Item.Root $Item.Backup
+    Assert-SyncParents $Item.Root $Item.Undo
     # Never displace the current file for a missing or altered backup.
     if ($Item.Saved) { Assert-SyncStamp $Item.Backup $Item.Before }
     if ($Item.Published) {
         if ($Item.After -eq 'directory') {
             # Never remove anything that appeared inside a directory we created.
-            [IO.Directory]::Delete($path)
+            $Item.Boundary.RemoveChild($path)
         } else {
             Assert-SyncStamp $path $Item.After
             [IO.File]::Move($path, $Item.Undo)
@@ -247,6 +254,8 @@ function Clear-SyncBackups {
     foreach ($entry in $Plan.Items) {
         if (-not $entry.Saved) { continue }
         try {
+            $Plan.Boundary.Check()
+            Assert-SyncParents $Plan.Root $entry.Backup
             Assert-SyncStamp $entry.Backup $entry.Before
             Remove-Item -LiteralPath $entry.Backup -Recurse -Force -ErrorAction Stop
         } catch {
@@ -255,6 +264,7 @@ function Clear-SyncBackups {
     }
     foreach ($old in $Plan.Stale.Keys) {
         try {
+            $Plan.Boundary.Check()
             Assert-SyncParents $Plan.Root $old
             Assert-SyncStamp $old $Plan.Stale[$old]
             Remove-Item -LiteralPath $old -Force -ErrorAction Stop
@@ -264,38 +274,48 @@ function Clear-SyncBackups {
 
 function Invoke-SyncPlan {
     param($Plan, [scriptblock]$Validate, [scriptblock]$AfterCommit)
-    [void][IO.Directory]::CreateDirectory($Plan.Root)
     try {
-        # Disambiguate useAsync and FileSystemRights overloads on Windows PowerShell.
-        $lock = [IO.FileStream]::new(
-            (Join-Path $Plan.Root '.agyrs-sync.lock'), [IO.FileMode]::CreateNew,
-            [IO.FileAccess]::Write, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
-    } catch {
-        throw "$($Plan.Label): failed to acquire sync lock. $($_.Exception.Message)"
-    }
-    try {
-        Invoke-LocalSync $Plan $Validate
-        # Serialize CLI readers with cooperating publishers. External failures
-        # cannot unwind the already validated local package.
-        if ($AfterCommit) { & $AfterCommit }
-    } finally { $lock.Dispose() }
+        Assert-SyncReady $Plan
+        if ($Plan.Peer) { Assert-SyncReady $Plan.Peer }
+        $Plan.Boundary.Acquire()
+        if ($Plan.Peer) { $Plan.Boundary.ShareParents($Plan.Peer.Boundary) }
+        try {
+            # Disambiguate useAsync and FileSystemRights overloads on Windows PowerShell.
+            $lock = [IO.FileStream]::new(
+                (Join-Path $Plan.Root '.agyrs-sync.lock'), [IO.FileMode]::CreateNew,
+                [IO.FileAccess]::Write, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+        } catch {
+            throw "$($Plan.Label): failed to acquire sync lock. $($_.Exception.Message)"
+        }
+        try {
+            Invoke-LocalSync $Plan $Validate
+            # Serialize CLI readers with cooperating publishers. External failures
+            # cannot unwind the already validated local package.
+            if ($AfterCommit) { & $AfterCommit }
+        } finally { $lock.Dispose() }
+    } finally { $Plan.Boundary.Dispose() }
 }
 
 function Invoke-LocalSync {
     param($Plan, [scriptblock]$Validate)
     $committed = $false
+    $recoveryCreated = $false
     try {
-        [void][IO.Directory]::CreateDirectory($Plan.Recovery)
+        $Plan.Boundary.Check()
         foreach ($path in $Plan.Expected.Keys) {
             Assert-SyncParents $Plan.Root $path
             Assert-SyncStamp $path $Plan.Expected[$path]
         }
+        $Plan.Boundary.CreateChild($Plan.Recovery)
+        $recoveryCreated = $true
         foreach ($item in $Plan.Items) {
             if ($item.Path -eq $TargetMcpConfig) { Write-Host "==> Updating MCP configuration -> $($item.Path)" }
             Publish-SyncItem -Item $item
             $Plan.Expected[$item.Path] = $item.After
         }
+        $Plan.Boundary.Check()
         & $Validate
+        $Plan.Boundary.Check()
         foreach ($path in $Plan.Expected.Keys) {
             Assert-SyncParents $Plan.Root $path
             if ($Plan.Expected[$path] -ne 'directory') { Assert-SyncStamp $path $Plan.Expected[$path] }
@@ -322,9 +342,10 @@ function Invoke-LocalSync {
         throw
     } finally {
         try {
+            $Plan.Boundary.Check()
             if ($committed) { Clear-SyncBackups $Plan }
             # Only remove an empty recovery directory. Never purge conflicts.
-            if ([IO.Directory]::Exists($Plan.Recovery)) { [IO.Directory]::Delete($Plan.Recovery) }
+            if ($recoveryCreated) { $Plan.Boundary.RemoveChild($Plan.Recovery) }
         } catch {
             Write-Warning "Recovery files at $($Plan.Recovery): $($_.Exception.Message)"
         }

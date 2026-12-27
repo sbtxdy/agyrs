@@ -1163,3 +1163,93 @@ fn test_only_helper() {
         );
     }
 }
+
+#[test]
+fn literal_indent_ranges_cover_multiline_literals_across_ts_languages() {
+    let analyzer = TreeSitterAstAnalyzer;
+    let cases: &[(&str, &str, &[usize], &[usize])] = &[
+        (
+            "demo.go",
+            "package p\nfunc f() {\n\ts := `head\nbody\ntail`\n\tok := `single`\n}\n",
+            &[4, 5],
+            &[3, 6],
+        ),
+        (
+            "demo.toml",
+            "a = \"\"\"\nline1\nline2\n\"\"\"\nb = '''\nl3\n'''\nc = \"single\"\n",
+            &[2, 3, 4, 6, 7],
+            &[1, 5, 8],
+        ),
+        (
+            "demo.cs",
+            "class C {\n    string a = @\"head\nbody\";\n    string b = $@\"head {1}\nbody\";\n    string c = \"\"\"\nraw\n\"\"\";\n    string d = @\"single\";\n}\n",
+            &[3, 5, 7, 8],
+            &[2, 4, 6, 9],
+        ),
+        (
+            "Demo.java",
+            "class Demo {\n    String s = \"\"\"\n        body\n        \"\"\";\n    String ok = \"single\";\n}\n",
+            &[3, 4],
+            &[2, 5],
+        ),
+        (
+            "demo.cpp",
+            "void f() {\n    const char* s = R\"(\nline1\n)\";\n    const char* ok = R\"(single)\";\n}\n",
+            &[3, 4],
+            &[2, 5],
+        ),
+        (
+            "demo.c",
+            "void f(void) {\n    const char* s = \"a\\\nb\";\n    const char* ok = \"single\";\n}\n",
+            &[3],
+            &[2, 4],
+        ),
+        (
+            "demo.sh",
+            "f() {\n    cat <<'EOF'\n    body1\n    body2\nEOF\n    cat <<EOF\n$x\nbody3\nEOF\n    echo 'single'\n}\n",
+            &[3, 4, 5, 7, 8, 9],
+            &[2, 6, 10],
+        ),
+        (
+            "demo.ps1",
+            "function f {\n    $a = @'\nbody1\n'@\n    $b = @\"\n$x\nbody2\n\"@\n    $ok = 'single'\n}\n",
+            &[3, 4, 6, 7, 8],
+            &[2, 5, 9],
+        ),
+        (
+            "demo.php",
+            "<?php\nfunction f($x) {\n    $a = <<<'EOD'\nbody1\nEOD;\n    $b = <<<EOD\n$x\nbody2\nEOD;\n    $ok = 'single';\n}\n",
+            &[4, 5, 7, 8, 9],
+            &[3, 6, 10],
+        ),
+        (
+            "demo.rb",
+            "def f(x)\n  a = <<~'EOF'\n    body1\n  EOF\n  b = <<~EOF\n    #{x}\n    body2\n  EOF\n  ok = 'single'\nend\n",
+            &[3, 4, 6, 7, 8],
+            &[2, 5, 9],
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for &(file, src, expected_hit, expected_clear) in cases {
+        let ranges = analyzer.literal_indent_ranges(Path::new(file), src);
+        let Some(ranges) = ranges else {
+            failures.push(format!("{file}: literal_indent_ranges returned None"));
+            continue;
+        };
+        let contains = |line: usize| ranges.iter().any(|r| r.contains(&line));
+        for &line in expected_hit {
+            if !contains(line) {
+                failures.push(format!("{file}: missed line {line}; got {ranges:?}"));
+            }
+        }
+        for &line in expected_clear {
+            if contains(line) {
+                failures.push(format!(
+                    "{file}: unexpected hit line {line}; got {ranges:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+}

@@ -66,7 +66,7 @@ pub(crate) struct HunkOptions<'a> {
 pub(crate) struct HunkSource<'a> {
     pub(super) path: &'a Path,
     pub(super) text: &'a str,
-    analyzer: Option<&'a dyn AstAnalyzer>,
+    pub(super) analyzer: Option<&'a dyn AstAnalyzer>,
     symbols: OnceCell<Vec<OutlineSymbol>>,
 }
 

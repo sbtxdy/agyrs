@@ -7,7 +7,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { buildIsolatedEnv } from "./sandbox-env.mjs";
-import { checkSyncRecovery } from "./s11-sync-recovery.mjs";
+import { checkSyncDestinations, checkSyncRecovery } from "./s11-sync-recovery.mjs";
 
 function findWindowsShell() {
   for (const exe of ["pwsh", "powershell"]) {
@@ -108,6 +108,13 @@ function createSyncRunner(isolatedEnv) {
 
 function sha256File(filePath) {
   return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+function readManagedRule(dir) {
+  const file = path.join(dir, "rules/AGENTS.md");
+  assert.equal(fs.readFileSync(path.join(dir, ".rules-sha256"), "utf8"), `${sha256File(file)}  AGENTS.md\n`);
+  assert.equal(readJsonNoBom(path.join(dir, ".install-manifest.json")).parsed.rules_customized, false);
+  return fs.readFileSync(file, "utf8");
 }
 
 function assertNoUtf8Bom(filePath) {
@@ -421,6 +428,26 @@ export async function s11PluginPackagingAndSync({
   let lockHolder = null;
   let sourceLockHolder = null;
   try {
+    // Share a disposable release copy with the publication and recovery probes.
+    const releasePkgDir = path.join(baseTmp, "release-pkg");
+    fs.mkdirSync(releasePkgDir, { recursive: true });
+    const pkgSiblingBin = path.join(releasePkgDir, binName);
+    fs.copyFileSync(binPath, pkgSiblingBin);
+    fs.copyFileSync(path.join(repoRoot, "LICENSE"), path.join(releasePkgDir, "LICENSE"));
+    for (const dirName of ["codex", "plugin", "skills"]) {
+      fs.cpSync(path.join(repoRoot, dirName), path.join(releasePkgDir, dirName), { recursive: true });
+    }
+    const releaseScripts = path.join(releasePkgDir, "scripts");
+    fs.mkdirSync(releaseScripts);
+    const host = findWindowsShell();
+    const ps = ["-NoProfile", "-File"];
+    const psOpts = { env: isolatedEnv, encoding: "utf8", stdio: "pipe" };
+    const files = execFileSync(host, [...ps, path.join(repoRoot, "scripts/verify-release.ps1"), "-ListScripts"], psOpts);
+    for (const file of files.trim().split(/\r?\n/)) {
+      fs.copyFileSync(path.join(repoRoot, "scripts", file), path.join(releaseScripts, file));
+    }
+    checkSyncDestinations({ repoRoot: releasePkgDir, baseTmp, runSync, sha256File });
+
     readPreviewSync({ repoRoot, binPath, baseTmp, runVerifyInstall });
     // 1. Dry-run (code-only via -SkipShell) must not mutate disk.
     const dryOut = runSync({
@@ -476,6 +503,19 @@ export async function s11PluginPackagingAndSync({
     assert.match(codeInstallManifest.bundle_sha256 || "", /^[0-9a-f]{64}$/);
     assert.equal(codeInstallManifest.binaries?.agyrs?.sha256, sha256File(targetBin));
     assert.equal(codeInstallManifest.binaries?.agyrs?.build_info?.name, "agyrs");
+    const codeManifestBytes = fs.readFileSync(installManifestPath);
+    try {
+      for (const [change, field] of [
+        [{ managed_files: { ...codeInstallManifest.managed_files, "rules/AGENTS.md": true } }, "rules/AGENTS.md"],
+        [{ rules_skipped: "yes" }, "rules_skipped"],
+      ]) {
+        fs.writeFileSync(installManifestPath, JSON.stringify({ ...codeInstallManifest, ...change }));
+        assert.throws(() => runVerifyInstall(["--plugin-dir", pluginDir, "--json"]),
+          err => err.status === 1 && JSON.parse(err.stdout).errors.some(issue => issue.includes(field)));
+      }
+    } finally {
+      fs.writeFileSync(installManifestPath, codeManifestBytes);
+    }
 
     const codeVerifyRaw = runVerifyInstall([
       "--plugin-dir",
@@ -527,7 +567,7 @@ export async function s11PluginPackagingAndSync({
     assert.ok(fs.existsSync(path.join(pluginDir, "assets", "logo.svg")), "Missing assets/logo.svg");
     assert.ok(fs.existsSync(targetRulesPath), "Missing rules/AGENTS.md");
     assert.equal(
-      fs.readFileSync(targetRulesPath, "utf8"),
+      readManagedRule(pluginDir),
       codeOnlyRuleRaw,
       `Code-only install should install plugin/rules/${codeOnlyRuleFile}`,
     );
@@ -890,6 +930,7 @@ export async function s11PluginPackagingAndSync({
     const customMcp = JSON.stringify({ ...mcpJson, customUserConfig: true, marker: "keep-mcp" }, null, 2);
     const customHooks = JSON.stringify({ customUserHooks: true, marker: "keep-hooks" }, null, 2);
     const customRule = "# Custom User Rules\nKeep my local tool routing preferences.\n";
+    const originalRuleBaseline = fs.readFileSync(rulesManifestPath);
     fs.writeFileSync(mcpConfigPath, customMcp, "utf8");
     fs.writeFileSync(hooksConfigPath, customHooks, "utf8");
     fs.writeFileSync(targetRulesPath, customRule, "utf8");
@@ -915,6 +956,7 @@ export async function s11PluginPackagingAndSync({
     const lockedHotSwapTested = true;
 
     const upgradeOut = runSync({ repoRoot, pluginDir, binPath, skipShell: true });
+    assert.deepEqual(fs.readFileSync(rulesManifestPath), originalRuleBaseline);
 
     const { parsed: customRuleManifest } = readJsonNoBom(installManifestPath);
     assert.equal(
@@ -944,6 +986,7 @@ export async function s11PluginPackagingAndSync({
 
     // Re-syncing with -SkipRules / --skip-rules must keep rules_customized=true.
     runSync({ repoRoot, pluginDir, binPath, skipShell: true, skipRules: true });
+    assert.deepEqual(fs.readFileSync(rulesManifestPath), originalRuleBaseline);
     const { parsed: skipRulesManifest } = readJsonNoBom(installManifestPath);
     assert.equal(
       skipRulesManifest.rules_customized,
@@ -1040,7 +1083,7 @@ export async function s11PluginPackagingAndSync({
       `"${targetBin}" hook-pre-invocation`,
     );
     assert.equal(
-      fs.readFileSync(targetRulesPath, "utf8"),
+      readManagedRule(pluginDir),
       codeOnlyRuleRaw,
       "force-rules must restore rules/AGENTS.md to the repository default",
     );
@@ -1055,23 +1098,6 @@ export async function s11PluginPackagingAndSync({
     // 5. Simulated prebuilt release archive (no Cargo.toml):
     //    auto-detects the sibling binary, resolves relative paths
     //    (including spaces & [brackets]), and auto-upgrades unmodified default rules.
-    const releasePkgDir = path.join(baseTmp, "release-pkg");
-    fs.mkdirSync(releasePkgDir, { recursive: true });
-    const pkgSiblingBin = path.join(releasePkgDir, binName);
-    fs.copyFileSync(binPath, pkgSiblingBin);
-    fs.copyFileSync(path.join(repoRoot, "LICENSE"), path.join(releasePkgDir, "LICENSE"));
-    for (const dirName of ["codex", "plugin", "skills"]) {
-      fs.cpSync(path.join(repoRoot, dirName), path.join(releasePkgDir, dirName), { recursive: true });
-    }
-    const releaseScripts = path.join(releasePkgDir, "scripts");
-    fs.mkdirSync(releaseScripts);
-    const host = findWindowsShell();
-    const ps = ["-NoProfile", "-File"];
-    const psOpts = { env: isolatedEnv, encoding: "utf8", stdio: "pipe" };
-    const files = execFileSync(host, [...ps, path.join(repoRoot, "scripts/verify-release.ps1"), "-ListScripts"], psOpts);
-    for (const file of files.trim().split(/\r?\n/)) {
-      fs.copyFileSync(path.join(repoRoot, "scripts", file), path.join(releaseScripts, file));
-    }
     const { target } = JSON.parse(execFileSync(pkgSiblingBin, ["--build-info"], psOpts));
     assert.equal(target, x64Target);
     const verifyPackage = (...args) => execFileSync(host, [
@@ -1348,7 +1374,19 @@ export async function s11PluginPackagingAndSync({
         const unifiedMcpPath = path.join(unifiedDir, "mcp_config.json");
         const unifiedCodeSkillPath = path.join(unifiedDir, "skills", "agyrs-code-intel", "SKILL.md");
         const unifiedEditShellSkillPath = path.join(unifiedDir, "skills", "agyrs-edit-shell", "SKILL.md");
-        const unifiedRulePath = path.join(unifiedDir, "rules", "AGENTS.md");
+        const catalog = JSON.parse(execFileSync(binPath, ["schema", "--manifest"], {
+          env: isolatedEnv, encoding: "utf8",
+        }));
+        const checkRouting = (enabled, required, readOnly = false) => {
+          const rule = readManagedRule(unifiedDir);
+          assert.equal(/\bRead-only MCP\b/i.test(rule), readOnly, rule);
+          // A word in prose, such as "changes", is not a tool recommendation.
+          for (const { name } of catalog.tools) {
+            if (!enabled.includes(name)) assert.doesNotMatch(rule, new RegExp("`" + name + "\\b"));
+          }
+          for (const name of required) assert.match(rule, new RegExp("`" + name + "\\b"));
+          return rule;
+        };
 
         runSync({
           repoRoot,
@@ -1369,7 +1407,7 @@ export async function s11PluginPackagingAndSync({
           "Unified bundle should only advertise the selected shell tools",
         );
         assert.equal(
-          fs.readFileSync(unifiedRulePath, "utf8"),
+          readManagedRule(unifiedDir),
           repoWinRuleRaw,
           "Unified bundle should install plugin/rules/AGENTS.windows.md into rules/AGENTS.md",
         );
@@ -1486,6 +1524,8 @@ export async function s11PluginPackagingAndSync({
         };
         fs.writeFileSync(unifiedMcpPath, JSON.stringify(customUnified));
         const migrationPreview = runSync({ repoRoot, pluginDir: unifiedDir, binPath, dryRun: true });
+        assert.match(migrationPreview, /Rule action: upgrade default/);
+        assert.equal(readManagedRule(unifiedDir), repoWinRuleRaw);
         assert.match(migrationPreview, /change mcpServers\.agyrs\.args/);
         assert.match(migrationPreview, /remove mcpServers\.agyrs\.tools\.doctor\.eager/);
         assert.match(migrationPreview, /remove mcpServers\.agyrs\.tools\.job_write\.eager/);
@@ -1515,7 +1555,8 @@ export async function s11PluginPackagingAndSync({
         assert.equal(fs.readFileSync(unifiedEditShellSkillPath, "utf8"), expectedSkill("agyrs-edit-shell", customTools));
         assert.match(fs.readFileSync(unifiedEditShellSkillPath, "utf8"), /log_read/);
         assert.doesNotMatch(fs.readFileSync(unifiedEditShellSkillPath, "utf8"), /exec_batch|verify_cwd|rename_symbol/);
-        assert.equal(fs.readFileSync(unifiedRulePath, "utf8"), repoWinRuleRaw);
+        const subset = ["batch_search", "apply_edits", "log_read"];
+        checkRouting(subset, subset);
 
         // Unknown or blank -ShellTools fails fast before mutating disk.
         for (const badTools of ["exec,totally_unknown_tool", " , ", "exec,job_write"]) {
@@ -1553,7 +1594,10 @@ export async function s11PluginPackagingAndSync({
         // A normal resync preserves the effective code-only profile in both the manifest and skills.
         runSync({ repoRoot, pluginDir: unifiedDir, binPath, skipShell: true });
         const codeOnlyConfig = fs.readFileSync(unifiedMcpPath, "utf8");
+        const codeTools = ["batch_search", "apply_edits"];
+        const filteredRule = checkRouting(codeTools, codeTools);
         runSync({ repoRoot, pluginDir: unifiedDir, binPath });
+        assert.equal(readManagedRule(unifiedDir), filteredRule);
         assert.equal(fs.readFileSync(unifiedMcpPath, "utf8"), codeOnlyConfig);
         assert.equal(readJsonNoBom(unifiedManifestPath).parsed.mode, "code-only");
         const filteredTools = ["--profile", "code", "--tools", "batch_search,apply_edits"];
@@ -1569,6 +1613,14 @@ export async function s11PluginPackagingAndSync({
         assert.equal(codeOnlyTools.includes("--hot-reload"), false);
         assert.deepEqual(codeOnlyTools.slice(-directoryArgs.length), directoryArgs);
         assert.deepEqual(codeOnlyTools.slice(0, 4), ["--profile", "code", "--tools", "batch_search,apply_edits"]);
+
+        // Removing only apply_edits still permits semantic edits, rollback and execution.
+        const withoutApply = catalog.profiles.all.filter(name => name !== "apply_edits");
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify({ mcpServers: { agyrs: {
+          command: unifiedCodeBin, args: ["--tools", withoutApply.join(","), "--eager-tools", "none", "--ipc"],
+        } } }));
+        runSync({ repoRoot, pluginDir: unifiedDir, binPath });
+        checkRouting(withoutApply, ["rename_symbol", "code_actions", "checkpoint", "exec", "exec_batch"]);
 
         // --read-only resync with explicit -ShellTools strips mutating tools and eager entries cleanly.
         fs.writeFileSync(unifiedMcpPath, JSON.stringify({ mcpServers: {
@@ -1588,23 +1640,66 @@ export async function s11PluginPackagingAndSync({
         assert.ok(roTools.includes("changes"));
         assert.equal(roTools.includes("exec"), false);
         assert.ok(roTools.includes("log_read"));
+        const readOnlyRule = checkRouting(roTools, ["batch_search", "log_read"], true);
         assert.deepEqual(Object.keys(resyncedRo.mcpServers.agyrs.tools || {}), ["batch_search"]);
         const inspectionSkill = fs.readFileSync(unifiedEditShellSkillPath, "utf8");
         assert.match(inspectionSkill, /^---\nname: agyrs-edit-shell\n/);
         assert.match(inspectionSkill, /log_read/);
         assert.doesNotMatch(inspectionSkill, /apply_edits|exec_batch|verify_cwd/);
 
+        // A flag-only change leaves tools, skills and all managed hashes intact.
+        // Only an independent rendering from the registration can detect this drift.
+        const sourceCheck = () => runVerifyInstall(["--plugin-dir", unifiedDir, "--check-source", "--json"]);
+        assert.equal(JSON.parse(sourceCheck()).ok, true);
+        const missingDir = structuredClone(resyncedRo);
+        missingDir.mcpServers.agyrs.args.push("--read-only-dir", path.join(baseTmp, "missing-protected-dir"));
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify(missingDir));
+        assert.throws(sourceCheck, err => {
+          const report = JSON.parse(err.stdout);
+          return err.status === 1 && report.source.source_bundle_sha256 === null &&
+            report.errors.some(issue => issue.includes("--read-only-dir")) &&
+            !report.errors.some(issue => /rules\/AGENTS\.md|skills\//.test(issue));
+        });
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify(resyncedRo));
+        const ruleManifestPath = path.join(unifiedDir, ".install-manifest.json");
+        const ruleManifest = fs.readFileSync(ruleManifestPath, "utf8");
+        try {
+          fs.writeFileSync(ruleManifestPath, JSON.stringify({ ...JSON.parse(ruleManifest), rules_customized: true }));
+          assert.throws(sourceCheck, err => err.status === 1 &&
+            JSON.parse(err.stdout).errors.some(issue => issue.includes("matches its managed baseline")));
+        } finally {
+          fs.writeFileSync(ruleManifestPath, ruleManifest);
+        }
+        const writable = structuredClone(resyncedRo);
+        writable.mcpServers.agyrs.args = writable.mcpServers.agyrs.args.filter(arg => arg !== "--read-only");
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify(writable));
+        assert.throws(sourceCheck, err => err.status === 1 &&
+          JSON.parse(err.stdout).errors.some(issue => issue.includes("rules/AGENTS.md")));
+
         fs.writeFileSync(unifiedMcpPath, JSON.stringify({ mcpServers: { agyrs: {
           command: unifiedCodeBin, args: ["--profile", "code+verify", "--read-only"],
         } } }));
         const readOnlyPreview = runSync({ repoRoot, pluginDir: unifiedDir, binPath, dryRun: true });
+        assert.match(readOnlyPreview, /Rule action: upgrade default/);
+        assert.equal(readManagedRule(unifiedDir), readOnlyRule);
         assert.match(readOnlyPreview, /Would remove stale skill: agyrs-edit-shell/);
         assert.doesNotMatch(readOnlyPreview, /Would remove stale skill: agyrs-code-intel/);
         assert.equal(fs.existsSync(unifiedEditShellSkillPath), true);
         runSync({ repoRoot, pluginDir: unifiedDir, binPath });
         assert.equal(fs.existsSync(unifiedEditShellSkillPath), false);
         assert.match(fs.readFileSync(unifiedCodeSkillPath, "utf8"), /verify_delta/);
-        assert.equal(JSON.parse(runVerifyInstall(["--plugin-dir", unifiedDir, "--check-source", "--json"])).ok, true);
+        checkRouting(catalog.profiles["code+verify"].filter(name => !catalog.read_only_denied_tools.includes(name)),
+          ["batch_search", "verify_delta"], true);
+        assert.equal(JSON.parse(sourceCheck()).ok, true);
+
+        // Unlike "all", a bare shell profile enables its job tools without an explicit list.
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify({ mcpServers: { agyrs: {
+          command: unifiedCodeBin, args: ["--profile", "shell", "--read-only"],
+        } } }));
+        runSync({ repoRoot, pluginDir: unifiedDir, binPath });
+        const shellReaders = catalog.profiles.shell.filter(name => !catalog.read_only_denied_tools.includes(name));
+        checkRouting(shellReaders, shellReaders, true);
+        assert.equal(JSON.parse(sourceCheck()).ok, true);
 
         // Unified mcp_config.json carrying retired reload settings is cleaned in place while preserving custom args/env.
         const preHotReloadUnified = {
@@ -1816,6 +1911,7 @@ export async function s11PluginPackagingAndSync({
         // Up-to-date unified mcp_config.json must not emit the upgrade NOTICE.
         runSync({ repoRoot, pluginDir: unifiedDir, binPath, forceTemplates: true });
         const freshResyncOut = runSync({ repoRoot, pluginDir: unifiedDir, binPath });
+        assert.equal(readManagedRule(unifiedDir), repoWinRuleRaw);
         assert.equal(
           freshResyncOut.includes("NOTICE:"),
           false,
@@ -1891,6 +1987,7 @@ export async function s11PluginPackagingAndSync({
       customRulesProtected: true,
       releaseAutoDetectTested: true,
       rollbackFaultInjected,
+      destinationChecksTested: true,
       managedFilesRecoveryTested: true,
       windowsUnifiedTested,
       elapsedMs: +(performance.now() - t0).toFixed(1),

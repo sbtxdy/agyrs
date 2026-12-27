@@ -536,6 +536,17 @@ pub trait AstAnalyzer: Send + Sync {
         Vec::new()
     }
 
+    /// Sorted, inclusive 1-based line ranges whose indentation is part of a
+    /// multiline literal. Unlike search noise spans, include empty body lines
+    /// and distinguish unavailable evidence from a successful empty result.
+    fn literal_indent_ranges(
+        &self,
+        _path: &Path,
+        _source: &str,
+    ) -> Option<Vec<std::ops::RangeInclusive<usize>>> {
+        None
+    }
+
     /// Extracts static import/use/mod/include specifiers for dependency analysis.
     fn extract_imports(&self, _path: &Path, _source: &str) -> Vec<ImportedModule> {
         Vec::new()

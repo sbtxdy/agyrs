@@ -203,13 +203,18 @@ fn collect_entries_and_check_collisions(
 
     for create_key in create_order {
         if let Some(create_item) = creates_by_path.get(create_key)
-            && merged_by_path.contains_key(create_key)
+            && let Some(existing) = merged_by_path.get(create_key)
             && !vacated_keys.contains(create_key)
         {
             errors.push(format!(
-                "{}: duplicate entries cannot mix 'create' with other edits",
-                create_item.rel_path
+                "edits[{}] {}: duplicate entries cannot mix 'create' with other edits (edits[{}] {})",
+                create_item.request_indices[0],
+                create_item.rel_path,
+                existing.request_indices[0],
+                existing.rel_path
             ));
+            // Don't report this rejected create again as a destination conflict.
+            creates_by_path.remove(create_key);
         }
     }
 
@@ -580,10 +585,10 @@ pub(crate) fn merge_and_validate_entries(
         };
 
         if entry.create.is_some() {
-            if creates_by_path.contains_key(&entry.path_key) {
+            if let Some(existing) = creates_by_path.get(&entry.path_key) {
                 errors.push(format!(
-                    "{}: duplicate entries cannot mix 'create' with other edits",
-                    entry.rel_path
+                    "edits[{idx}] {}: duplicate create for the same path as edits[{}] {}",
+                    entry.rel_path, existing.request_indices[0], existing.rel_path
                 ));
                 continue;
             }

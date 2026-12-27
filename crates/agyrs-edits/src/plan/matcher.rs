@@ -1,9 +1,7 @@
 //! Single-hunk matching primitives: `start_line` disambiguation, trailing-ws tolerance, and `ignore_indentation`.
 
 use crate::plan::diagnostics::{format_hunk_ambiguity, offset_to_line};
-use crate::plan::reindent::{
-    detect_file_indent_step, get_leading_whitespace, measure_indent_cols, reindent_replacement,
-};
+use crate::plan::reindent::{get_leading_whitespace, measure_indent_cols, reindent_replacement};
 use crate::types::{EditHunk, MatchSpan};
 
 /// When `start_line` is provided without `end_line` (and `replace_all` is false),
@@ -449,26 +447,26 @@ pub(crate) fn match_ignore_indent_fallback(ctx: &HunkMatchContext<'_>) -> Ignore
 
     if matches.len() == 1 || (matches.len() > 1 && ctx.hunk.replace_all) {
         let mut adjusted = false;
-        let spans = matches
-            .into_iter()
-            .map(|m| {
-                let file_style =
-                    detect_file_indent_step(ctx.normalized_content, m.file_base_indent);
-                let replacement = reindent_replacement(
-                    ctx.norm_replacement,
-                    m.target_base_indent,
-                    m.file_base_indent,
-                    file_style,
-                );
-                adjusted |= m.indent_diff || replacement != ctx.norm_replacement;
-                MatchSpan {
-                    start: m.start,
-                    end: m.end,
-                    replacement,
-                    hunk_index: ctx.idx,
-                }
-            })
-            .collect();
+        let mut spans = Vec::with_capacity(matches.len());
+        for m in matches {
+            let replacement = match reindent_replacement(
+                ctx,
+                ctx.norm_replacement,
+                m.target_base_indent,
+                m.file_base_indent,
+                ctx.hunk.insert.is_some(),
+            ) {
+                Ok(value) => value,
+                Err(error) => return IgnoreIndentOutcome::Error(error),
+            };
+            adjusted |= m.indent_diff || replacement != ctx.norm_replacement;
+            spans.push(MatchSpan {
+                start: m.start,
+                end: m.end,
+                replacement: replacement.into_owned(),
+                hunk_index: ctx.idx,
+            });
+        }
         return IgnoreIndentOutcome::Matched {
             spans,
             adjusted,

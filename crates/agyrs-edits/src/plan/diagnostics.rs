@@ -1,6 +1,6 @@
 //! Line indexing, char-level inline diff, EOF newline hints, and regex literal token scoring.
 
-use crate::plan::matcher::HunkMatchContext;
+use crate::plan::matcher::{HunkMatchContext, get_line_info};
 use crate::plan::reindent::get_leading_whitespace;
 use agyrs_core::OutlineSymbol;
 use agyrs_core::budget::{slice_safe_chars, slice_safe_chars_tail};
@@ -166,10 +166,9 @@ fn grouped_match_lines(
     resolve_symbol: &dyn Fn(&str) -> Option<(usize, usize)>,
     lines: &[usize],
 ) -> Option<(String, usize, bool)> {
-    let mut distinct = lines.chunk_by(|a, b| a == b).map(|chunk| chunk[0]);
     let mut groups: Vec<(usize, String, String)> = Vec::new();
     let mut all_resolvable = true;
-    for line in distinct.by_ref().take(MAX_AMBIGUOUS_SNIPPETS) {
+    for &line in lines {
         let (start, end, chain) = enclosing_callable(symbols, line)?;
         let (name, resolvable) = pick_symbol_selector(&chain, start, end, resolve_symbol)?;
         all_resolvable &= resolvable;
@@ -187,11 +186,30 @@ fn grouped_match_lines(
     for (_, name, rows) in &groups {
         let _ = write!(out, "\n  L{rows:width$}  {name}");
     }
-    let omitted = distinct.count();
-    if omitted > 0 {
-        let _ = write!(out, "\n  ... (+{omitted} more match lines)");
-    }
     Some((out, groups.len(), all_resolvable))
+}
+
+fn match_preview(content: &str, starts: &[usize], line: usize, limit: usize) -> String {
+    let raw = get_line_info(content, starts, line)
+        .text
+        .trim_end_matches('\r');
+    clip_chars_with_ellipsis(raw, limit).replace('\t', "→")
+}
+
+fn append_callable_context(out: &mut String, ctx: &HunkMatchContext<'_>, hits: &[usize]) {
+    let count = get_content_line_count(ctx.normalized_content, ctx.line_starts);
+    let rows: std::collections::BTreeSet<_> = hits
+        .iter()
+        .flat_map(|&line| line.saturating_sub(1).max(1)..=(line + 1).min(count))
+        .collect();
+    // Share the existing preview budget among distinct rows of merged windows.
+    let limit = MAX_AMBIGUOUS_LINE_CHARS
+        .min(MAX_AMBIGUOUS_SNIPPETS * MAX_AMBIGUOUS_LINE_CHARS / rows.len().max(1));
+    for line in rows {
+        let mark = if hits.contains(&line) { '>' } else { ' ' };
+        let preview = match_preview(ctx.normalized_content, ctx.line_starts, line, limit);
+        let _ = write!(out, "\n  {mark} L{line}: {preview}");
+    }
 }
 
 pub(super) fn format_hunk_ambiguity(
@@ -199,9 +217,23 @@ pub(super) fn format_hunk_ambiguity(
     match_lines: &[usize],
     advice: &str,
 ) -> String {
+    let mut distinct = match_lines.chunk_by(|a, b| a == b).map(|chunk| chunk[0]);
+    let shown: Vec<_> = distinct.by_ref().take(MAX_AMBIGUOUS_SNIPPETS).collect();
     if let Some((mut out, groups, all_resolvable)) =
-        grouped_match_lines((ctx.symbols)(), ctx.resolve_symbol, match_lines)
+        grouped_match_lines((ctx.symbols)(), ctx.resolve_symbol, &shown)
     {
+        if groups == 1 {
+            append_callable_context(&mut out, ctx, &shown);
+        }
+        if let Some(next) = distinct.next() {
+            let omitted = 1 + distinct.count();
+            let read =
+                serde_json::json!({"slices":[{"path":ctx.display_path,"line":next,"radius":2}]});
+            let _ = write!(
+                out,
+                "\n  ... (+{omitted} more match lines)\n  read_slices {read}"
+            );
+        }
         if groups > 1
             && all_resolvable
             && ctx.hunk.symbol.is_none()
@@ -250,25 +282,12 @@ pub(crate) fn format_ambiguous_match_snippets(
         }
         last_line = line_num;
         slices.push(serde_json::json!({"path": path, "line": line_num, "radius": 2}));
-        let idx = line_num - 1;
-        let start = line_starts[idx];
-        let full_end = if idx + 1 < line_starts.len() {
-            line_starts[idx + 1]
-        } else {
-            normalized_content.len()
-        };
-        let end = if full_end > start && normalized_content.as_bytes()[full_end - 1] == b'\n' {
-            full_end - 1
-        } else {
-            full_end
-        };
-        let raw_line = normalized_content[start..end].trim_end_matches('\r');
-        let rendered = if raw_line.contains('\t') {
-            Cow::Owned(raw_line.replace('\t', "→"))
-        } else {
-            Cow::Borrowed(raw_line)
-        };
-        let clipped = clip_chars_with_ellipsis(&rendered, MAX_AMBIGUOUS_LINE_CHARS);
+        let clipped = match_preview(
+            normalized_content,
+            line_starts,
+            line_num,
+            MAX_AMBIGUOUS_LINE_CHARS,
+        );
         out.push_str(&format!("\n  L{line_num}: {clipped}"));
         shown += 1;
     }
@@ -342,11 +361,19 @@ pub(crate) fn get_line_window_offsets(
     Ok((window_start, window_end))
 }
 
-pub(crate) fn format_char_level_mismatch_diagnostic(
+/// The displayed diff and its position describe the same candidate. Lines are
+/// one-based, columns count Unicode scalar values before the first difference.
+pub(super) struct Mismatch {
+    pub line: usize,
+    pub column: usize,
+    pub text: String,
+}
+
+pub(super) fn format_char_level_mismatch_diagnostic(
     target_block: &str,
     candidate_block: &str,
     candidate_start_line: usize,
-) -> String {
+) -> Option<Mismatch> {
     let target_lines: Vec<&str> = target_block.split('\n').collect();
     let cand_lines: Vec<&str> = candidate_block.split('\n').collect();
     let common_count = target_lines.len().min(cand_lines.len());
@@ -364,7 +391,7 @@ pub(crate) fn format_char_level_mismatch_diagnostic(
         let c_extra = cand_lines.get(common_count).copied().unwrap_or("");
         if t_extra.is_empty() && c_extra.is_empty() {
             let line_num = candidate_start_line + common_count;
-            return if target_lines.len() > cand_lines.len() {
+            let text = if target_lines.len() > cand_lines.len() {
                 format!(
                     "Diff L{line_num}: {{-\\n-}} (target has extra trailing newline / blank line)"
                 )
@@ -373,10 +400,15 @@ pub(crate) fn format_char_level_mismatch_diagnostic(
                     "Diff L{line_num}: {{+\\n+}} (file has extra trailing newline / blank line)"
                 )
             };
+            return Some(Mismatch {
+                line: line_num,
+                column: 0,
+                text,
+            });
         }
         (t_extra, c_extra, candidate_start_line + common_count)
     } else {
-        return String::new();
+        return None;
     };
 
     let t_chars: Vec<char> = target_line.chars().collect();
@@ -427,7 +459,11 @@ pub(crate) fn format_char_level_mismatch_diagnostic(
     if !bounded_added.is_empty() {
         mid.push_str(&format!("{{+{bounded_added}+}}"));
     }
-    format!("Diff L{line_num}: {bounded_prefix}{mid}{bounded_suffix}")
+    Some(Mismatch {
+        line: line_num,
+        column: prefix_len,
+        text: format!("Diff L{line_num}: {bounded_prefix}{mid}{bounded_suffix}"),
+    })
 }
 
 fn describe_leading_ws(ws: &str) -> String {

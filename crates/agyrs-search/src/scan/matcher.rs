@@ -2,7 +2,7 @@
 
 use crate::parse::types::{OutputMode, SearchLine, SearchQuery, SearchQueryType};
 use crate::pattern::{SpanRegex, word_line_pattern, word_pattern};
-use agyrs_core::lang::resolve_file_type_globs;
+use agyrs_core::lang::{is_makefile_name, resolve_file_type_globs};
 use globset::{GlobBuilder, GlobMatcher};
 use grep_matcher::{LineTerminator, Matcher};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
@@ -65,6 +65,7 @@ pub fn compile_matcher(query: &SearchQuery) -> Result<CompiledMatcher, String> {
 
 pub struct FileTypeMatcher {
     matchers: Vec<GlobMatcher>,
+    accepts_makefiles: bool,
 }
 
 impl FileTypeMatcher {
@@ -72,8 +73,11 @@ impl FileTypeMatcher {
         let Some(globs) = resolve_file_type_globs(file_type)? else {
             return Ok(Self {
                 matchers: Vec::new(),
+                accepts_makefiles: true,
             });
         };
+        // Both the Makefile group and literal mk/mak extension filters are valid.
+        let accepts_makefiles = globs.iter().any(|p| matches!(p.as_str(), "*.mk" | "*.mak"));
         let mut matchers = Vec::with_capacity(globs.len());
         for pat in globs {
             let matcher = GlobBuilder::new(&pat)
@@ -85,7 +89,10 @@ impl FileTypeMatcher {
                 .compile_matcher();
             matchers.push(matcher);
         }
-        Ok(Self { matchers })
+        Ok(Self {
+            matchers,
+            accepts_makefiles,
+        })
     }
 
     pub fn matches(&self, rel_posix: &str) -> bool {
@@ -93,7 +100,9 @@ impl FileTypeMatcher {
             return true;
         }
         let base = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
+        // A named variant such as Makefile.rs has Makefile syntax, even in a Rust tree.
         self.matchers.iter().any(|m| m.is_match(base))
+            && (self.accepts_makefiles || !is_makefile_name(base))
     }
 }
 

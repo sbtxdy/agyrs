@@ -732,10 +732,37 @@ async fn windows_case_and_trailing_dot_aliases_dedup_and_block_duplicate_creates
     )
     .await;
     assert!(
-        dup_create.is_error,
+        dup_create.is_error
+            && dup_create.text.contains("duplicate create")
+            && dup_create.text.contains("edits[0] fresh.txt")
+            && dup_create.text.contains("edits[1] FRESH.TXT.")
+            && dup_create.text.contains("[effects: none]")
+            && !dup_create.text.contains("cannot mix"),
         "duplicate alias create should fail: {}",
         dup_create.text
     );
     assert!(!dir.path().join("fresh.txt").exists());
+
+    let mixed = run_apply_edits(
+        json!({"edits": [
+            {"path":"sample.txt", "target":"ONE", "replacement":"changed"},
+            {"path":"SAMPLE.TXT.", "create":"other", "overwrite":true}
+        ]}),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        mixed.is_error
+            && mixed.text.contains("cannot mix 'create' with other edits")
+            && mixed.text.contains("edits[0] sample.txt")
+            && mixed.text.contains("edits[1] SAMPLE.TXT.")
+            && mixed.text.contains("[effects: none]")
+            && !mixed.text.contains("duplicate create")
+            && !mixed.text.contains("conflicts with another edit"),
+        "{}",
+        mixed.text
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"ONE\nTWO\n");
     assert_no_temp_residue(dir.path());
 }

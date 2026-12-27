@@ -371,6 +371,63 @@ pub(crate) fn collect_sfc_non_script_noise(
     }
 }
 
+pub(crate) fn literal_indent_ranges(
+    path: &Path,
+    source: &str,
+) -> Option<Vec<std::ops::RangeInclusive<usize>>> {
+    let lang = detect_file_lang(path)?;
+    if source.len() > MAX_AST_ANALYSIS_BYTES {
+        return None;
+    }
+    let tree = parse_tree_for_lang(lang, source)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let mut ranges = Vec::new();
+    walk_tree_preorder(root, |node| {
+        if is_comment_node(node) {
+            return WalkControl::SkipChildren;
+        }
+        let kind = node.kind();
+        let start = node.start_position();
+        let end = node.end_position();
+        if matches!(
+            kind,
+            "block_scalar" | "heredoc_body" | "nowdoc_body" | "heredoc_end"
+        ) {
+            // Block scalars, heredoc end markers, and line-start heredoc bodies
+            // make their starting line's indentation part of literal semantics.
+            // Only skip the start row when the node begins at the opener's EOL
+            // (e.g. Ruby's heredoc_body), never when the body line is indented.
+            let starts_at_opener_eol = start.column > 0
+                && matches!(
+                    source.as_bytes().get(node.start_byte()),
+                    Some(b'\n' | b'\r')
+                );
+            let include_start_line =
+                matches!(kind, "block_scalar" | "heredoc_end") || !starts_at_opener_eol;
+            let first = start.row + if include_start_line { 1 } else { 2 };
+            let last = end.row + usize::from(end.column != 0);
+            if first <= last {
+                ranges.push(first..=last);
+            }
+            return WalkControl::SkipChildren;
+        }
+        if !matches!(classify_string_node(node, lang), StringAction::EmitWhole) {
+            return WalkControl::Continue;
+        }
+        let first = start.row + 2;
+        let last = end.row + 1;
+        if first <= last {
+            ranges.push(first..=last);
+        }
+        WalkControl::SkipChildren
+    });
+    ranges.sort_unstable_by_key(|r| (*r.start(), *r.end()));
+    Some(ranges)
+}
+
 pub(crate) fn extract_noise_spans(path: &Path, source: &str) -> Vec<NoiseSpan> {
     let (clean, bom_bytes) = strip_utf8_bom(source);
     if clean.is_empty() || clean.len() > MAX_AST_ANALYSIS_BYTES {

@@ -4,6 +4,222 @@ import fs from "node:fs";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
+// Include empty directories, dangling links and the separate backing trees.
+function treeSnapshot(dir, sha256File) {
+  return Object.fromEntries(fs.readdirSync(dir, { withFileTypes: true }).map(entry => {
+    const file = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) return [entry.name, fs.readlinkSync(file)];
+    return [entry.name, entry.isDirectory() ? treeSnapshot(file, sha256File) : sha256File(file)];
+  }));
+}
+
+export function checkSyncDestinations({ repoRoot, baseTmp, runSync, sha256File }) {
+  const candidate = path.join(repoRoot, "agyrs.exe");
+  const marketSource = JSON.parse(fs.readFileSync(path.join(repoRoot, "codex/marketplace.json")));
+  const write = (file, contents) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, typeof contents === "string" ? contents : JSON.stringify(contents));
+  };
+  const fixture = () => {
+    const dir = fs.mkdtempSync(path.join(baseTmp, "dest-"));
+    const pluginDir = path.join(dir, "plugin");
+    const codexDir = path.join(dir, "market");
+    const ag = { repoRoot, pluginDir };
+    const both = { ...ag, codexDir, hostTarget: "All", marketOnly: true };
+    const codex = { ...both, hostTarget: "Codex" };
+    const snapshot = () => treeSnapshot(dir, sha256File);
+    const reject = (opts, target, reason, env = {}, expected = snapshot()) => {
+      let failure;
+      try { runSync(opts, env); } catch (err) { failure = err; }
+      assert.deepEqual(snapshot(), expected, "Rejected sync changed " + target + " or its peer");
+      assert.equal(failure?.status, 1, "Expected sync to refuse " + target);
+      // PowerShell wraps paths across lines and inserts a margin.
+      const stderr = stripVTControlCharacters(failure.stderr).replace(/[\s|]/g, "");
+      assert.ok(stderr.toLowerCase().includes(target.replace(/\s/g, "").toLowerCase()), failure.stderr);
+      assert.match(stderr, reason);
+      assert.doesNotMatch(failure.stdout, /: committed/);
+      return failure.stdout;
+    };
+    return { dir, ag, both, codex, pluginDir, codexDir, snapshot, reject };
+  };
+
+  const invalid = /refus|invalid|unexpected|unknown|dedicated|identity|mismatch|unrecogni|missing|conflict|notan?agyrs/i;
+  const linked = /link|junction|reparse/i;
+  const probes = [{ dryRun: true }, { verify: true }];
+  {
+    const { both, ag, pluginDir, reject } = fixture();
+    write(path.join(pluginDir, "assets/keep.svg"), "unrelated bytes");
+    write(path.join(pluginDir, "LICENSE"), "unrelated license");
+    reject(both, pluginDir, invalid);
+    for (const mode of probes) reject({ ...ag, ...mode }, pluginDir, invalid);
+  }
+  {
+    const { ag, codex, both, pluginDir, codexDir, reject } = fixture();
+    const absent = /notinstalled|missing|notfound|doesnotexist/i;
+    reject({ ...ag, verify: true }, pluginDir, absent);
+    fs.mkdirSync(codexDir);
+    reject({ ...codex, verify: true }, codexDir, absent);
+    write(path.join(codexDir, ".agents/plugins/marketplace.json"), marketSource);
+    write(path.join(codexDir, "plugins/agyrs/.codex-plugin/plugin.json"), { name: "agyrs", version: "1.0.0" });
+    reject({ ...both, verify: true }, pluginDir, absent);
+  }
+  {
+    const { dir, both, pluginDir, codexDir, reject } = fixture();
+    const real = path.join(dir, "real");
+    fs.mkdirSync(real);
+    fs.symlinkSync(real, pluginDir, "junction");
+    both.pluginDir = path.join(pluginDir, "fresh/ag");
+    both.codexDir = path.join(real, "fresh/ag/market");
+    reject(both, real, /conflict/i);
+    both.codexDir = path.join(real, "fresh", path.basename(codexDir));
+    assert.match(runSync(both), /Codex marketplace: committed/);
+    assert.equal(sha256File(path.join(both.pluginDir, "bin/agyrs.exe")), sha256File(candidate));
+    assert.equal(sha256File(path.join(both.codexDir, "plugins/agyrs/bin/agyrs.exe")), sha256File(candidate));
+  }
+  {
+    const { ag, pluginDir, reject } = fixture();
+    const manifest = path.join(pluginDir, "plugin.json");
+    fs.mkdirSync(path.join(pluginDir, "bin"), { recursive: true });
+    fs.copyFileSync(candidate, path.join(pluginDir, "bin/agyrs.exe"));
+    for (const contents of ['{"bad":', { name: "another" }, { name: ["agyrs"] }]) {
+      write(manifest, contents);
+      reject(ag, pluginDir, invalid);
+    }
+  }
+  {
+    const { ag, pluginDir, reject } = fixture();
+    fs.mkdirSync(path.join(pluginDir, "bin"), { recursive: true });
+    fs.copyFileSync(candidate, path.join(pluginDir, "bin/agyrs.exe.old.123"));
+    reject(ag, pluginDir, invalid);
+    write(path.join(pluginDir, "mcp_config.json"), { mcpServers: { other: { command: "other.exe" } } });
+    reject(ag, pluginDir, invalid);
+  }
+  {
+    const { ag, pluginDir } = fixture();
+    fs.mkdirSync(path.join(pluginDir, "bin"), { recursive: true });
+    fs.copyFileSync(candidate, path.join(pluginDir, "bin/agyrs-shell.exe"));
+    assert.match(runSync(ag), /Antigravity local: committed/);
+    assert.equal(sha256File(path.join(pluginDir, "bin/agyrs.exe")), sha256File(candidate));
+  }
+  {
+    const { ag, both, codex, codexDir, reject } = fixture();
+    const market = path.join(codexDir, ".agents/plugins/marketplace.json");
+    const manifest = path.join(codexDir, "plugins/agyrs/.codex-plugin/plugin.json");
+    write(path.join(codexDir, "keep.txt"), "not a marketplace");
+    reject(codex, codexDir, invalid);
+    write(market, { ...marketSource, name: "another" });
+    reject(both, codexDir, invalid);
+    const wrongSource = structuredClone(marketSource);
+    wrongSource.plugins[0].source.path = "./plugins/other";
+    write(market, wrongSource);
+    reject(both, codexDir, invalid);
+    write(market, marketSource);
+    reject({ ...ag, pluginDir: codexDir }, codexDir, invalid);
+    write(manifest, { name: "other", version: "1.0.0" });
+    reject(both, codexDir, invalid);
+    for (const mode of probes) reject({ ...codex, ...mode }, codexDir, invalid);
+    for (const version of ["", "1.0.00", "1.0.1-.."]) {
+      write(manifest, { name: "agyrs", version });
+      reject(both, codexDir, invalid);
+    }
+  }
+  {
+    const { both, codexDir, reject } = fixture();
+    write(path.join(codexDir, ".agents/plugins/marketplace.json"), marketSource);
+    write(path.join(codexDir, "plugins/agyrs"), "not a plugin directory");
+    reject(both, codexDir, invalid);
+  }
+  for (const host of ["Antigravity", "Codex"]) {
+    const { dir, ag, codex, pluginDir, codexDir, reject } = fixture();
+    const outside = path.join(dir, "external");
+    const root = host === "Codex" ? codexDir : pluginDir;
+    if (host === "Codex") write(path.join(outside, ".agents/plugins/marketplace.json"), marketSource);
+    else write(path.join(outside, "plugin.json"), { name: "agyrs" });
+    fs.symlinkSync(outside, root, "junction");
+    const opts = host === "Codex" ? codex : ag;
+    for (const mode of [{}, ...probes]) reject({ ...opts, ...mode }, root, linked);
+  }
+  {
+    const { dir, both, codexDir, reject } = fixture();
+    const outside = path.join(dir, "external");
+    write(path.join(outside, "logo.svg"), "must survive");
+    write(path.join(codexDir, ".agents/plugins/marketplace.json"), marketSource);
+    write(path.join(codexDir, "plugins/agyrs/.codex-plugin/plugin.json"), { name: "agyrs", version: "1.0.0" });
+    fs.symlinkSync(outside, path.join(codexDir, "plugins/agyrs/assets"), "junction");
+    reject(both, codexDir, linked);
+  }
+  {
+    const { dir, ag, pluginDir, reject } = fixture();
+    const outside = path.join(dir, "external");
+    const manifest = path.join(pluginDir, "plugin.json");
+    write(path.join(outside, "plugin.json"), { name: "agyrs" });
+    fs.mkdirSync(pluginDir);
+    try {
+      fs.symlinkSync(path.join(outside, "plugin.json"), manifest, "file");
+    } catch (err) {
+      if (err.code !== "EPERM") throw err;
+      // Windows without Developer Mode still supports a reparse point at this leaf.
+      fs.symlinkSync(outside, manifest, "junction");
+    }
+    reject(ag, pluginDir, linked);
+  }
+
+  // Interpose between initial preflight and the first local write. Identical empty
+  // targets have the same content fingerprint, but different directory identities.
+  const transaction = path.join(repoRoot, "scripts/sync-transaction.ps1");
+  const original = fs.readFileSync(transaction);
+  try {
+    fs.appendFileSync(transaction, `
+      $script:S11Sync = (Get-Command Invoke-SyncPlan -CommandType Function).ScriptBlock
+      function Invoke-SyncPlan {
+        param($Plan, [scriptblock]$Validate, [scriptblock]$AfterCommit)
+        if ($env:S11_LEFT) {
+          [IO.Directory]::Move($env:S11_LEFT, "$env:S11_LEFT.saved")
+          [IO.Directory]::Move($env:S11_RIGHT, $env:S11_LEFT)
+          [IO.Directory]::Move("$env:S11_LEFT.saved", $env:S11_RIGHT)
+          Write-Host 'S11 exchanged destinations'
+        }
+        & $script:S11Sync @PSBoundParameters
+      }
+    `);
+    for (const redirected of [false, true]) {
+      const { dir, ag, pluginDir, snapshot, reject } = fixture();
+      const other = path.join(dir, "other");
+      if (redirected) {
+        for (const link of [pluginDir, other]) {
+          fs.mkdirSync(link + ".real");
+          fs.symlinkSync(link + ".real", link, "junction");
+        }
+        ag.pluginDir = path.join(pluginDir, "new plugin");
+      } else {
+        fs.mkdirSync(pluginDir);
+        fs.mkdirSync(other);
+      }
+      const expected = snapshot();
+      [expected.plugin, expected.other] = [expected.other, expected.plugin];
+      const output = reject(ag, pluginDir, /changed|replaced|moved|redirect/i,
+        { S11_LEFT: pluginDir, S11_RIGHT: other }, expected);
+      assert.match(output, /S11 exchanged destinations/);
+      if (redirected) {
+        assert.match(runSync(ag, { S11_LEFT: "" }), /Antigravity local: committed/);
+        assert.equal(sha256File(path.join(other + ".real/new plugin/bin/agyrs.exe")), sha256File(candidate));
+      }
+    }
+    {
+      const { dir, ag, pluginDir, reject } = fixture();
+      const bin = path.join(pluginDir, "bin");
+      const other = path.join(dir, "empty");
+      write(path.join(pluginDir, "plugin.json"), { name: "agyrs" });
+      fs.mkdirSync(bin);
+      fs.mkdirSync(other);
+      assert.match(reject(ag, bin, /changed|replaced/i,
+        { S11_LEFT: bin, S11_RIGHT: other }), /S11 exchanged destinations/);
+    }
+  } finally {
+    fs.writeFileSync(transaction, original);
+  }
+}
+
 // Interpose only in the disposable release copy. The engine, staging, file
 // publication, verification and recovery paths all run in the real script.
 const interceptPublication = `
@@ -11,6 +227,9 @@ const interceptPublication = `
   function Invoke-SyncPlan {
     param($Plan, [scriptblock]$Validate, [scriptblock]$AfterCommit)
     $script:S11Mcp = $null
+    if ($env:S11_EDIT_RULE) {
+      [IO.File]::WriteAllText((Join-Path $Plan.Root 'rules/AGENTS.md'), $env:S11_EDIT_RULE)
+    }
     try { & $script:S11Invoke @PSBoundParameters }
     finally {
       if ($script:S11Mcp) {
@@ -73,7 +292,7 @@ export function checkSyncRecovery({ repoRoot, baseTmp, runSync, isolatedEnv, sha
   const session = {
     CODEX_HOME: path.join(baseTmp, "recover CLI"),
     S11_FAIL_PATH: "", S11_EDIT_MCP: "", S11_FAIL_CODEX_ADD: "", S11_TAMPER_BACKUP: "",
-    S11_HOLD_NEW_ENGINE: "", S11_HOLD_OLD_ENGINE: "",
+    S11_HOLD_NEW_ENGINE: "", S11_HOLD_OLD_ENGINE: "", S11_EDIT_RULE: "",
   };
   const ag = { repoRoot, pluginDir };
   const both = { ...ag, codexDir, hostTarget: "All" };
@@ -118,6 +337,23 @@ export function checkSyncRecovery({ repoRoot, baseTmp, runSync, isolatedEnv, sha
   // A first install must be able to undo bin/ even if a live session pins its image.
   try {
     fs.appendFileSync(transaction, interceptPublication);
+    // An edit made before the manifest snapshot is harmless only when rules are skipped.
+    const skipped = { ...ag, pluginDir: path.join(baseTmp, "skip rules") };
+    const skippedRule = path.join(skipped.pluginDir, "rules/AGENTS.md");
+    const baseline = path.join(skipped.pluginDir, ".rules-sha256");
+    runSync(skipped, session);
+    const defaultHash = sha256File(baseline);
+    runSync({ ...skipped, skipRules: true }, { ...session, S11_EDIT_RULE: "user copy" });
+    assert.equal(fs.readFileSync(skippedRule, "utf8"), "user copy");
+    assert.equal(sha256File(baseline), defaultHash);
+    const record = JSON.parse(fs.readFileSync(path.join(skipped.pluginDir, ".install-manifest.json")));
+    assert.equal(record.rules_customized, true);
+    assert.equal(record.rules_skipped, true);
+    assert.equal(record.managed_files["rules/AGENTS.md"], sha256File(skippedRule));
+    assert.match(fail({ ...skipped, forceRules: true }, { S11_EDIT_RULE: "newer copy" }), /changed during sync/);
+    assert.equal(fs.readFileSync(skippedRule, "utf8"), "newer copy");
+    assert.equal(sha256File(baseline), defaultHash);
+
     const fresh = fail(ag, { S11_FAIL_PATH: manifest, S11_HOLD_NEW_ENGINE: "1" });
     assert.match(fresh, /S11 MCP holding published image/);
     assert.match(fresh, /S11 interrupted publication/);

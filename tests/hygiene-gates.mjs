@@ -267,7 +267,7 @@ test("plugin sync checks Rust summaries, isolates host settings and restores its
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dir, "scripts"));
   fs.mkdirSync(path.join(dir, "plugin"));
-  for (const file of ["Cargo.toml", "plugin/plugin.json", "plugin/mcp_config.template.json", "scripts/sync-plugin.ps1", "scripts/sync-transaction.ps1", "scripts/build-snapshot.ps1", "scripts/test-guards.ps1"]) {
+  for (const file of ["Cargo.toml", "plugin/plugin.json", "plugin/mcp_config.template.json", "scripts/sync-plugin.ps1", "scripts/sync-transaction.ps1", "scripts/sync-destination.ps1", "scripts/build-snapshot.ps1", "scripts/test-guards.ps1"]) {
     fs.copyFileSync(path.join(REPO_ROOT, file), path.join(dir, file));
   }
   const run = spawnSync("pwsh", ["-NoProfile", "-Command", `

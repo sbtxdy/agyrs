@@ -295,7 +295,7 @@ fn build_regex_not_found_error(
         }
     };
     let nearby = nearby_range.map_or_else(String::new, |(s, e)| {
-        format_nearby_lines(ctx.normalized_content, Some(s), Some(e), "")
+        format_nearby_lines(ctx.normalized_content, Some(s), Some(e), None)
     });
 
     format!(
