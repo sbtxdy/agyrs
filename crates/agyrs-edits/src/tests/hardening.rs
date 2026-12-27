@@ -578,6 +578,61 @@ async fn long_filename_edit_and_delete_avoid_enametoolong() {
 }
 
 #[tokio::test]
+async fn isolated_cr_next_to_a_spliced_lf_survives_normalization_and_revision() {
+    use crate::plan::hunk_plan::plan_hunks_for_content;
+    use crate::plan::planner::HunkSource;
+    use crate::types::EditHunk;
+    use agyrs_core::encoding::normalize_crlf_cow;
+    use agyrs_core::rev::content_rev;
+
+    let dir = TestDir::new("isolated-cr");
+    let file = dir.path().join("edge.txt");
+    for (raw, replacement, expected_raw) in [
+        ("a\rX\nb", "", "a\r\r\nb"),
+        ("a\rX\nb", "\nY", "a\r\r\nY\nb"),
+        ("a\rX\r\nb", "", "a\r\r\nb"),
+        ("a\rX\r\nb", "\nY", "a\r\r\nY\r\nb"),
+        ("u\r\na\rX\nb\r\nz\n", "", "u\r\na\r\r\nb\r\nz\n"),
+        ("X\nb", "\r", "\r\r\nb"),
+        ("a\rX", "\n", "a\r\r\n"),
+        ("aX\nb", "\r\n", "a\n\nb"),
+        ("aX\nb", "\r\r\n", "a\r\r\n\nb"),
+    ] {
+        fs::write(&file, raw).expect("write fixture");
+        let original = normalize_crlf_cow(raw);
+        let planned = plan_hunks_for_content(
+            &HunkSource::new(&file, &original, None),
+            &[EditHunk {
+                target: "X".into(),
+                replacement: replacement.into(),
+                ..Default::default()
+            }],
+            "edge.txt",
+            None,
+            false,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(planned.errors.is_empty(), "{:?}", planned.errors);
+        let result = run_apply_edits(
+            json!({"edits": [{"path": "edge.txt", "target": "X", "replacement": replacement}]}),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.text);
+        let disk = fs::read_to_string(&file).expect("read after edit");
+        let reread = normalize_crlf_cow(&disk);
+        assert_eq!(disk, expected_raw, "{raw:?}, X -> {replacement:?}");
+        assert_eq!(reread, planned.new_normalized);
+        assert_eq!(
+            result.structured_content.unwrap()["revisions"]["edge.txt"],
+            content_rev(&reread)
+        );
+    }
+}
+
+#[tokio::test]
 async fn mixed_eol_context_hunk_preserves_untouched_line_endings_and_bomless_utf16_roundtrips() {
     let dir = TestDir::new("wave2-mixed-eol-utf16");
 

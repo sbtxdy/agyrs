@@ -203,6 +203,9 @@ fn build_raw_text_spans(
         let local_eol = eol.local_eol_for_lines(start_line, end_line);
         let rendered_replacement = if local_eol == "\r\n" && narrowed.replacement.contains('\n') {
             narrowed.replacement.replace('\n', "\r\n")
+        } else if narrowed.replacement.contains('\r') {
+            // In an already normalized payload, every remaining CR is literal data.
+            narrowed.replacement.replace("\r\n", "\r\r\n")
         } else {
             narrowed.replacement.to_string()
         };
@@ -352,6 +355,8 @@ fn verify_roundtrip(
 }
 
 /// Splices planned text spans directly into raw file bytes, preserving untouched EOLs and encoding.
+/// Both offsets and replacement text are in the planner's once-normalized coordinates.
+/// A remaining CR is data, even when an edit places it immediately before an LF.
 pub(crate) fn apply_spans_lossless_bytes(
     raw_bytes: &[u8],
     raw_content: &str,
@@ -375,10 +380,26 @@ pub(crate) fn apply_spans_lossless_bytes(
 
     let mut expected_final_text = String::with_capacity(raw_content.len());
     let mut raw_cursor = 0usize;
-    for span in &raw_spans {
+    let mut spans = raw_spans.iter_mut().peekable();
+    while let Some(span) = spans.next() {
         expected_final_text.push_str(&raw_content[raw_cursor..span.raw_start]);
+        // Where a literal CR meets a bare LF, encode the LF as CRLF inside the edit.
+        // This preserves the literal CR through the next CRLF normalization pass.
+        if expected_final_text.ends_with('\r') && span.rendered_replacement.starts_with('\n') {
+            span.rendered_replacement.insert(0, '\r');
+        }
         expected_final_text.push_str(&span.rendered_replacement);
         raw_cursor = span.raw_end;
+        // Only inspect untouched text. An adjacent edit may remove or replace the LF.
+        let next_start = spans
+            .peek()
+            .map_or(raw_content.len(), |next| next.raw_start);
+        if expected_final_text.ends_with('\r')
+            && raw_content[raw_cursor..next_start].starts_with('\n')
+        {
+            span.rendered_replacement.push('\r');
+            expected_final_text.push('\r');
+        }
     }
     expected_final_text.push_str(&raw_content[raw_cursor..]);
 
@@ -428,6 +449,40 @@ mod tests {
             String::from_utf8(out).expect("utf8"),
             "line1\r\nline2\nnew_val\r\nline4\nline5\r\n"
         );
+    }
+
+    #[test]
+    fn adjacent_spans_use_only_the_final_neighbors_of_a_literal_cr() {
+        let raw = "a\rX\nb";
+        let encoding = DetectedEncoding::Utf16Be;
+        let encode = |text| encode_text_buffer_strict(text, encoding, true, "edge.txt").unwrap();
+        for (replacement, expected) in [("", "a\rb"), ("\nY", "a\r\r\nYb")] {
+            let spans = [
+                MatchSpan {
+                    start: 2,
+                    end: 3,
+                    replacement: String::new(),
+                    hunk_index: 0,
+                },
+                MatchSpan {
+                    start: 3,
+                    end: 4,
+                    replacement: replacement.into(),
+                    hunk_index: 1,
+                },
+            ];
+            let edited = apply_spans_lossless_bytes(
+                &encode(raw),
+                raw,
+                raw,
+                &spans,
+                encoding,
+                true,
+                "edge.txt",
+            )
+            .unwrap();
+            assert_eq!(edited, encode(expected));
+        }
     }
 
     #[test]
