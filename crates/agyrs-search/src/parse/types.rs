@@ -5,6 +5,7 @@ use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio_util::sync::CancellationToken;
 
@@ -407,7 +408,7 @@ pub struct DefinitionPreview {
 #[derive(Debug, Clone)]
 pub struct SearchLine {
     pub line_number: usize,
-    pub text: String,
+    pub text: Arc<str>,
     pub is_match: bool,
     /// UTF-8 byte start offset in `text` (when `is_match` is true).
     pub match_start: Option<usize>,
@@ -420,7 +421,7 @@ pub struct SearchLine {
 }
 
 impl SearchLine {
-    pub(crate) fn context(line_number: usize, text: String) -> Self {
+    pub(crate) fn context(line_number: usize, text: Arc<str>) -> Self {
         Self {
             line_number,
             text,
@@ -435,7 +436,7 @@ impl SearchLine {
 
     pub(crate) fn matched(
         line_number: usize,
-        text: String,
+        text: Arc<str>,
         match_span: Option<(usize, usize)>,
         extra_match_spans: Vec<(usize, usize)>,
     ) -> Self {

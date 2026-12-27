@@ -328,6 +328,70 @@ export function ok(): number {
 }
 
 #[test]
+fn powershell_here_string_interpolations_at_line_start() {
+    use NoiseKind::{Comment, StringLiteral as Literal};
+
+    let script = r#"$text = @"
+前缀
+$Plan
+"$Plan"
+$($Plan.Format('inner') <# note #>) text
+`$Plan
+"`$Plan"
+``$Plan
+item ${Plan}
+"@
+$raw = @'
+$Plan
+'@
+# end
+"#;
+    let path = Path::new("sample.ps1");
+    for source in [
+        script.to_owned(),
+        format!("\u{feff}{}", script.replace('\n', "\r\n")),
+    ] {
+        let lines: Vec<_> = source.lines().collect();
+        let spans = TreeSitterAstAnalyzer.extract_noise_spans(path, &source);
+        let actual = spans
+            .iter()
+            .map(|s| (s.line, s.kind, &lines[s.line - 1][s.start_byte..s.end_byte]))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            [
+                (1, Literal, "@\""),
+                (2, Literal, "前缀"),
+                (4, Literal, "\""),
+                (4, Literal, "\""),
+                (5, Literal, "'inner'"),
+                (5, Comment, "<# note #>"),
+                (5, Literal, " text"),
+                (6, Literal, "`$Plan"),
+                (7, Literal, "\"`$Plan\""),
+                (8, Literal, "``"),
+                (9, Literal, "item "),
+                (10, Literal, "\"@"),
+                (11, Literal, "@'"),
+                (12, Literal, "$Plan"),
+                (13, Literal, "'@"),
+                (14, Comment, "# end"),
+            ]
+        );
+        let bundle = TreeSitterAstAnalyzer.analyze_bundle(
+            path,
+            &source,
+            AstBundleRequest {
+                symbols: true,
+                noise_spans: true,
+                imports: true,
+            },
+        );
+        assert_eq!(bundle.noise_spans, spans);
+    }
+}
+
+#[test]
 fn extract_noise_spans_handles_comments_strings_templates_and_crlf() {
     let analyzer = TreeSitterAstAnalyzer;
 

@@ -56,6 +56,7 @@ pub(crate) fn analyze_bundle(
                         collect_noise_spans_from_root(
                             root,
                             block.lang,
+                            block.content,
                             bom_bytes + block.byte_offset,
                             idx,
                             &mut raw_noise,
@@ -129,7 +130,7 @@ pub(crate) fn analyze_bundle(
     let noise_spans = if want_noise {
         let line_index = build_line_index(source);
         let mut raw = Vec::new();
-        collect_noise_spans_from_root(root, lang, bom_bytes, &line_index, &mut raw);
+        collect_noise_spans_from_root(root, lang, clean, bom_bytes, &line_index, &mut raw);
         finalize_noise_spans(raw)
     } else {
         Vec::new()

@@ -103,7 +103,7 @@ fn slice_char_range(text: &str, start_char: usize, end_char: usize) -> &str {
 }
 
 pub fn format_line_snippet(line: &SearchLine, max_chars: usize) -> String {
-    let text = line.text.as_str();
+    let text = line.text.as_ref();
     let char_len = text.chars().count();
     if char_len <= max_chars {
         return text.to_string();

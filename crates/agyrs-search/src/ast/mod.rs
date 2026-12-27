@@ -4,10 +4,10 @@ pub mod ast_filter;
 pub mod enclosing;
 
 use crate::decode::{decode_bytes_for_search, read_after_stat};
-use crate::parse::types::DIR_SEARCH_MAX_FILE_BYTES;
+use crate::parse::types::{DIR_SEARCH_MAX_FILE_BYTES, SearchQuery};
 use agyrs_core::encoding::{RequestedEncoding, normalize_crlf_cow};
 use agyrs_core::workspace::{FileChangeStamp, FileFingerprint, RepoHandle, WorkspaceEngine};
-use agyrs_core::{AstAnalyzer, AstBundleRequest, NoiseSpan};
+use agyrs_core::{AstAnalyzer, AstBundleRequest, NoiseKind, NoiseSpan};
 use enclosing::{
     IndexedOutlineSymbol, extract_indexed_symbols_from_source, flatten_outline_symbols,
 };
@@ -16,21 +16,47 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-/// Returns the sorted slice of noise spans belonging to 1-based `line_num` in O(log S) time.
-#[inline]
-pub(crate) fn line_noise_slice(spans: &[NoiseSpan], line_num: usize) -> &[NoiseSpan] {
-    if spans.is_empty() {
-        return &[];
+/// Coalesce excluded spans once per matched line. Multiline statistics can
+/// carry many separate hits on the same line, in source order.
+#[derive(Default)]
+struct LineNoise {
+    line: Option<usize>,
+    ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl LineNoise {
+    fn select(&mut self, spans: &[NoiseSpan], line: usize, query: &SearchQuery) {
+        if self.line == Some(line) {
+            return;
+        }
+        self.line = Some(line);
+        self.ranges.clear();
+        let first = spans.partition_point(|s| s.line < line);
+        for span in spans[first..].iter().take_while(|s| s.line == line) {
+            let excluded = match span.kind {
+                NoiseKind::Comment => query.exclude_comments,
+                NoiseKind::StringLiteral => query.exclude_strings,
+            };
+            if !excluded || span.start_byte >= span.end_byte {
+                continue;
+            }
+            if let Some(last) = self.ranges.last_mut()
+                && span.start_byte <= last.end
+            {
+                last.end = last.end.max(span.end_byte);
+            } else {
+                self.ranges.push(span.start_byte..span.end_byte);
+            }
+        }
     }
-    let start = spans.partition_point(|s| s.line < line_num);
-    if start >= spans.len() || spans[start].line != line_num {
-        return &[];
+
+    fn covers(&self, start: usize, end: usize) -> bool {
+        // A zero-width hit exactly at a range's end is outside it.
+        let i = self.ranges.partition_point(|r| r.end <= start);
+        self.ranges
+            .get(i)
+            .is_some_and(|r| r.start <= start && end <= r.end)
     }
-    let mut end = start + 1;
-    while end < spans.len() && spans[end].line == line_num {
-        end += 1;
-    }
-    &spans[start..end]
 }
 
 fn filter_non_empty_noise(spans: Vec<NoiseSpan>) -> Vec<NoiseSpan> {

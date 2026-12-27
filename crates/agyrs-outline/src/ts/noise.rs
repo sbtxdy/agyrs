@@ -160,37 +160,106 @@ fn push_byte_range_as_line_spans(
     }
 }
 
+// tree-sitter-powershell 0.26.6 consumes the first character after a newline
+// (or after a leading quote) in the here-string text token. Keep the lexer
+// away from '$' and '`' by padding just those lines in a private parse.
+// Record synthetic byte offsets so even nested strings retain file positions.
+fn padded_here_string(text: &str) -> Option<(tree_sitter::Tree, Vec<usize>)> {
+    let mut padded = String::new();
+    let mut padding = Vec::new();
+    let mut from = 0;
+    // The opener token consumes the first newline.
+    for (newline, _) in text.match_indices('\n').skip(1) {
+        let at = newline + 1;
+        let tail = &text[at..];
+        let after_quote = tail.strip_prefix('"').unwrap_or(tail);
+        if after_quote.starts_with(['$', '`']) {
+            padded.push_str(&text[from..at]);
+            padding.push(padded.len());
+            padded.push(' ');
+            from = at;
+        }
+    }
+    if padding.is_empty() {
+        return None;
+    }
+    padded.push_str(&text[from..]);
+    let tree = parse_tree_for_lang(FileLang::PowerShell, &padded)?;
+    (!tree.root_node().has_error()).then_some((tree, padding))
+}
+
+fn visit_noise(
+    node: Node<'_>,
+    lang: FileLang,
+    emit: &mut impl FnMut(usize, usize, NoiseKind),
+) -> WalkControl {
+    if is_comment_node(node) {
+        emit(node.start_byte(), node.end_byte(), NoiseKind::Comment);
+        return WalkControl::SkipChildren;
+    }
+    // PowerShell wraps expandable strings in string_literal. Only the gaps
+    // between expressions are literal. Walk $() for nested strings and comments.
+    if lang == FileLang::PowerShell
+        && node.kind() == "string_literal"
+        && let Some(parts) = node.named_child(0)
+        && matches!(
+            parts.kind(),
+            "expandable_string_literal" | "expandable_here_string_literal"
+        )
+    {
+        let mut start = node.start_byte();
+        let mut cursor = parts.walk();
+        for part in parts.named_children(&mut cursor) {
+            if matches!(part.kind(), "variable" | "sub_expression") {
+                emit(start, part.start_byte(), NoiseKind::StringLiteral);
+                start = part.end_byte();
+            }
+        }
+        emit(start, node.end_byte(), NoiseKind::StringLiteral);
+        return WalkControl::Continue;
+    }
+    match classify_string_node(node, lang) {
+        StringAction::EmitWhole => {
+            emit(node.start_byte(), node.end_byte(), NoiseKind::StringLiteral);
+            WalkControl::SkipChildren
+        }
+        StringAction::Descend | StringAction::NotString => WalkControl::Continue,
+    }
+}
+
 pub(crate) fn collect_noise_spans_from_root(
     root: Node<'_>,
     lang: FileLang,
+    source: &str,
     base_byte_offset: usize,
     line_index: &[LineByteSpan],
     out: &mut Vec<NoiseSpan>,
 ) {
+    let mut emit = |start, end, kind| {
+        push_byte_range_as_line_spans(
+            base_byte_offset + start,
+            base_byte_offset + end,
+            kind,
+            line_index,
+            out,
+        );
+    };
     walk_tree_preorder(root, |node| {
-        if is_comment_node(node) {
-            push_byte_range_as_line_spans(
-                base_byte_offset + node.start_byte(),
-                base_byte_offset + node.end_byte(),
-                NoiseKind::Comment,
-                line_index,
-                out,
-            );
+        if lang == FileLang::PowerShell
+            && node.kind() == "string_literal"
+            && node
+                .named_child(0)
+                .is_some_and(|part| part.kind() == "expandable_here_string_literal")
+            && let Some((tree, padding)) = padded_here_string(&source[node.byte_range()])
+        {
+            let original = |pos| node.start_byte() + pos - padding.partition_point(|&p| p < pos);
+            let mut mapped = |start, end, kind| emit(original(start), original(end), kind);
+            walk_tree_preorder(tree.root_node(), |part| {
+                visit_noise(part, lang, &mut mapped)
+            });
             return WalkControl::SkipChildren;
         }
-        match classify_string_node(node, lang) {
-            StringAction::EmitWhole => {
-                push_byte_range_as_line_spans(
-                    base_byte_offset + node.start_byte(),
-                    base_byte_offset + node.end_byte(),
-                    NoiseKind::StringLiteral,
-                    line_index,
-                    out,
-                );
-                WalkControl::SkipChildren
-            }
-            StringAction::Descend | StringAction::NotString => WalkControl::Continue,
-        }
+        visit_noise(node, lang, &mut emit)
     });
 }
 
@@ -447,6 +516,7 @@ pub(crate) fn extract_noise_spans(path: &Path, source: &str) -> Vec<NoiseSpan> {
                 collect_noise_spans_from_root(
                     tree.root_node(),
                     block.lang,
+                    block.content,
                     bom_bytes + block.byte_offset,
                     &line_index,
                     &mut spans,
@@ -455,7 +525,14 @@ pub(crate) fn extract_noise_spans(path: &Path, source: &str) -> Vec<NoiseSpan> {
         }
         collect_sfc_non_script_noise(clean, &sections, bom_bytes, &line_index, &mut spans);
     } else if let Some(tree) = parse_tree_for_lang(lang, clean) {
-        collect_noise_spans_from_root(tree.root_node(), lang, bom_bytes, &line_index, &mut spans);
+        collect_noise_spans_from_root(
+            tree.root_node(),
+            lang,
+            clean,
+            bom_bytes,
+            &line_index,
+            &mut spans,
+        );
     }
 
     finalize_noise_spans(spans)

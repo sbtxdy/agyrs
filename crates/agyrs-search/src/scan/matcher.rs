@@ -8,6 +8,7 @@ use grep_matcher::{LineTerminator, Matcher};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 const SINK_CANCEL_CHECK_HITS: usize = 256;
@@ -188,7 +189,7 @@ impl Sink for LineCollectSink<'_> {
         }
         let line_number = mat.line_number().unwrap_or(0) as usize;
         let clean = strip_line_ending(mat.bytes());
-        let text = String::from_utf8_lossy(clean).into_owned();
+        let text: Arc<str> = String::from_utf8_lossy(clean).into();
         let match_span = if let Some(ws_re) = self.word_scan_regex {
             ws_re.spans(&text).next()
         } else {
@@ -221,7 +222,7 @@ impl Sink for LineCollectSink<'_> {
         }
         let line_number = ctx.line_number().unwrap_or(0) as usize;
         let clean = strip_line_ending(ctx.bytes());
-        let text = String::from_utf8_lossy(clean).into_owned();
+        let text = String::from_utf8_lossy(clean).into();
         self.lines.push(SearchLine::context(line_number, text));
         Ok(true)
     }
@@ -302,7 +303,7 @@ pub fn scan_multiline_content(
 ) -> MultilineScanOutcome {
     let bytes = content.as_bytes();
     let summary = params.output_mode.is_summary_like();
-    let mut summary_lines = Vec::new();
+    let mut summary_lines: Vec<SearchLine> = Vec::new();
     let mut match_count = 0;
     let mut matched_spans: Vec<MatchedLineSpans> = Vec::new();
     let mut file_truncated = false;
@@ -387,12 +388,13 @@ pub fn scan_multiline_content(
             line_ends.next();
         }
         if let Some((ln, text, span)) = chosen {
-            summary_lines.push(SearchLine::matched(
-                ln,
-                text.to_string(),
-                Some(span),
-                Vec::new(),
-            ));
+            // Spans arrive in source order. Keep per-hit offsets for AST filtering,
+            // but copy even a very long line only once.
+            let text = summary_lines
+                .last()
+                .filter(|last| last.line_number == ln)
+                .map_or_else(|| Arc::from(text), |last| Arc::clone(&last.text));
+            summary_lines.push(SearchLine::matched(ln, text, Some(span), Vec::new()));
         }
     }
 
@@ -435,7 +437,7 @@ pub fn scan_multiline_content(
                         ln,
                         SearchLine::matched(
                             ln,
-                            line_str.to_string(),
+                            line_str.into(),
                             Some((first_start, first_end)),
                             extra_match_spans,
                         ),
@@ -444,7 +446,7 @@ pub fn scan_multiline_content(
             } else {
                 line_map
                     .entry(ln)
-                    .or_insert_with(|| SearchLine::context(ln, line_str.to_string()));
+                    .or_insert_with(|| SearchLine::context(ln, line_str.into()));
             }
         }
     }
@@ -463,6 +465,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn multiline_statistics_share_one_text_buffer_per_matched_line() {
+        let item = r#"{"key":"01234567890123456789012345678901"}"#;
+        let first = format!("[{}]", vec![item; 256].join(","));
+        let content = format!("{first}\r\n{item}\n");
+        let regex = SpanRegex::Plain(regex::Regex::new("key").unwrap());
+        for output_mode in [OutputMode::Count, OutputMode::Summary, OutputMode::Totals] {
+            let result = scan_multiline_content(
+                &content,
+                &regex,
+                MultilineScanParams {
+                    output_mode,
+                    collect_lines: true,
+                    limit: 1,
+                    context_lines: 0,
+                    cancel: None,
+                },
+            );
+            assert_eq!(result.count, 257);
+            assert_eq!(result.lines.len(), result.count);
+            assert!(!result.file_truncated);
+            let mut buffers = std::collections::HashSet::new();
+            for (index, line) in result.lines.iter().enumerate() {
+                let (number, text, start) = if index < 256 {
+                    (1, first.as_str(), 3 + index * (item.len() + 1))
+                } else {
+                    (2, item, 2)
+                };
+                assert_eq!(line.line_number, number);
+                assert_eq!(&*line.text, text);
+                assert_eq!(
+                    (line.match_start, line.match_end),
+                    (Some(start), Some(start + 3))
+                );
+                buffers.insert(line.text.as_ptr());
+            }
+            assert_eq!(buffers.len(), 2, "{output_mode:?} duplicated line text");
+        }
+    }
+
+    #[test]
     fn multiline_summary_selects_text_per_match_and_content_groups_by_line() {
         let content = "前\r\n甲乙甲甲\r\n后\r\n";
         let regex = SpanRegex::Plain(regex::Regex::new(r"\r\n甲|甲").expect("valid regex"));
@@ -477,7 +519,7 @@ mod tests {
         assert_eq!(summary.count, 3);
         assert_eq!(summary.lines.len(), 3);
         for (line, start) in summary.lines.iter().zip([0, 6, 9]) {
-            assert_eq!((line.line_number, line.text.as_str()), (2, "甲乙甲甲"));
+            assert_eq!((line.line_number, line.text.as_ref()), (2, "甲乙甲甲"));
             assert_eq!(line.match_start, Some(start));
             assert_eq!(line.match_end, Some(start + 3));
         }

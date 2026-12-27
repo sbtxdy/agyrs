@@ -221,6 +221,50 @@ async fn enclosing_role_def_and_ref_filter_with_orphan_context_cleanup() {
 }
 
 #[tokio::test]
+async fn powershell_exclude_strings_keeps_interpolated_code_only() {
+    let ws = TempWorkspace::new("ps-interpolation");
+    ws.write_file(
+        "sync.ps1",
+        r#"$stage = "$Path.new.$($Plan.Id)"
+$name = "前缀 $Plan"
+$root = "${Plan}/child"
+$escaped = "`$Plan"
+$single = '$($Plan.Id)'
+$literal = "Plan $other Plan"
+$nested = "$($other.Format('Plan'))"
+$here = @"
+item $($Plan.Id) / $other
+text `$Plan
+"@
+$raw = @'
+item $Plan
+'@
+$note = "$($other <# Plan #>)"
+"#,
+    );
+    let out = run_batch_search(
+        json!({"queries": [
+            {"type":"text", "path":"sync.ps1", "pattern":"Plan", "exclude_strings":true},
+            {"type":"text", "path":"sync.ps1", "pattern":"Plan", "exclude_strings":true, "exclude_comments":true}
+        ]}),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::new(agyrs_outline::TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    let hits = |section: &str| {
+        section
+            .lines()
+            .filter_map(|line| line.trim_start().split_once(':')?.0.parse::<usize>().ok())
+            .collect::<Vec<_>>()
+    };
+    let (strings, both) = out.text.split_once("## Query 2 ").unwrap();
+    assert_eq!(hits(strings), [1, 2, 3, 9, 15], "{}", out.text);
+    assert_eq!(hits(both), [1, 2, 3, 9], "{}", out.text);
+}
+
+#[tokio::test]
 async fn exclude_comments_and_strings_independent_and_mixed_lines() {
     let ws = TempWorkspace::new("ast-noise");
     ws.write_file(
@@ -395,7 +439,7 @@ fn ast_filter_preserves_matches_when_supported_source_is_unreadable() {
 
     let mut lines = vec![SearchLine {
         line_number: 1,
-        text: "fn target_fn() {}".to_string(),
+        text: "fn target_fn() {}".into(),
         is_match: true,
         match_start: Some(3),
         match_end: Some(12),
@@ -957,12 +1001,8 @@ async fn definition_body_dedups_same_definition_and_preserves_large_match_snippe
     let caches = AstCaches::new();
     caches.seed_source(&direct_abs, RequestedEncoding::Auto, &full_src);
     let make_def_line = |ln: usize, text: &str, name: &str, start: usize, end: usize| {
-        let mut line = SearchLine::matched(
-            ln,
-            text.to_string(),
-            Some((0, text.len().min(8))),
-            Vec::new(),
-        );
+        let mut line =
+            SearchLine::matched(ln, text.into(), Some((0, text.len().min(8))), Vec::new());
         line.annotation = Some(EnclosingTag::Def {
             kind: "fn".to_string(),
             name: name.to_string(),

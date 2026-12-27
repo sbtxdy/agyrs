@@ -402,6 +402,64 @@ fn sort_by_mtime_follows_symlink_target_mtime() {
 }
 
 #[tokio::test]
+async fn multiline_noise_filters_each_hit_on_a_dense_mixed_line() {
+    let ws = TempWorkspace::new("multiline-dense-noise");
+    let strings = r#""needle", "#.repeat(128);
+    ws.write_file(
+        "lib.rs",
+        &format!("fn demo() {{ let _ = [{strings}needle(), {strings}]; }}\n"),
+    );
+    let queries = ["count", "summary", "totals"].map(|mode| {
+        json!({
+            "type":"regex", "pattern":"needle", "multiline":true,
+            "output_mode":mode, "exclude_strings":true
+        })
+    });
+    let out = run_batch_search(
+        json!({"queries": queries}),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("lib.rs: 1 matches"), "{}", out.text);
+    assert_eq!(
+        out.text.matches("Total: 1 match").count(),
+        2,
+        "{}",
+        out.text
+    );
+    assert_eq!(
+        out.text.matches("filtered 256 noise").count(),
+        3,
+        "{}",
+        out.text
+    );
+}
+
+#[tokio::test]
+async fn excluded_regex_hits_cannot_turn_a_reference_into_a_definition() {
+    let ws = TempWorkspace::new("multiline-noise-role");
+    ws.write_file("lib.rs", "fn demo() { needle(); let _ = \"demo!\"; }\n");
+    let queries = [true, false].map(|multiline| {
+        json!({
+            "type":"regex", "pattern":"needle|demo!", "multiline":multiline,
+            "enclosing_role":"ref", "exclude_strings":true
+        })
+    });
+    let out = run_batch_search(
+        json!({"queries":queries}),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert_eq!(out.text.matches("needle()").count(), 2, "{}", out.text);
+}
+
+#[tokio::test]
 async fn real_treesitter_multiline_multi_match_exclude_strings_and_comments() {
     let ws = TempWorkspace::new("ts-multiline-noise");
     ws.write_file(

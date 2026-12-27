@@ -2,13 +2,12 @@
 
 pub use super::AstCaches;
 use super::enclosing::{annotate_enclosing_matches, build_query_line_regex, classify_matched_line};
-use super::line_noise_slice;
-use super::{AstFileEntry, AstSourceVersion};
+use super::{AstFileEntry, AstSourceVersion, LineNoise};
 use crate::parse::types::{
     EnclosingRole, FileMatches, OutputMode, SearchLine, SearchQuery, TextSearchResult,
 };
 use crate::pattern::SpanRegex;
-use agyrs_core::{AstAnalyzer, NoiseKind, NoiseSpan};
+use agyrs_core::AstAnalyzer;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -48,125 +47,53 @@ impl AstPostprocessStats {
     }
 }
 
-struct LineMatchScanner {
-    regex: Option<SpanRegex>,
-}
-
-impl LineMatchScanner {
-    fn from_query(query: &SearchQuery) -> Self {
-        Self {
-            regex: build_query_line_regex(query, true),
-        }
-    }
-
-    fn find_all_spans(&self, line_text: &str) -> Vec<(usize, usize)> {
-        self.regex
-            .as_ref()
-            .map(|re| re.spans(line_text).collect())
-            .unwrap_or_default()
-    }
-}
-
-fn is_noise_kind_excluded(kind: NoiseKind, query: &SearchQuery) -> bool {
-    match kind {
-        NoiseKind::Comment => query.exclude_comments,
-        NoiseKind::StringLiteral => query.exclude_strings,
-    }
-}
-
-fn is_span_covered_by_noise(
-    m_start: usize,
-    m_end: usize,
-    line_noise: &[NoiseSpan],
-    query: &SearchQuery,
-) -> bool {
-    if m_start == m_end {
-        return line_noise.iter().any(|span| {
-            is_noise_kind_excluded(span.kind, query)
-                && span.start_byte < span.end_byte
-                && span.start_byte <= m_start
-                && m_start < span.end_byte
-        });
-    }
-    let mut covered_until = m_start;
-    for span in line_noise {
-        if !is_noise_kind_excluded(span.kind, query)
-            || span.start_byte >= span.end_byte
-            || span.end_byte <= covered_until
-        {
-            continue;
-        }
-        if span.start_byte > covered_until {
-            return false;
-        }
-        covered_until = covered_until.max(span.end_byte);
-        if covered_until >= m_end {
-            return true;
-        }
-    }
-    covered_until >= m_end
-}
-
 fn keep_match_line_after_noise(
     line: &mut SearchLine,
-    line_noise: &[NoiseSpan],
-    query: &SearchQuery,
-    scanner: &LineMatchScanner,
+    noise: &LineNoise,
+    line_regex: Option<&SpanRegex>,
 ) -> bool {
-    // Fast path: if the primary recorded match span is already valid and outside excluded noise
-    // (the common case for real code matches on lines with trailing comments), skip re-running regex.
-    if let (Some(s), Some(e)) = (line.match_start, line.match_end)
-        && s <= e
-        && e <= line.text.len()
-        && !is_span_covered_by_noise(s, e, line_noise, query)
+    let len = line.text.len();
+    let primary = line
+        .match_start
+        .zip(line.match_end)
+        .filter(|&(s, e)| s <= e && e <= len);
+    let mut has_bounds = primary.is_some();
+    let mut kept = primary.filter(|&(s, e)| !noise.covers(s, e));
+
+    // Single-line scans record just the first hit, so a later one can save
+    // the line. Multiline hits have their own offsets and never rescan text.
+    if kept.is_none()
+        && let Some(re) = line_regex
     {
-        return true;
+        kept = re.spans(&line.text).find(|&(s, e)| {
+            has_bounds = true;
+            !noise.covers(s, e)
+        });
     }
 
-    let matches = scanner.find_all_spans(&line.text);
-    if !matches.is_empty() {
-        for (m_start, m_end) in matches {
-            if !is_span_covered_by_noise(m_start, m_end, line_noise, query) {
-                line.match_start = Some(m_start);
-                line.match_end = Some(m_end);
-                return true;
-            }
+    // Even when the first hit survives, excluded extras must not influence
+    // the definition/reference classification of a grouped content line.
+    line.extra_match_spans.retain(|&(s, e)| {
+        if s > e || e > len {
+            return false;
         }
-        return false;
+        has_bounds = true;
+        if noise.covers(s, e) {
+            return false;
+        }
+        if kept.is_none() {
+            kept = Some((s, e));
+            return false;
+        }
+        true
+    });
+    if let Some((s, e)) = kept {
+        line.match_start = Some(s);
+        line.match_end = Some(e);
+        true
+    } else {
+        !has_bounds
     }
-
-    if let (Some(s), Some(e)) = (line.match_start, line.match_end) {
-        let mut saw_valid_bounds = false;
-        let mut chosen = None;
-        for (m_start, m_end) in
-            std::iter::once((s, e)).chain(line.extra_match_spans.iter().copied())
-        {
-            if m_start <= m_end && m_end <= line.text.len() {
-                saw_valid_bounds = true;
-                if !is_span_covered_by_noise(m_start, m_end, line_noise, query) {
-                    chosen = Some((m_start, m_end));
-                    break;
-                }
-            }
-        }
-        if saw_valid_bounds {
-            return match chosen {
-                Some((m_start, m_end)) => {
-                    line.match_start = Some(m_start);
-                    line.match_end = Some(m_end);
-                    line.extra_match_spans.retain(|&(es, ee)| {
-                        (es, ee) != (m_start, m_end)
-                            && es <= ee
-                            && ee <= line.text.len()
-                            && !is_span_covered_by_noise(es, ee, line_noise, query)
-                    });
-                    true
-                }
-                None => false,
-            };
-        }
-    }
-    true
 }
 
 pub(crate) fn count_defs_and_refs_in_lines(lines: &[SearchLine]) -> (usize, usize) {
@@ -197,7 +124,7 @@ pub(crate) struct AstBatchFilter<'a> {
     analyzer: &'a dyn AstAnalyzer,
     caches: &'a AstCaches,
     run_enclosing: bool,
-    scanner: Option<LineMatchScanner>,
+    run_noise: bool,
     line_regex: Option<SpanRegex>,
 }
 
@@ -232,21 +159,15 @@ impl<'a> AstBatchFilter<'a> {
                 OutputMode::Content | OutputMode::Count | OutputMode::Summary
             ))
             || query.enclosing_role != EnclosingRole::All;
-        let scanner = run_noise.then(|| LineMatchScanner::from_query(query));
-        let line_regex = run_enclosing
-            .then(|| {
-                scanner
-                    .as_ref()
-                    .and_then(|s| s.regex.clone())
-                    .or_else(|| build_query_line_regex(query, false))
-            })
+        let line_regex = (run_noise || run_enclosing)
+            .then(|| build_query_line_regex(query, run_noise))
             .flatten();
         Self {
             query,
             analyzer,
             caches,
             run_enclosing,
-            scanner,
+            run_noise,
             line_regex,
         }
     }
@@ -289,77 +210,66 @@ impl<'a> AstBatchFilter<'a> {
         keep_as_context: bool,
         mut inline_test_def: impl FnMut(usize),
     ) -> (usize, usize, usize) {
-        if self.scanner.is_some() && self.run_enclosing {
+        if !lines.iter().any(|l| l.is_match) {
+            return (0, 0, 0);
+        }
+        if self.run_noise && self.run_enclosing {
             entry.prefetch_noise_and_symbols(abs_path, self.query.encoding, self.analyzer);
         }
-        let mut f_noise = 0usize;
-        if let Some(ref sc) = self.scanner {
-            let noise_spans = entry.noise_spans(abs_path, self.query.encoding, self.analyzer);
-            if !noise_spans.is_empty() {
-                lines.retain_mut(|line| {
-                    if !line.is_match {
-                        return true;
-                    }
-                    let spans = line_noise_slice(&noise_spans, line.line_number);
-                    if spans.is_empty() {
-                        return true;
-                    }
-                    if keep_match_line_after_noise(line, spans, self.query, sc) {
-                        true
-                    } else {
-                        f_noise += 1;
-                        if keep_as_context {
-                            downgrade_match_to_context(line);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                });
+        let noise_spans = self
+            .run_noise
+            .then(|| entry.noise_spans(abs_path, self.query.encoding, self.analyzer));
+        let loaded_symbols = self
+            .run_enclosing
+            .then(|| entry.symbols(abs_path, self.query.encoding, self.analyzer))
+            .flatten();
+        let classify = self.run_enclosing
+            && (loaded_symbols.is_some() || !self.analyzer.is_supported_path(abs_path));
+        let symbols = loaded_symbols.as_deref().unwrap_or(&[]);
+        let mut noise = LineNoise::default();
+        let (mut f_noise, mut f_defs, mut f_refs) = (0, 0, 0);
+        lines.retain_mut(|line| {
+            if !line.is_match {
+                return true;
             }
-        }
-
-        let (mut f_defs, mut f_refs) = (0usize, 0usize);
-        if self.run_enclosing && lines.iter().any(|l| l.is_match) {
-            let loaded_symbols = entry.symbols(abs_path, self.query.encoding, self.analyzer);
-            if loaded_symbols.is_some() || !self.analyzer.is_supported_path(abs_path) {
-                let symbols = loaded_symbols.as_deref().unwrap_or(&[]);
-                lines.retain_mut(|line| {
-                    if !line.is_match {
-                        return true;
-                    }
-                    let definition =
-                        classify_matched_line(line, symbols, self.query, self.line_regex.as_ref());
-                    if definition.is_some_and(|symbol| symbol.inline_test) {
-                        inline_test_def(line.line_number);
-                    }
-                    let is_def = definition.is_some();
-                    match self.query.enclosing_role {
-                        EnclosingRole::All => true,
-                        EnclosingRole::Def if is_def => true,
-                        EnclosingRole::Def => {
-                            f_refs += 1;
-                            if keep_as_context {
-                                downgrade_match_to_context(line);
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        EnclosingRole::Ref if !is_def => true,
-                        EnclosingRole::Ref => {
-                            f_defs += 1;
-                            if keep_as_context {
-                                downgrade_match_to_context(line);
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                    }
-                });
+            if let Some(spans) = &noise_spans {
+                noise.select(spans, line.line_number, self.query);
             }
-        }
+            let keep = if !noise.ranges.is_empty()
+                && !keep_match_line_after_noise(line, &noise, self.line_regex.as_ref())
+            {
+                f_noise += 1;
+                false
+            } else if classify {
+                let definition = classify_matched_line(
+                    line,
+                    symbols,
+                    self.query,
+                    self.line_regex.as_ref(),
+                    &noise,
+                );
+                if definition.is_some_and(|symbol| symbol.inline_test) {
+                    inline_test_def(line.line_number);
+                }
+                match (self.query.enclosing_role, definition.is_some()) {
+                    (EnclosingRole::Def, false) => {
+                        f_refs += 1;
+                        false
+                    }
+                    (EnclosingRole::Ref, true) => {
+                        f_defs += 1;
+                        false
+                    }
+                    _ => true,
+                }
+            } else {
+                true
+            };
+            if !keep && keep_as_context {
+                downgrade_match_to_context(line);
+            }
+            keep || keep_as_context
+        });
         (f_noise, f_defs, f_refs)
     }
 }

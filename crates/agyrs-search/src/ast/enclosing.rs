@@ -1,6 +1,6 @@
 //! Word-boundary helpers and `AstAnalyzer`-backed `enclosing` annotation.
 
-use super::AstCaches;
+use super::{AstCaches, LineNoise};
 use crate::parse::types::{
     EnclosingTag, OutputMode, SearchLine, SearchQuery, SearchQueryType, TextCost, TextSearchResult,
     measure_cost,
@@ -252,11 +252,12 @@ fn compare_narrowest(a: &IndexedOutlineSymbol, b: &IndexedOutlineSymbol) -> std:
         .then_with(|| b.start_line.cmp(&a.start_line))
 }
 
-pub(crate) fn classify_matched_line<'a>(
+pub(super) fn classify_matched_line<'a>(
     line: &mut SearchLine,
     symbols: &'a [IndexedOutlineSymbol],
     query: &SearchQuery,
     line_regex: Option<&SpanRegex>,
+    noise: &LineNoise,
 ) -> Option<&'a IndexedOutlineSymbol> {
     let first_token: &str = match query.query_type {
         SearchQueryType::Text => &query.pattern,
@@ -300,7 +301,12 @@ pub(crate) fn classify_matched_line<'a>(
         if query.query_type == SearchQueryType::Regex
             && let Some(re) = line_regex
         {
-            extra_tokens.extend(re.spans(&line.text).skip(1).map(|(s, e)| &line.text[s..e]));
+            extra_tokens.extend(
+                re.spans(&line.text)
+                    .skip(1)
+                    .filter(|&(s, e)| !noise.covers(s, e))
+                    .map(|(s, e)| &line.text[s..e]),
+            );
         } else if !line.extra_match_spans.is_empty() {
             for &(s, e) in &line.extra_match_spans {
                 if e > s
@@ -414,11 +420,14 @@ pub fn annotate_enclosing_matches(
             }
             let symbols = loaded_symbols.as_deref().unwrap_or(&[]);
             let (mut defs, mut refs) = (0usize, 0usize);
+            let noise = LineNoise::default();
             for line in &mut fm.lines {
                 if !line.is_match {
                     continue;
                 }
-                if classify_matched_line(line, symbols, query, line_regex.as_ref()).is_some() {
+                if classify_matched_line(line, symbols, query, line_regex.as_ref(), &noise)
+                    .is_some()
+                {
                     defs += 1;
                 } else {
                     refs += 1;

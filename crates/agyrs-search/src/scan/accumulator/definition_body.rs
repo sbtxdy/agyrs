@@ -205,12 +205,7 @@ impl<'a> DefinitionScan<'a> {
                 spans.next();
             }
             if first.is_some() {
-                pending.push(SearchLine::matched(
-                    index + 1,
-                    text.to_owned(),
-                    first,
-                    extra,
-                ));
+                pending.push(SearchLine::matched(index + 1, text.into(), first, extra));
                 if pending.len() >= MATCH_BATCH {
                     self.collect(&mut pending);
                 }
@@ -425,7 +420,7 @@ fn add_context(
                 .peek()
                 .is_some_and(|line| line.line_number <= number + radius)
         {
-            lines.push(SearchLine::context(number, text.to_owned()));
+            lines.push(SearchLine::context(number, text.into()));
         } else if matches.peek().is_none() {
             break;
         }

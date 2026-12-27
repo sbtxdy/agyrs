@@ -559,7 +559,7 @@ mod tests {
     ) -> SearchLine {
         SearchLine {
             line_number,
-            text: text.to_string(),
+            text: text.into(),
             is_match: true,
             match_start: Some(0),
             match_end: Some(text.len().min(6)),
