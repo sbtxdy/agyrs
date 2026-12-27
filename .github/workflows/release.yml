@@ -19,19 +19,11 @@ env:
 
 jobs:
   build:
-    name: Build windows-${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.arch == 'aarch64' && 45 || 30 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: windows-latest
-          - arch: aarch64
-            runner: windows-11-arm
+    name: Build windows-x86_64
+    runs-on: windows-latest
+    timeout-minutes: 30
     env:
-      TARGET: ${{ matrix.arch }}-pc-windows-msvc
+      TARGET: x86_64-pc-windows-msvc
 
     steps:
       - name: Checkout repository
@@ -80,7 +72,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: windows-${{ matrix.arch }}-msvc
+          shared-key: windows-x86_64-msvc
           save-if: "false"
 
       - name: Build release binaries
@@ -92,7 +84,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          PKG_DIR="dist/agyrs-${RELEASE_TAG}-windows-${{ matrix.arch }}"
+          PKG_DIR="dist/agyrs-${RELEASE_TAG}-windows-x86_64"
           mkdir -p "$PKG_DIR/scripts"
           cp "target/release/agyrs.exe" "$PKG_DIR/agyrs.exe"
           cp LICENSE AGENTS.md CHANGELOG.md CONTRIBUTING.md SECURITY.md "$PKG_DIR/"
@@ -132,7 +124,7 @@ jobs:
       - name: Upload archive artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-windows-${{ matrix.arch }}
+          name: release-windows-x86_64
           path: dist/*.zip
           if-no-files-found: error
 

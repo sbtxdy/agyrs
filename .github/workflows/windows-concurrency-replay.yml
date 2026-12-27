@@ -3,12 +3,6 @@ name: Windows Concurrency Replay
 on:
   workflow_dispatch:
     inputs:
-      arch:
-        description: "Native Windows architecture"
-        required: false
-        type: choice
-        default: x86_64
-        options: [x86_64, aarch64]
       rounds:
         description: "Number of matrix rounds to run (3 or 1)"
         required: false
@@ -22,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: replay-${{ github.workflow }}-${{ github.ref }}-${{ inputs.arch }}
+  group: replay-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -30,11 +24,11 @@ env:
 
 jobs:
   replay:
-    name: Replay ${{ inputs.arch }} Round ${{ matrix.round }}
-    runs-on: ${{ inputs.arch == 'aarch64' && 'windows-11-arm' || 'windows-latest' }}
+    name: Replay Round ${{ matrix.round }}
+    runs-on: windows-latest
     timeout-minutes: 45
     env:
-      TARGET: ${{ inputs.arch }}-pc-windows-msvc
+      TARGET: x86_64-pc-windows-msvc
     strategy:
       fail-fast: false
       matrix:
@@ -58,7 +52,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: windows-${{ inputs.arch }}-msvc
+          shared-key: windows-x86_64-msvc
           save-if: "false"
 
       - name: Run concurrency and process-leak replay

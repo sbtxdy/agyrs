@@ -165,7 +165,7 @@ mod tests {
                 .map(|name| dir.join(name))
                 .find(|p| p.symlink_metadata().is_ok())
                 .or_else(|| {
-                    // Windows 11 ARM images can ship a different set of inbox apps.
+                    // Windows images can ship different sets of inbox apps.
                     // Accept only a real AppExecLink, never an ordinary file or symlink.
                     std::fs::read_dir(dir)
                         .ok()?
