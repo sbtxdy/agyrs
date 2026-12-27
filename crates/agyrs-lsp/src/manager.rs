@@ -465,6 +465,25 @@ impl LspManager {
         boundary_root: &Path,
         timeout: Option<Duration>,
     ) -> Result<(String, Vec<LspLocation>), LspError> {
+        self.references_at_checked(
+            file,
+            (pos0, None),
+            include_declaration,
+            boundary_root,
+            timeout,
+        )
+        .await
+    }
+
+    /// Bind a resolved cursor to the source revision across startup and retries.
+    pub async fn references_at_checked(
+        &self,
+        file: &Path,
+        cursor: ((u32, u32), Option<&str>),
+        include_declaration: bool,
+        boundary_root: &Path,
+        timeout: Option<Duration>,
+    ) -> Result<(String, Vec<LspLocation>), LspError> {
         let lang = LspLanguage::from_path(file)
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let project_root = find_project_root(file, lang, boundary_root);
@@ -473,13 +492,7 @@ impl LspManager {
             .await?;
         let server_name = client.detected().server_name.clone();
         let locs = client
-            .references(
-                file,
-                pos0.0,
-                pos0.1,
-                include_declaration,
-                query_timeout(timeout),
-            )
+            .references(file, cursor, include_declaration, query_timeout(timeout))
             .await?;
         Ok((server_name, locs))
     }
@@ -597,17 +610,28 @@ impl LspManager {
         lang: LspLanguage,
     ) -> Result<LspServerStatusSnapshot, LspError> {
         let project_root = find_project_root(target, lang, boundary_root);
-        self.stop(&project_root, lang).await;
+        self.stop_matching(&project_root, lang, false).await;
         self.warmup_at(&project_root, boundary_root, lang).await
     }
 
+    /// Stop only the project selected by this path, even when its root is the workspace.
     pub async fn stop_at(&self, target: &Path, boundary_root: &Path, lang: LspLanguage) -> bool {
         let project_root = find_project_root(target, lang, boundary_root);
-        self.stop(&project_root, lang).await
+        self.stop_matching(&project_root, lang, false).await
     }
 
+    /// A workspace-wide language stop includes separately managed subprojects.
     pub async fn stop(&self, workspace_root: &Path, lang: LspLanguage) -> bool {
-        let canon_root = canonicalize_best_effort(workspace_root);
+        self.stop_matching(workspace_root, lang, true).await
+    }
+
+    async fn stop_matching(
+        &self,
+        root: &Path,
+        lang: LspLanguage,
+        include_subprojects: bool,
+    ) -> bool {
+        let canon_root = canonicalize_best_effort(root);
         let mut cancelled_starting = false;
         let matching_slots: Vec<Arc<ManagedSlot>> = {
             let map = self.slots.lock();
@@ -615,7 +639,8 @@ impl LspManager {
                 .filter_map(|((slot_root, slot_lang), slot)| {
                     if *slot_lang == lang
                         && (slot_root == &canon_root
-                            || rel_posix_under(&canon_root, slot_root).is_some())
+                            || include_subprojects
+                                && rel_posix_under(&canon_root, slot_root).is_some())
                     {
                         slot.stop_epoch.fetch_add(1, Ordering::AcqRel);
                         if let Some(cancel) = slot.active_start_cancel.lock().clone() {
@@ -788,9 +813,10 @@ impl LspManager {
 
     fn snapshot_for_slot(&self, project_root: &Path, lang: LspLanguage) -> LspServerStatusSnapshot {
         let canon = canonicalize_best_effort(project_root);
-        let map = self.slots.lock();
-        if let Some(slot) = map.get(&(canon.clone(), lang)) {
-            return build_slot_snapshot(&canon, lang, slot);
+        let slot = self.slots.lock().get(&(canon.clone(), lang)).cloned();
+        if let Some(slot) = slot {
+            let client = slot.client.lock().clone();
+            return build_slot_snapshot(&canon, lang, &slot, client);
         }
         LspServerStatusSnapshot {
             language: lang,
@@ -810,11 +836,11 @@ fn build_slot_snapshot(
     project_root: &Path,
     lang: LspLanguage,
     slot: &ManagedSlot,
+    client_opt: Option<Arc<LspClient>>,
 ) -> LspServerStatusSnapshot {
-    let client_opt = slot.client.lock().clone();
-    let installed = resolve_language_server(lang, project_root).is_ok() || client_opt.is_some();
+    let installed = client_opt.is_some() || resolve_language_server(lang, project_root).is_ok();
     let (state, open_documents, active_progress_tokens, pid) = match client_opt {
-        Some(client) if client.can_reuse() => {
+        Some(client) if client.status_is_current() => {
             let progress = client.active_progress_count();
             let state = if progress > 0 {
                 LspServerState::Indexing

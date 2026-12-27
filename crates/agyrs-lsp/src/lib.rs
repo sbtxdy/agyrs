@@ -13,6 +13,7 @@ mod timeouts;
 mod transport;
 mod types;
 
+pub use client::MAX_SYNC_DOC_BYTES;
 pub use client::code_actions::LspCodeAction;
 pub use client::hierarchy::{CallHierarchy, CallTarget};
 pub use client::inspection::{InspectionSite, LspInspection, TypeHint};

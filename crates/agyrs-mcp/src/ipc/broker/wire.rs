@@ -50,6 +50,7 @@ pub(crate) enum Semantic {
     },
     References {
         position: (u32, u32),
+        revision: String,
         include_declaration: bool,
         budget: Duration,
     },
@@ -67,6 +68,8 @@ pub(super) struct Status {
     pub lookups: u64,
     pub content_generation: Option<u64>,
     pub servers: Vec<(String, LspServerStatusSnapshot)>,
+    #[serde(default)]
+    pub updating: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

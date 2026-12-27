@@ -3,6 +3,7 @@
 use super::{
     ResolvedLspTarget, SemanticRefsArgs, read_text_for_lsp, resolve_path_in_allowed_roots,
 };
+use crate::ipc::broker::{self, Semantic};
 use crate::lsp_pos::{has_definition, resolve_pos0};
 use agyrs_analyze::SymbolRefsRequest;
 use agyrs_core::args::parse_strict_optional_bool;
@@ -12,8 +13,39 @@ use agyrs_core::lang::is_test_path;
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
 use agyrs_core::spill::exceeds_wire_budget;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
-use agyrs_lsp::LspLocation;
+use agyrs_lsp::{LspError, LspLocation, LspManager};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Keep the cursor bound to the same text on both the broker and local paths.
+pub(super) async fn query_references(
+    manager: &LspManager,
+    target: &ResolvedLspTarget<'_>,
+    include_declaration: bool,
+    remaining: Duration,
+) -> Result<(String, Vec<LspLocation>), LspError> {
+    let budget = remaining.min(Duration::from_secs(120));
+    let revision = agyrs_core::rev::content_rev(&target.source_text);
+    let op = Semantic::References {
+        position: target.pos0,
+        revision: revision.clone(),
+        include_declaration,
+        budget,
+    };
+    if let Some(reply) = broker::semantic(manager, target.boundary_root, &target.abs_path, op).await
+    {
+        return reply;
+    }
+    manager
+        .references_at_checked(
+            &target.abs_path,
+            (target.pos0, Some(&revision)),
+            include_declaration,
+            target.boundary_root,
+            Some(budget),
+        )
+        .await
+}
 
 pub(super) struct ReferenceScope {
     pub(super) paths: Vec<String>,
@@ -129,20 +161,35 @@ impl ReferenceScope {
         }
     }
 
-    pub(super) fn filter_locations(&self, locations: &mut Vec<LspLocation>) {
-        if self.canonical.is_empty() && !self.exclude_tests {
-            return;
-        }
+    pub(super) fn filter_locations(&self, locations: &mut Vec<LspLocation>, roots: &[PathBuf]) {
         // parse_reference_locations already canonicalizes each LSP URI.
-        locations.retain(|location| {
-            let path = &location.path;
-            (!self.exclude_tests || !is_test_path(path))
-                && (self.canonical.is_empty()
-                    || self
-                        .canonical
-                        .iter()
-                        .any(|scope| rel_posix_under(scope, path).is_some()))
-        });
+        if !self.canonical.is_empty() {
+            locations.retain(|loc| {
+                self.canonical
+                    .iter()
+                    .any(|scope| rel_posix_under(scope, &loc.path).is_some())
+            });
+        }
+        if self.exclude_tests {
+            // An ancestor named "test" outside the owning workspace is irrelevant.
+            let mut roots: Vec<_> = roots
+                .iter()
+                .map(|root| canonicalize_best_effort(root))
+                .collect();
+            roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
+            locations.retain(|loc| {
+                let relative = roots
+                    .iter()
+                    .find_map(|root| rel_posix_under(root, &loc.path));
+                // External dependencies have no known root. Only the file name
+                // itself can identify them as tests.
+                !relative
+                    .as_deref()
+                    .map(Path::new)
+                    .or_else(|| loc.path.file_name().map(Path::new))
+                    .is_some_and(is_test_path)
+            });
+        }
     }
 }
 

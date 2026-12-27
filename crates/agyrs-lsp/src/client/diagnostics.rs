@@ -42,7 +42,7 @@ impl LspClient {
         let prior = self
             .open_docs
             .lock()
-            .get(&super::open_doc_key(&synced.path))?
+            .get(&synced.key)?
             .diagnostic_baseline
             .as_ref()
             .filter(|(known, _)| before == Some(known.as_str()))
@@ -52,13 +52,7 @@ impl LspClient {
             .query_synced_diagnostics(&synced, external_generation, true, deadline, timeout)
             .await
             .ok()?;
-        if !self.document_is_current(
-            &synced.path,
-            synced.version,
-            &content_rev(&synced.raw_content),
-        ) {
-            return None;
-        }
+        self.check_current(&synced, "diagnostics").ok()?;
         items.sort_by_cached_key(|item| {
             let known = prior
                 .as_ref()
@@ -87,7 +81,7 @@ impl LspClient {
         per_file_cap: Duration,
         overall_deadline: tokio::time::Instant,
         total_budget: Duration,
-    ) -> Vec<Result<Vec<LspDiagnostic>, LspError>> {
+    ) -> Vec<Result<(String, Vec<LspDiagnostic>), LspError>> {
         if paths.is_empty() {
             return Vec::new();
         }
@@ -170,7 +164,8 @@ impl LspClient {
                     file_deadline,
                     file_timeout,
                 )
-                .await,
+                .await
+                .map(|items| (synced.rev, items)),
             );
         }
         out
@@ -188,15 +183,9 @@ impl LspClient {
         let items = self
             .fetch_diagnostics(synced, workspace, ready, deadline, timeout)
             .await?;
-        let rev = content_rev(&synced.raw_content);
-        if !self.document_is_current(&synced.path, synced.version, &rev)
-            || workspace.generation != self.workspace_change.lock().generation
-            || !self.external_is_current(external_generation).await
-        {
-            return Err(LspError::Protocol {
-                method: "diagnostics".to_string(),
-                message: "source changed during diagnostics query; retry".to_string(),
-            });
+        self.check_source(synced, "diagnostics").await?;
+        if !self.external_is_current(external_generation).await {
+            return Err(super::source_changed("diagnostics"));
         }
         let baseline = (items.len() <= 256).then(|| {
             (
@@ -204,16 +193,15 @@ impl LspClient {
                 items.iter().map(fingerprint).collect(),
             )
         });
-        if let Some(doc) = self
-            .open_docs
-            .lock()
-            .get_mut(&super::open_doc_key(&synced.path))
-            && doc.uri == synced.uri
-            && doc.version == synced.version
-            && !doc.sync_pending
-        {
-            doc.diagnostic_baseline = baseline;
+        if workspace.generation != self.workspace_change.lock().generation {
+            return Err(super::source_changed("diagnostics"));
         }
+        let mut docs = self.open_docs.lock();
+        let doc = docs
+            .get_mut(&synced.key)
+            .filter(|doc| synced.matches(doc))
+            .ok_or_else(|| super::source_changed("diagnostics"))?;
+        doc.diagnostic_baseline = baseline;
         Ok(items)
     }
 
@@ -223,37 +211,37 @@ impl LspClient {
     // another workspace change. A fresh version excludes pushes in flight.
     pub(super) async fn refresh_clangd_diagnostics(
         &self,
-        path: &Path,
-        version: &mut i64,
-        before_seq: &mut u64,
+        synced: &mut SyncedDoc,
     ) -> Result<(), LspError> {
         if self.detected.language != LspLanguage::Cpp || self.caps.supports_pull_diagnostics {
             return Ok(());
         }
         let generation = self.workspace_change.lock().generation;
-        let key = super::open_doc_key(path);
+        let key = &synced.key;
         let closed = || LspError::Protocol {
             method: "diagnostics".into(),
             message: "document closed during synchronization".into(),
         };
-        let uri = {
-            let docs = self.open_docs.lock();
-            let doc = docs.get(&key).ok_or_else(closed)?;
+        {
+            let mut docs = self.open_docs.lock();
+            let doc = docs.get_mut(key).ok_or_else(closed)?;
             // A duplicate request in this batch may have already refreshed it.
-            *version = doc.version;
-            *before_seq = doc.diagnostics_floor;
+            synced.version = doc.version;
+            synced.before_seq = doc.diagnostics_floor;
+            if !synced.matches(doc) {
+                return Err(closed());
+            }
             if doc.diagnostics_generation == generation {
                 return Ok(());
             }
-            doc.uri.clone()
-        };
-        *version = version.saturating_add(1);
-        *before_seq = self.transport.diagnostic_sequence();
+            synced.version = doc.begin_change();
+        }
+        synced.before_seq = self.transport.diagnostic_sequence();
         self.transport
             .notify(
                 "textDocument/didChange",
                 json!({
-                    "textDocument": { "uri": uri, "version": *version },
+                    "textDocument": { "uri": synced.uri, "version": synced.version },
                     "contentChanges": [],
                     "wantDiagnostics": true,
                     "forceRebuild": true,
@@ -261,9 +249,9 @@ impl LspClient {
             )
             .await?;
         let mut docs = self.open_docs.lock();
-        let doc = docs.get_mut(&key).ok_or_else(closed)?;
-        doc.version = *version;
-        doc.diagnostics_floor = *before_seq;
+        let doc = docs.get_mut(key).ok_or_else(closed)?;
+        doc.sync_pending = false;
+        doc.diagnostics_floor = synced.before_seq;
         doc.diagnostics_generation = generation;
         Ok(())
     }
@@ -276,6 +264,7 @@ impl LspClient {
         deadline: tokio::time::Instant,
         timeout: Duration,
     ) -> Result<Vec<LspDiagnostic>, LspError> {
+        self.check_current(synced, "diagnostics")?;
         if self.active_progress_count() > 0 {
             match self
                 .wait_for_progress_settle(deadline, Duration::from_millis(250))
@@ -456,7 +445,13 @@ impl LspClient {
         let params = json!({ "textDocument": { "uri": synced.uri } });
         for attempt in 0..2 {
             let val = match self
-                .request_with_retry("textDocument/diagnostic", params.clone(), deadline, timeout)
+                .request_for_document(
+                    synced,
+                    "textDocument/diagnostic",
+                    params.clone(),
+                    deadline,
+                    timeout,
+                )
                 .await
             {
                 Ok(v) => v,

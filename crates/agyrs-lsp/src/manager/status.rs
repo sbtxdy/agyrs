@@ -1,6 +1,6 @@
 use super::{LspManager, SlotUseGuard, build_slot_snapshot};
 use crate::client::LspClient;
-use crate::detect::{detect_available_servers, find_project_root};
+use crate::detect::{SUPPORTED_LANGUAGES, find_project_root};
 use crate::types::{
     LspDiagnostic, LspLanguage, LspServerState, LspServerStatusSnapshot, LspStatusSnapshot,
 };
@@ -79,33 +79,40 @@ impl LspManager {
         .ok()?
     }
 
+    /// Look up a broker's already-canonical project key without probing disk or PATH.
+    pub fn running_server(
+        &self,
+        project: &Path,
+        lang: LspLanguage,
+    ) -> Option<LspServerStatusSnapshot> {
+        let slot = self
+            .slots
+            .lock()
+            .get(&(project.to_owned(), lang))
+            .cloned()?;
+        let client = slot.client.lock().clone()?;
+        Some(build_slot_snapshot(project, lang, &slot, Some(client)))
+    }
+
     pub fn status_snapshot(&self, workspace_roots: &[PathBuf]) -> LspStatusSnapshot {
         let disabled = self.is_disabled();
         let mut servers: Vec<LspServerStatusSnapshot> = Vec::new();
-        let mut seen_keys: Vec<(PathBuf, LspLanguage)> = Vec::new();
-
-        {
-            let map = self.slots.lock();
-            for ((root, lang), slot) in map.iter() {
-                seen_keys.push((root.clone(), *lang));
-                servers.push(build_slot_snapshot(root, *lang, slot));
-            }
+        // Copy handles only. Resolving stopped slots may touch the filesystem.
+        let slots = self.slots.lock().clone();
+        for ((root, lang), slot) in &slots {
+            let client = slot.client.lock().clone();
+            servers.push(build_slot_snapshot(root, *lang, slot, client));
         }
 
         for ws_root in workspace_roots {
             let canon_ws = canonicalize_best_effort(ws_root);
-            for (lang, detected_opt) in detect_available_servers(&canon_ws) {
-                let proj_root = detected_opt.as_ref().map_or_else(
-                    || canon_ws.clone(),
-                    |detected| detected.project_root.clone(),
-                );
-                let already_listed = seen_keys.iter().any(|(root, language)| {
-                    *language == lang
-                        && (root == &proj_root || rel_posix_under(&canon_ws, root).is_some())
-                });
-                if already_listed {
+            for lang in SUPPORTED_LANGUAGES {
+                if slots.keys().any(|(root, language)| {
+                    *language == lang && rel_posix_under(&canon_ws, root).is_some()
+                }) {
                     continue;
                 }
+                let detected_opt = self.resolve_server_for_slot(lang, &canon_ws).ok();
                 let server_name = detected_opt.as_ref().map_or_else(
                     || lang.as_str().to_string(),
                     |detected| detected.server_name.clone(),
@@ -113,7 +120,7 @@ impl LspManager {
                 servers.push(LspServerStatusSnapshot {
                     language: lang,
                     server_name,
-                    project_root: to_posix_path(&proj_root.to_string_lossy()),
+                    project_root: to_posix_path(&canon_ws.to_string_lossy()),
                     installed: detected_opt.is_some(),
                     state: LspServerState::Stopped,
                     last_error: None,

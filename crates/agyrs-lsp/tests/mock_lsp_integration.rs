@@ -284,13 +284,144 @@ process.stdin.on("data", (chunk) => {{
 }
 
 #[tokio::test]
-async fn invalidation_can_finish_during_hover_and_rejects_the_old_reply() {
-    for oversized in [false, true] {
-        Box::pin(check_invalidation_during_hover(oversized)).await;
+async fn cancelled_change_resends_restored_text_at_a_new_version() {
+    let root = temp_dir("cancelled-did-change");
+    let script = write_mock_lsp_script(&root, true);
+    let versions = root.join("versions.log");
+    let body = fs::read_to_string(&script).unwrap().replace(
+        "if (msg.method === \"textDocument/didChange\") {",
+        &format!(
+            r#"if (msg.method === "textDocument/didChange") {{
+                fs.appendFileSync({versions:?}, String(msg.params.textDocument.version) + "\n");"#
+        ),
+    );
+    fs::write(&script, body).unwrap();
+    let mgr = LspManager::with_overrides(
+        1,
+        Duration::from_secs(60),
+        false,
+        HashMap::from([(LspLanguage::TypeScript, script)]),
+    );
+    let file = root.join("main.ts");
+    let initial = "const value = 1;\n";
+    let query = || mgr.diagnostics_for_file(&file, &root, Some(Duration::from_secs(5)));
+    fs::write(&file, initial).unwrap();
+    assert!(query().await.unwrap().1.is_empty());
+
+    // On the current-thread runtime the first poll queues didChange, but the
+    // writer cannot acknowledge it until control returns to the executor.
+    fs::write(&file, "const value = TYPE_ERR;\n").unwrap();
+    tokio::select! {
+        biased;
+        result = query() => panic!("unexpected synchronous response: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    fs::write(&file, initial).unwrap();
+    let result = query().await;
+    mgr.shutdown_all().await;
+    let versions = fs::read_to_string(versions).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(versions, "2\n3\n");
+    assert!(result.unwrap().1.is_empty());
+}
+
+#[tokio::test]
+async fn semantic_requests_reject_disk_changes_even_before_watcher_delivery() {
+    let root = temp_dir("stale-source");
+    let script = write_mock_lsp_script(&root, true);
+    let body = fs::read_to_string(&script)
+        .unwrap()
+        .replace("referencesProvider: true,", "referencesProvider: true, callHierarchyProvider: true,")
+        .replace("function handleMsg(msg) {", r#"
+function handleMsg(msg) {
+  const target = msg.params?.textDocument?.uri ?? msg.params?.item?.uri;
+  const method = msg.method?.split('/').at(-1);
+  if (target?.endsWith('/' + method + '.ts')) {
+    fs.writeFileSync(new URL(target), 'const newFn = 2;\n');
+  }
+  if (method === 'prepareCallHierarchy') {
+    return send({jsonrpc: '2.0', id: msg.id, result: [{uri: target, selectionRange: {start: msg.params.position}}]});
+  }
+  if (method === 'incomingCalls') return send({jsonrpc: '2.0', id: msg.id, result: []});
+  if (method === 'references' && target?.endsWith('/references.ts')) {
+    send({jsonrpc: '2.0', method: '$/progress', params: {token: 'busy', value: {kind: 'begin', title: 'busy'}}});
+    return send({jsonrpc: '2.0', id: msg.id, result: []});
+  }
+"#);
+    fs::write(&script, body).unwrap();
+    let mgr = LspManager::with_overrides(
+        1,
+        Duration::from_secs(60),
+        false,
+        HashMap::from([(LspLanguage::TypeScript, script)]),
+    );
+    let timeout = Duration::from_secs(5);
+    let source = "const oldFn = 1;\n";
+    let rev = agyrs_core::rev::content_rev(source);
+    let cursor = ((0, 6), rev.as_str());
+    let file = |name: &str| {
+        let path = root.join(format!("{name}.ts"));
+        fs::write(&path, source).unwrap();
+        path
+    };
+    let results = [
+        mgr.inspect_at(&file("hover"), cursor, &root, Some(timeout))
+            .await
+            .map(drop),
+        mgr.call_hierarchy_at(&file("incomingCalls"), cursor, &root, true, timeout)
+            .await
+            .map(drop),
+        mgr.code_actions(
+            &file("codeAction"),
+            cursor,
+            std::slice::from_ref(&root),
+            &root,
+            Some(timeout),
+        )
+        .await
+        .map(drop),
+        mgr.diagnostics_for_file(&file("diagnostic"), &root, Some(timeout))
+            .await
+            .map(drop),
+        // A stale empty response must not enter the progress wait.
+        mgr.references_at_checked(
+            &file("references"),
+            ((0, 6), Some(&rev)),
+            true,
+            &root,
+            Some(timeout),
+        )
+        .await
+        .map(drop),
+    ];
+    mgr.shutdown_all().await;
+    fs::remove_dir_all(root).unwrap();
+    for result in &results {
+        assert!(
+            matches!(result, Err(LspError::Protocol { message, .. }) if message.contains("source changed")),
+            "{results:?}"
+        );
     }
 }
 
-async fn check_invalidation_during_hover(oversized: bool) {
+#[tokio::test]
+async fn invalidation_can_finish_during_hover_and_rejects_the_old_reply() {
+    for change in [
+        HoverChange::Rewrite,
+        HoverChange::Oversized,
+        HoverChange::Reopen,
+    ] {
+        Box::pin(check_invalidation_during_hover(change)).await;
+    }
+}
+
+enum HoverChange {
+    Rewrite,
+    Oversized,
+    Reopen,
+}
+
+async fn check_invalidation_during_hover(change: HoverChange) {
     let root = temp_dir("invalidate-during-hover");
     let script = write_mock_lsp_script(&root, false);
     let marker = root.join("hover.pending");
@@ -304,7 +435,7 @@ async fn check_invalidation_during_hover(oversized: bool) {
             fs.writeFileSync({marker:?}, 'pending');
             return;
         }}
-        if (msg.method === "workspace/didChangeWatchedFiles") {{
+        if (msg.method === "workspace/didChangeWatchedFiles" && msg.params.changes[0].type !== 3) {{
             msg.id = globalThis.hoverId;"#
             ),
         );
@@ -334,18 +465,25 @@ async fn check_invalidation_during_hover(oversized: bool) {
         while !marker.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        if oversized {
-            fs::File::create(&path)
+        match change {
+            HoverChange::Rewrite => fs::write(&path, "const oldFn = 2;\n").expect("rewrite target"),
+            HoverChange::Oversized => fs::File::create(&path)
                 .expect("replace source")
                 .set_len(16 * 1024 * 1024 + 1)
-                .expect("grow source beyond the sync limit");
-        } else {
-            fs::write(&path, "const oldFn = 2;\n").expect("change source while hover is pending");
+                .expect("grow source beyond the sync limit"),
+            HoverChange::Reopen => {
+                fs::remove_file(&path).expect("remove target to close the original document");
+                mgr.notify_paths_changed(std::slice::from_ref(&path)).await;
+                fs::write(&path, source).expect("restore original source before reopening");
+                Box::pin(mgr.diagnostics_for_file(&path, &root, None))
+                    .await
+                    .expect("reopen the same text at version one");
+            }
         }
         mgr.notify_paths_changed(std::slice::from_ref(&path)).await;
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
-        tokio::join!(inspect, change)
+        tokio::join!(Box::pin(inspect), change)
     })
     .await
     .expect("invalidation must finish before the hover timeout");
@@ -630,6 +768,10 @@ async fn mock_lsp_covers_push_pull_utf16_retry_rename_and_singleflight() {
             .unwrap(),
         pull_diags
     );
+    // A same-text refresh must preserve the baseline used to rank new diagnostics.
+    pull_mgr
+        .notify_paths_changed(std::slice::from_ref(&pull_file))
+        .await;
     let old = agyrs_core::rev::content_rev("const e = TYPE_ERR;\n");
     let changed = "const e = TYPE_ERR;\nconst f = TYPE_ERR_NEW;\n";
     fs::write(&pull_file, changed).unwrap();

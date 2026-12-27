@@ -24,6 +24,14 @@ const docs = new Map();
 const name = uri => basename(fileURLToPath(uri));
 let buffer = Buffer.alloc(0);
 let flycheck = false;
+function sendWhenReleased(reply) {
+    fs.writeFileSync('in-flight','');
+    const timer = setInterval(() => {
+        if (!fs.existsSync('reply')) return;
+        clearInterval(timer);
+        send(reply);
+    }, 10);
+}
 function handle({id, method, params, result}) {
     if (method === 'initialize') {
         record(['initialize', process.pid, params.initializationOptions, params.capabilities.textDocument.codeAction]);
@@ -88,6 +96,11 @@ function handle({id, method, params, result}) {
         }
     } else if (method === 'textDocument/references') {
         record(['request',id]);
+        if (mode.startsWith('refs-')) {
+            if (fs.existsSync('reply')) return send({id,result:[]});
+            return sendWhenReleased(mode === 'refs-modified'
+                ? {id,error:{code:-32801,message:'content modified'}} : {id,result:[]});
+        }
         if (mode === 'tree-crash') process.exit(8);
     } else if (method === 'textDocument/rename') {
         const source = params.textDocument.uri;
@@ -105,13 +118,7 @@ function handle({id, method, params, result}) {
     } else if (method === 'textDocument/diagnostic') {
         if (!docs.has(params.textDocument.uri)) return send({id,error:{code:-32602,message:'closed document'}});
         if (mode === 'pull-race' && !fs.existsSync('reply')) {
-            fs.writeFileSync('in-flight','');
-            const timer = setInterval(() => {
-                if (!fs.existsSync('reply')) return;
-                clearInterval(timer);
-                send({id,result:{kind:'full',items:[]}});
-            }, 10);
-            return;
+            return sendWhenReleased({id,result:{kind:'full',items:[]}});
         }
         if (flycheck) {
             send({method:'$/progress',params:{token:'rust-analyzer/flycheck/0',value:{kind:'end'}}});
@@ -166,6 +173,45 @@ fn fixture(mode: &str, language: LspLanguage) -> (PathBuf, LspManager) {
         HashMap::from([(language, script)]),
     );
     (root, manager)
+}
+
+#[tokio::test]
+async fn restarting_a_parent_keeps_the_nested_server_until_workspace_stop() {
+    let (root, _) = fixture("nested-restart", TS);
+    let nested = root.join("child");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("tsconfig.json"), "{}").unwrap();
+    fs::write(nested.join("mode"), "healthy").unwrap();
+    let manager = LspManager::with_overrides(
+        2,
+        Duration::from_secs(60),
+        false,
+        HashMap::from([(TS, root.join("lifecycle.mjs"))]),
+    );
+    let parent = manager.warmup(&root, TS).await.unwrap().pid.unwrap();
+    let child = manager
+        .warmup_at(&nested, &root, TS)
+        .await
+        .unwrap()
+        .pid
+        .unwrap();
+    let restarted = manager
+        .restart_at(&root.join("main.ts"), &root, TS)
+        .await
+        .unwrap();
+    let active = manager.status_snapshot(&[]);
+    assert!(manager.stop(&root, TS).await);
+    let stopped = manager.status_snapshot(&[]);
+    fs::remove_dir_all(&root).unwrap();
+
+    assert_ne!(restarted.pid, Some(parent));
+    assert!(
+        active
+            .servers
+            .iter()
+            .any(|server| server.pid == Some(child))
+    );
+    assert!(stopped.servers.iter().all(|server| server.pid.is_none()));
 }
 
 fn events(root: &Path) -> Vec<Value> {
@@ -337,6 +383,65 @@ async fn pull_only_diagnostics_reject_an_in_flight_dependency_change_without_any
         "{stale:?}"
     );
     assert!(retry.is_ok(), "{retry:?}");
+}
+
+async fn check_replaced_reference_cursor(mode: &str) {
+    let (root, manager) = fixture(mode, TS);
+    let file = root.join("main.ts");
+    let original = fs::read_to_string(&file).expect("read original reference target");
+    let revision = agyrs_core::rev::content_rev(&original);
+    let change = async {
+        tokio::time::timeout(TIMEOUT, async {
+            while !root.join("in-flight").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reference request must reach the server");
+        fs::write(&file, "const y = 1;\n").expect("replace reference target during request");
+        manager
+            .notify_paths_changed(std::slice::from_ref(&file))
+            .await;
+        if mode == "refs-reopen" {
+            fs::remove_file(&file).expect("remove target before closing document");
+            manager
+                .notify_paths_changed(std::slice::from_ref(&file))
+                .await;
+            fs::write(&file, original).expect("restore original source before reopening document");
+            manager
+                .diagnostics_for_file(&file, &root, Some(TIMEOUT))
+                .await
+                .expect("reopen the document through diagnostics");
+        }
+        fs::write(root.join("reply"), "").expect("release the pending reference request");
+    };
+    let (result, ()) = tokio::join!(
+        manager.references_at_checked(&file, ((0, 6), Some(&revision)), true, &root, Some(TIMEOUT)),
+        change
+    );
+    manager.shutdown_all().await;
+    let events = events(&root);
+    fs::remove_dir_all(root).expect("remove reference retry fixture");
+    let count = |name: &str| events.iter().filter(|event| event[0] == name).count();
+    let reopened = usize::from(mode == "refs-reopen");
+    assert_eq!(count("textDocument/didChange"), 1, "{events:?}");
+    assert_eq!(count("textDocument/didClose"), reopened, "{events:?}");
+    assert_eq!(count("textDocument/didOpen"), 1 + reopened, "{events:?}");
+    assert_eq!(count("request"), 1, "{events:?}");
+    assert!(
+        matches!(result, Err(LspError::Protocol { ref message, .. }) if message.contains("changed")),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn semantic_refs_does_not_retry_changed_position_after_content_modified() {
+    check_replaced_reference_cursor("refs-modified").await;
+}
+
+#[tokio::test]
+async fn semantic_refs_rejects_reopened_document_with_same_version_and_text() {
+    check_replaced_reference_cursor("refs-reopen").await;
 }
 
 async fn process_tree(root: &Path) -> Vec<(u32, u64)> {

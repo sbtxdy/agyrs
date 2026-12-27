@@ -11,6 +11,8 @@ use tokio::sync::Semaphore;
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct LspFileDiagnostics {
     pub server_name: String,
+    /// Revision of the raw document queried, including its original line endings.
+    pub revision: String,
     pub diagnostics: Vec<LspDiagnostic>,
     pub flycheck_pending: bool,
 }
@@ -218,8 +220,9 @@ impl LspManager {
                 .await;
             let flycheck_pending = pending_at_start || client.flycheck_pending();
             for ((idx, _), result) in chunk.iter().zip(batch_res) {
-                let file = result.map(|diagnostics| LspFileDiagnostics {
+                let file = result.map(|(revision, diagnostics)| LspFileDiagnostics {
                     server_name: client.detected().server_name.clone(),
+                    revision,
                     diagnostics,
                     flycheck_pending,
                 });

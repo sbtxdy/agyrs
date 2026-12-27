@@ -322,12 +322,30 @@ pub(crate) async fn request_with_cold_invalid_params_retry(
     }
 }
 
-pub(crate) async fn request_with_retry(
+pub(crate) fn request_with_retry(
     transport: &LspTransport,
     method: &str,
     params: Value,
     deadline: tokio::time::Instant,
     total_timeout: Duration,
+) -> impl Future<Output = Result<Value, LspError>> {
+    request_while_current(
+        transport,
+        method,
+        params,
+        deadline,
+        total_timeout,
+        || Ok(()),
+    )
+}
+
+pub(crate) async fn request_while_current(
+    transport: &LspTransport,
+    method: &str,
+    params: Value,
+    deadline: tokio::time::Instant,
+    total_timeout: Duration,
+    check_current: impl Fn() -> Result<(), LspError>,
 ) -> Result<Value, LspError> {
     let mut backoff_ms = 50u64;
     loop {
@@ -338,12 +356,18 @@ pub(crate) async fn request_with_retry(
                 timeout_ms: timeout_ms(total_timeout),
             });
         }
+        check_current()?;
         match transport.request(method, params.clone(), remaining).await {
-            Ok(v) => return Ok(v),
+            Ok(v) => {
+                // An empty reply can trigger a progress wait. Reject stale cursors first.
+                check_current()?;
+                return Ok(v);
+            }
             Err(LspError::Rpc {
                 code: CONTENT_MODIFIED_ERR,
                 ..
             }) => {
+                check_current()?;
                 let rem_after = deadline.saturating_duration_since(tokio::time::Instant::now());
                 let sleep_for = Duration::from_millis(backoff_ms).min(rem_after);
                 if sleep_for.is_zero() {

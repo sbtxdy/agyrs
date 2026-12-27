@@ -1,5 +1,5 @@
 use super::{
-    DocumentRevision, LspClient, WorkspaceEdit, indexing_timeout, to_lsp_col,
+    DocumentRevision, LspClient, SyncedDoc, WorkspaceEdit, indexing_timeout, to_lsp_col,
     workspace_edit_to_plan,
 };
 use crate::client_ready::{PublishedDiagWait, wait_for_published_diagnostics};
@@ -158,13 +158,14 @@ fn validate_text_fix_ops(ops: &[LspWorkspaceFileOp], source: &Path) -> Result<()
 impl LspClient {
     async fn request_text_actions(
         &self,
+        synced: &SyncedDoc,
         params: Value,
         allowed_roots: &[PathBuf],
         deadline: Instant,
         timeout: Duration,
     ) -> Result<Vec<(String, WorkspaceEdit)>, LspError> {
         let mut result = self
-            .request_with_retry(METHOD, params, deadline, timeout)
+            .request_for_document(synced, METHOD, params, deadline, timeout)
             .await?;
         if self.caps.supports_code_action_resolve
             && let Some(items) = result.as_array_mut()
@@ -188,7 +189,13 @@ impl LspClient {
                     ));
                 }
                 let resolved = match self
-                    .request_with_retry("codeAction/resolve", action.clone(), deadline, timeout)
+                    .request_for_document(
+                        synced,
+                        "codeAction/resolve",
+                        action.clone(),
+                        deadline,
+                        timeout,
+                    )
                     .await
                 {
                     Ok(item) => item,
@@ -207,18 +214,17 @@ impl LspClient {
 
     async fn action_diagnostics(
         &self,
-        uri: &str,
-        version: i64,
-        before_seq: u64,
+        synced: &SyncedDoc,
         deadline: Instant,
     ) -> Result<Vec<Value>, LspError> {
         let timeout = Duration::from_millis(1500);
         let deadline = deadline.min(Instant::now() + timeout);
         if self.caps.supports_pull_diagnostics {
             match self
-                .request_with_retry(
+                .request_for_document(
+                    synced,
                     "textDocument/diagnostic",
-                    json!({ "textDocument": { "uri": uri } }),
+                    json!({ "textDocument": { "uri": synced.uri } }),
                     deadline,
                     timeout,
                 )
@@ -233,17 +239,24 @@ impl LspClient {
                 Err(error) => return Err(error),
             }
         }
+        self.check_current(synced, METHOD)?;
         let wait = PublishedDiagWait {
-            uri,
-            version,
-            before_seq: before_seq.max(self.workspace_change.lock().diagnostics_floor),
+            uri: &synced.uri,
+            version: synced.version,
+            before_seq: synced
+                .before_seq
+                .max(self.workspace_change.lock().diagnostics_floor),
             deadline,
             timeout,
         };
         match wait_for_published_diagnostics(&self.transport, &self.detected.server_name, wait)
             .await
         {
-            Ok(published) if published.version.is_none_or(|actual| actual == version) => {
+            Ok(published)
+                if published
+                    .version
+                    .is_none_or(|actual| actual == synced.version) =>
+            {
                 Ok(published.raw_items)
             }
             Ok(_) | Err(LspError::Timeout { .. }) => Ok(Vec::new()),
@@ -261,42 +274,44 @@ impl LspClient {
         let deadline = Instant::now() + timeout;
         let _guard = self.doc_sync_lock.lock().await;
         let source = canonicalize_best_effort(path);
-        let (uri, mut version, text, mut before_seq) = self.sync_document_fresh(&source).await?;
-        if content_rev(&text) != cursor_rev {
+        let mut synced = self.sync_for_query(&source, true).await?;
+        if synced.rev != cursor_rev {
             return Err(rejected(
                 "source changed after resolving position; preview again",
             ));
         }
         self.resync_other_open_docs_fresh(&source).await;
-        self.refresh_clangd_diagnostics(&source, &mut version, &mut before_seq)
-            .await?;
+        self.refresh_clangd_diagnostics(&mut synced).await?;
         drop(_guard);
         if !self.wait_for_initial_ready(deadline).await? {
             return Err(indexing_timeout(METHOD, timeout));
         }
-        let character = to_lsp_col(&text, line, byte_col, self.caps.position_encoding);
+        let character = to_lsp_col(
+            &synced.raw_content,
+            line,
+            byte_col,
+            self.caps.position_encoding,
+        );
         let position = json!({ "line": line, "character": character });
-        let mut diagnostics = self
-            .action_diagnostics(&uri, version, before_seq, deadline)
-            .await?;
+        let mut diagnostics = self.action_diagnostics(&synced, deadline).await?;
         diagnostics.retain(|diagnostic| {
             let range = &diagnostic["range"];
             parse_pos(range.get("start")).is_some_and(|start| start <= (line, character))
                 && parse_pos(range.get("end")).is_some_and(|end| end >= (line, character))
         });
         let params = json!({
-            "textDocument": {"uri":uri}, "range": {"start":position, "end":position},
+            "textDocument": {"uri":synced.uri}, "range": {"start":position, "end":position},
             "context":{"diagnostics":diagnostics,"only":["quickfix","source.addMissingImports"]}
         });
         let mut revisions = HashMap::from([(
             source.clone(),
             DocumentRevision {
-                version,
-                raw_rev: cursor_rev.to_owned(),
+                version: synced.version,
+                raw_rev: synced.rev.clone(),
             },
         )]);
         let mut actions = self
-            .request_text_actions(params.clone(), allowed_roots, deadline, timeout)
+            .request_text_actions(&synced, params.clone(), allowed_roots, deadline, timeout)
             .await?;
         let mut refusal = None;
         for (_, edit) in &actions {
@@ -331,12 +346,10 @@ impl LspClient {
         }
         if revisions.len() > 1 {
             actions = self
-                .request_text_actions(params, allowed_roots, deadline, timeout)
+                .request_text_actions(&synced, params, allowed_roots, deadline, timeout)
                 .await?;
         }
-        if !self.document_is_current(&source, version, cursor_rev) {
-            return Err(rejected("source changed during code action; preview again"));
-        }
+        self.check_source(&synced, METHOD).await?;
         let mut plans = Vec::new();
         for (title, edit) in actions {
             let plan = workspace_edit_to_plan(

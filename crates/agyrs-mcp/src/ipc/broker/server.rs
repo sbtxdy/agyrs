@@ -1,5 +1,5 @@
 //! One process per canonical workspace. Connections share the engine and manager,
-//! with an exclusive barrier when the resolved launch configuration changes.
+//! with a per-project/language barrier when its launch configuration changes.
 use super::wire::{Frame, Query, Semantic, Slot, Status, checked};
 use super::{
     MAX_IPC_FRAME_BYTES, MAX_REQUEST, enabled, read_bounded_ndjson_line_buf, write_ndjson_value,
@@ -12,7 +12,7 @@ use agyrs_lsp::{LspLanguage, LspManager};
 use agyrs_outline::TreeSitterAstAnalyzer;
 use agyrs_win32::win32::{BrokerPipe, ServerJob};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,17 +20,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::windows::named_pipe::NamedPipeServer;
-use tokio::sync::{RwLock, RwLockReadGuard};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 // Persistent readers must not block invalidation ACKs or ready-only probes.
 const SHORT_CONNECTIONS: usize = 4;
-type Configs = HashMap<(PathBuf, LspLanguage), String>;
+type ProjectKey = (PathBuf, LspLanguage);
+type Configs = BTreeMap<ProjectKey, Arc<RwLock<String>>>;
 
 struct Workspace {
     root: PathBuf,
-    configs: RwLock<Configs>,
+    configs: parking_lot::Mutex<Configs>,
     index: Arc<RwLock<()>>,
     lookups: AtomicU64,
 }
@@ -54,7 +55,7 @@ pub async fn serve(args: &[String]) -> io::Result<()> {
     LspManager::global().enable_external_changes();
     let workspace = Arc::new(Workspace {
         root,
-        configs: RwLock::default(),
+        configs: parking_lot::Mutex::default(),
         index: Arc::default(),
         lookups: AtomicU64::default(),
     });
@@ -142,19 +143,19 @@ impl Workspace {
     async fn dispatch(&self, query: Query) -> Option<Value> {
         match query {
             Query::Status => {
-                let configs = self.configs.read().await;
-                let active: Vec<_> = LspManager::global()
-                    .status_snapshot(&[])
-                    .servers
-                    .into_iter()
-                    .filter_map(|server| {
-                        let key = (
-                            canonicalize_best_effort(std::path::Path::new(&server.project_root)),
-                            server.language,
-                        );
-                        Some((configs.get(&key)?.clone(), server))
-                    })
-                    .collect();
+                // Never wait behind a shutdown or report a PID under another config.
+                let configs = self.configs.lock().clone();
+                let mut active = Vec::new();
+                let mut updating = false;
+                for ((project, lang), config) in configs {
+                    let Ok(guard) = config.try_read() else {
+                        updating = true;
+                        continue;
+                    };
+                    if let Some(server) = LspManager::global().running_server(&project, lang) {
+                        active.push((guard.clone(), server));
+                    }
+                }
                 let content_generation = WorkspaceEngine::global()
                     .get_tracked_repo(&self.root)
                     .map(|repo| repo.read_state().content_generation);
@@ -163,6 +164,7 @@ impl Workspace {
                     lookups: self.lookups.load(Ordering::Relaxed),
                     content_generation,
                     servers: active,
+                    updating,
                 })
                 .ok()
             }
@@ -246,8 +248,10 @@ impl Workspace {
         }
     }
 
-    async fn configs_for(&self, slots: &[Slot]) -> Option<RwLockReadGuard<'_, Configs>> {
-        let mut requested = Configs::new();
+    async fn configs_for(&self, slots: &[Slot]) -> Option<Vec<OwnedRwLockReadGuard<String>>> {
+        // Batch requests must acquire distinct keys in a stable order, even if
+        // two hosts submit the same files in opposite orders.
+        let mut requested = BTreeMap::new();
         for slot in slots {
             if Slot::resolve(&self.root, &slot.file)? != *slot {
                 return None;
@@ -260,27 +264,39 @@ impl Workspace {
                 return None;
             }
         }
-        let guard = self.configs.read().await;
-        if requested
-            .iter()
-            .all(|(key, config)| guard.get(key) == Some(config))
-        {
-            return Some(guard);
-        }
-        drop(guard);
-        let mut configs = self.configs.write().await;
-        for slot in slots {
-            if Slot::resolve(&self.root, &slot.file)? != *slot {
-                return None;
-            }
-        }
+        let mut guards = Vec::with_capacity(requested.len());
         for (key, config) in requested {
-            if configs.get(&key).is_some_and(|old| *old != config) {
-                LspManager::global().stop(&key.0, key.1).await;
+            let entry = {
+                let mut configs = self.configs.lock();
+                let lock = configs
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(RwLock::new(config.clone())));
+                Arc::clone(lock)
+            };
+            let read = Arc::clone(&entry).read_owned().await;
+            if *read == config {
+                guards.push(read);
+                continue;
             }
-            configs.insert(key, config);
+            drop(read);
+            let mut write = entry.write_owned().await;
+            if *write != config {
+                // An earlier query may have kept this project busy while its
+                // launch target changed. Revalidate before stopping anything.
+                for slot in slots
+                    .iter()
+                    .filter(|s| s.project == key.0 && s.language == key.1)
+                {
+                    if Slot::resolve(&self.root, &slot.file)? != *slot {
+                        return None;
+                    }
+                }
+                LspManager::global().stop_at(&key.0, &key.0, key.1).await;
+                *write = config;
+            }
+            guards.push(OwnedRwLockWriteGuard::downgrade(write));
         }
-        Some(tokio::sync::RwLockWriteGuard::downgrade(configs))
+        Some(guards)
     }
 
     async fn semantic(&self, slot: Slot, request: Semantic) -> Option<Value> {
@@ -312,13 +328,14 @@ impl Workspace {
             ),
             Semantic::References {
                 position,
+                revision,
                 include_declaration,
                 budget,
             } => serde_json::to_value(
                 manager
-                    .references_at(
+                    .references_at_checked(
                         file,
-                        position,
+                        (position, Some(&revision)),
                         include_declaration,
                         root,
                         Some(budget.min(MAX_REQUEST)),
@@ -343,5 +360,33 @@ impl Workspace {
             ),
         };
         reply.ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn status_does_not_wait_for_a_project_being_reconfigured() {
+        let root = std::env::temp_dir().join(crate::ipc::generate_session_token());
+        let changing = Arc::new(RwLock::new(String::from("previous")));
+        let workspace = Workspace {
+            configs: parking_lot::Mutex::new(BTreeMap::from([(
+                (root.clone(), LspLanguage::TypeScript),
+                Arc::clone(&changing),
+            )])),
+            root,
+            index: Arc::default(),
+            lookups: AtomicU64::default(),
+        };
+        let _guard = changing.write().await;
+        let reply = timeout(Duration::from_secs(1), workspace.dispatch(Query::Status))
+            .await
+            .expect("status waited for a shutdown")
+            .unwrap();
+        let status: Status = serde_json::from_value(reply).unwrap();
+        assert!(status.updating);
+        assert!(status.servers.is_empty());
     }
 }

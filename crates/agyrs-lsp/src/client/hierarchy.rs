@@ -1,6 +1,4 @@
-use super::{
-    LspClient, LspError, PositionEncoding, content_rev, indexing_timeout, open_doc_key, to_lsp_col,
-};
+use super::{LspClient, LspError, PositionEncoding, indexing_timeout, open_doc_key, to_lsp_col};
 use crate::diag_parse::parse_pos;
 use agyrs_core::paths::{canonicalize_best_effort, file_uri_to_path};
 use serde_json::{Value, json};
@@ -106,8 +104,8 @@ impl LspClient {
         let deadline = tokio::time::Instant::now() + timeout;
         let _guard = self.doc_sync_lock.lock().await;
         let target_path = canonicalize_best_effort(path);
-        let (uri, version, source, _) = self.sync_document_inner(&target_path).await?;
-        if content_rev(&source) != expected_rev {
+        let synced = self.sync_for_query(&target_path, false).await?;
+        if synced.rev != expected_rev {
             return Err(invalid("source changed while tracing; retry"));
         }
         self.resync_other_open_docs_inner(&target_path).await;
@@ -116,13 +114,16 @@ impl LspClient {
             return Err(indexing_timeout(PREPARE, timeout));
         }
         let encoding = self.caps.position_encoding;
-        let position = (line0, to_lsp_col(&source, line0, column0, encoding));
+        let position = (
+            line0,
+            to_lsp_col(&synced.raw_content, line0, column0, encoding),
+        );
         let params = json!({
-            "textDocument": { "uri": uri },
+            "textDocument": { "uri": synced.uri },
             "position": { "line": line0, "character": position.1 },
         });
         let prepared = self
-            .request_with_retry(PREPARE, params, deadline, timeout)
+            .request_for_document(&synced, PREPARE, params, deadline, timeout)
             .await?;
         let candidates = prepared
             .as_array()
@@ -148,11 +149,9 @@ impl LspClient {
             "callHierarchy/outgoingCalls"
         };
         let result = self
-            .request_with_retry(method, json!({ "item": item }), deadline, timeout)
+            .request_for_document(&synced, method, json!({ "item": item }), deadline, timeout)
             .await?;
-        if !self.document_is_current(&target_path, version, expected_rev) {
-            return Err(invalid("source changed while tracing; retry"));
-        }
+        self.check_source(&synced, method).await?;
         parse_calls(&result, incoming, encoding)
     }
 }

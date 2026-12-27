@@ -242,22 +242,60 @@ pub(crate) async fn diagnostics(
         .collect()
 }
 
+// A cold workspace is normal. Once a broker is present, a failed or timed
+// out probe must not pass for a definitive list of stopped servers.
+async fn probe_status(root: &Path, budget: Duration) -> Result<Option<Status>, &'static str> {
+    timeout(budget, async {
+        let pipe = match connect(root, false).await {
+            Ok(pipe) => pipe,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("connection failed"),
+        };
+        let connection = Arc::new(Mutex::new(Some(BufReader::new(pipe))));
+        let frame = Frame {
+            root: root.to_owned(),
+            query: Query::Status,
+        };
+        let reply = exchange(&connection, frame, false)
+            .await
+            .ok_or("missing response")?;
+        serde_json::from_value(reply)
+            .map(Some)
+            .map_err(|_| "invalid response")
+    })
+    .await
+    .map_err(|_| "timed out")?
+}
+
 pub(crate) async fn append_status(
     manager: &LspManager,
     roots: &[PathBuf],
     snapshot: &mut LspStatusSnapshot,
-) {
+) -> Option<&'static str> {
     if !eligible(manager) {
-        return;
+        return None;
     }
+    let mut pending = tokio::task::JoinSet::new();
     for root in roots {
-        let canon_root = canonicalize_best_effort(root);
-        let reply = timeout(
-            Duration::from_millis(250),
-            request::<Status>(&canon_root, Query::Status, false),
-        )
-        .await;
-        let Ok(Some(status)) = reply else { continue };
+        let root = canonicalize_best_effort(root);
+        pending.spawn(async move {
+            let status = probe_status(&root, Duration::from_secs(2)).await?;
+            Ok::<_, &'static str>((root, status))
+        });
+    }
+    let mut warning = None;
+    while let Some(reply) = pending.join_next().await {
+        let (canon_root, status) = match reply.unwrap_or(Err("probe cancelled")) {
+            Ok((root, Some(status))) => (root, status),
+            Ok((_, None)) => continue,
+            Err(reason) => {
+                warning.get_or_insert(reason);
+                continue;
+            }
+        };
+        if status.updating {
+            warning.get_or_insert("configuration changing");
+        }
         for (config, server) in status.servers {
             let project = canonicalize_best_effort(Path::new(&server.project_root));
             if server.pid.is_none()
@@ -274,6 +312,12 @@ pub(crate) async fn append_status(
             snapshot.servers.push(server);
         }
     }
+    snapshot.servers.sort_by(|left, right| {
+        left.project_root
+            .cmp(&right.project_root)
+            .then(left.language.cmp(&right.language))
+    });
+    warning
 }
 
 pub(crate) async fn invalidate(

@@ -582,6 +582,17 @@ impl LspClient {
             && external.pending.lock().synchronized(generation)
     }
 
+    /// A status probe must not perform or acknowledge pending filesystem checks.
+    /// Actual acquisition still resolves the names before deciding whether to reuse.
+    pub(crate) fn status_is_current(&self) -> bool {
+        !self.is_dead()
+            && self.configuration_is_current()
+            && self.external.as_ref().is_none_or(|external| {
+                let pending = external.pending.lock();
+                !pending.gap && pending.unchecked_names.is_empty()
+            })
+    }
+
     pub(crate) fn can_reuse(&self) -> bool {
         !self.is_dead()
             && self.configuration_is_current()

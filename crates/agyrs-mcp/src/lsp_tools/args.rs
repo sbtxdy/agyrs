@@ -7,6 +7,42 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::fmt::Display;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LspStatusArgs {
+    #[serde(default)]
+    pub(super) hook_session: Option<String>,
+    #[serde(default)]
+    pub(super) hook_rev: Option<String>,
+    #[serde(default)]
+    pub(super) hook_before_rev: Option<String>,
+    #[serde(default, rename = "cwd")]
+    _cwd: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    pub(super) action: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    pub(super) language: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    pub(super) path: Option<String>,
+}
+
+impl LspStatusArgs {
+    pub(super) fn parse(args: Value) -> Result<Self, ToolOutput> {
+        // Only omitted selectors can broaden a stop. Trimming loses this distinction.
+        let has_path = args.get("path").is_some();
+        let has_language = args.get("language").is_some();
+        let parsed: Self = deserialize_lsp_args(args, "lsp_status")?;
+        if parsed.action.as_deref() == Some("stop")
+            && ((has_path && parsed.path.is_none()) || (has_language && parsed.language.is_none()))
+        {
+            return Err(ToolOutput::err(
+                "Error: 'path' and 'language' must be non-empty when supplied to LSP stop.",
+            ));
+        }
+        Ok(parsed)
+    }
+}
+
 pub(crate) fn trim_opt_str(val: Option<&str>) -> Option<String> {
     val.and_then(|s| {
         let trimmed = s.trim();

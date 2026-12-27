@@ -5,25 +5,28 @@ mod analyze;
 mod args;
 mod hook;
 mod refs;
+mod status;
 
 pub(crate) use analyze::run_analyze_lsp_status;
+use args::{LspStatusArgs, default_true, deserialize_null_default_true};
 pub(crate) use args::{
     check_range, deserialize_lsp_args, deserialize_null_default_bool,
     deserialize_trimmed_opt_string, trim_opt_str,
 };
-use args::{default_true, deserialize_null_default_true};
 
-use crate::ipc::broker::{self, Semantic};
+use crate::ipc::broker;
 use crate::lsp_pos::resolve_pos0;
-use crate::roots::{canonical_paths_eq, sibling_workspace_roots};
+use crate::roots::sibling_workspace_roots;
 use agyrs_analyze::SymbolRefsRequest;
 use agyrs_core::args::parse_maybe_json_array;
-use agyrs_core::budget::{enforce_char_and_byte_budget, truncate_with_char_notice};
+use agyrs_core::budget::truncate_with_char_notice;
 use agyrs_core::encoding::{
     BoundedTextReadWithMeta, RequestedEncoding, read_text_file_bounded_auto_gb_with_meta,
 };
 use agyrs_core::limits::MCP_CALL_BUDGET_SEC;
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, resolve_checked_path};
+use agyrs_core::rayon_bridge::spawn_rayon;
+use agyrs_core::rev::content_rev;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_lsp::{
     LspDiagnostic, LspDiagnosticRelated, LspDiagnosticSeverity, LspError, LspFileDiagnostics,
@@ -31,6 +34,7 @@ use agyrs_lsp::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use status::run_lsp_status_inner;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -63,17 +67,15 @@ pub(crate) fn check_inline_chars(
 }
 
 pub(crate) fn read_text_for_lsp(path: &Path) -> Result<String, String> {
-    match read_text_file_bounded_auto_gb_with_meta(
-        path,
-        MAX_READ_BYTES_FOR_LSP,
-        RequestedEncoding::Auto,
-        false,
-    ) {
+    read_bounded_lsp_text(path, MAX_READ_BYTES_FOR_LSP)
+}
+
+fn read_bounded_lsp_text(path: &Path, limit: u64) -> Result<String, String> {
+    match read_text_file_bounded_auto_gb_with_meta(path, limit, RequestedEncoding::Auto, false) {
         Ok(BoundedTextReadWithMeta::Ok(decoded, _)) => Ok(decoded.raw_content),
         Ok(BoundedTextReadWithMeta::TooLarge(_)) => Err(format!(
-            "Error: '{}' exceeds {} byte LSP file limit.",
-            path.display(),
-            MAX_READ_BYTES_FOR_LSP
+            "Error: '{}' exceeds {limit} byte LSP file limit.",
+            path.display()
         )),
         Ok(BoundedTextReadWithMeta::NotRegularFile) => Err(format!(
             "Error: '{}' is not a regular file.",
@@ -81,6 +83,45 @@ pub(crate) fn read_text_for_lsp(path: &Path) -> Result<String, String> {
         )),
         Err(e) => Err(format!("Error: failed to read '{}': {e}", path.display())),
     }
+}
+
+// Recheck the workspace boundary after the RPC, before reading a path that
+// may have been replaced while the server was working.
+async fn read_after_lsp<T: Send + 'static>(
+    path: &Path,
+    boundary: &Path,
+    read: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let path = path.to_path_buf();
+    let boundary = boundary.to_path_buf();
+    spawn_rayon(move || {
+        let path = canonicalize_best_effort(&path);
+        if rel_posix_under(&canonicalize_best_effort(&boundary), &path).is_none() {
+            return Err("Error: LSP target moved outside workspace; retry.".into());
+        }
+        read(&path)
+    })
+    .await
+    .ok_or("LSP source verification failed.")?
+}
+
+// Earlier files may have changed while another file or broker was pending.
+// Only compare the revision at the synchronization limit. If it has changed,
+// the syntax fallback must open the file under its own smaller byte limit.
+async fn current_diagnostics(
+    path: &Path,
+    boundary: &Path,
+    result: Result<LspFileDiagnostics, LspError>,
+) -> Result<LspFileDiagnostics, String> {
+    let file = result.map_err(|err| err.to_string())?;
+    read_after_lsp(path, boundary, move |path| {
+        let text = read_bounded_lsp_text(path, agyrs_lsp::MAX_SYNC_DOC_BYTES)?;
+        if content_rev(&text) != file.revision {
+            return Err("source changed during diagnostics query; retry".into());
+        }
+        Ok(file)
+    })
+    .await
 }
 
 pub(crate) fn find_owning_root<'a>(path: &Path, roots: &'a [PathBuf]) -> Option<&'a Path> {
@@ -499,17 +540,18 @@ async fn run_diagnostics_inner(
     let mut unavailable = Vec::new();
     let mut pending_paths = Vec::new();
 
-    for ((abs, _boundary_root, rel), diag_res) in resolved.into_iter().zip(batch_results) {
+    for ((abs, boundary_root, rel), diag_res) in resolved.into_iter().zip(batch_results) {
         if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return Err(ToolOutput::err(
                 "Cancelled while waiting for LSP diagnostics.",
             ));
         }
-        match diag_res {
+        match current_diagnostics(&abs, boundary_root, diag_res).await {
             Ok(LspFileDiagnostics {
                 server_name,
                 diagnostics: diags,
                 flycheck_pending,
+                ..
             }) => {
                 succeeded += 1;
                 if flycheck_pending {
@@ -551,7 +593,7 @@ async fn run_diagnostics_inner(
                     total_hits += 1;
                 }
             }
-            Err(err) => match read_text_for_lsp(&abs) {
+            Err(err) => match read_after_lsp(&abs, boundary_root, read_text_for_lsp).await {
                 Ok(source) => {
                     if let Some(name) = agyrs_core::lang::missing_grammar(analyzer.as_ref(), &abs) {
                         unavailable.push(json!({"path": rel, "grammar": name}));
@@ -720,51 +762,47 @@ async fn run_semantic_refs_inner(
     let mut scope = refs::ReferenceScope::resolve(&parsed, cwd, &allowed_roots)?;
     let target = scope.resolve_target(&parsed, cwd, &allowed_roots, analyzer.as_ref())?;
     let mut fallback_reason = "no LSP cursor available; provide 'path' for a target".to_string();
-    if let Some(target) = target {
+    if let Some(mut target) = target {
         let total = Duration::from_secs(cfg.call_timeout_secs.min(MCP_CALL_BUDGET_SEC));
         let remaining = total.saturating_sub(started.elapsed());
-        let query = async {
-            let budget = remaining.min(Duration::from_secs(120));
-            let op = Semantic::References {
-                position: target.pos0,
-                include_declaration: parsed.include_declaration,
-                budget,
-            };
-            match broker::semantic(manager, target.boundary_root, &target.abs_path, op).await {
-                Some(reply) => reply,
-                None => {
-                    manager
-                        .references_at(
-                            &target.abs_path,
-                            target.pos0,
-                            parsed.include_declaration,
-                            target.boundary_root,
-                            Some(budget),
-                        )
-                        .await
-                }
-            }
-        };
+        let query = refs::query_references(manager, &target, parsed.include_declaration, remaining);
         let result = await_with_cancel(
             within_lsp_budget("semantic_refs", remaining, query),
             cancel.as_ref(),
             "Cancelled while waiting for LSP semantic_refs.",
         )
         .await?;
+        // A save can precede its watcher notification, including on a broker.
+        // A named AST fallback can look up the symbol afresh. A cursor must
+        // never silently pick up a different identifier at the old position.
+        let current = read_after_lsp(&target.abs_path, target.boundary_root, read_text_for_lsp)
+            .await
+            .map_err(ToolOutput::err)?;
+        if current != target.source_text {
+            if result.is_ok() || parsed.line.is_some() {
+                return Err(ToolOutput::err(
+                    "Error: source changed while resolving references; retry.",
+                ));
+            }
+            target.source_text = current;
+        }
         if parsed.path.is_none() || result.is_err() {
             scope.infer_definition(&mut parsed, &target, analyzer.as_ref());
         }
         parsed.symbol = parsed.symbol.or(target.detected_symbol);
         match result {
             Ok((server_name, mut locs)) => {
-                scope.filter_locations(&mut locs);
+                scope.filter_locations(&mut locs, &allowed_roots);
                 let total = locs.len();
                 let mut lines_out = vec![format!(
                     "[semantic] [lsp ({server_name}): {total} reference(s) for '{}']",
                     parsed.symbol.as_deref().unwrap_or("<target>")
                 )];
                 let mut loc_items = Vec::new();
-                let mut file_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+                let mut file_cache = HashMap::from([(
+                    canonicalize_best_effort(&target.abs_path),
+                    Some(target.source_text),
+                )]);
                 for loc in locs.iter().take(max_results) {
                     let (rel, snippet) = if is_path_within_roots(&loc.path, &allowed_roots) {
                         let snippet = file_cache
@@ -829,25 +867,6 @@ async fn run_semantic_refs_inner(
     ))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LspStatusArgs {
-    #[serde(default)]
-    hook_session: Option<String>,
-    #[serde(default)]
-    hook_rev: Option<String>,
-    #[serde(default)]
-    hook_before_rev: Option<String>,
-    #[serde(default, rename = "cwd")]
-    _cwd: Option<Value>,
-    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
-    action: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
-    language: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
-    path: Option<String>,
-}
-
 pub async fn run_lsp_status_tool(args: Value, cwd: &Path, inline_max_bytes: usize) -> ToolOutput {
     run_lsp_status_tool_with_roots(args, cwd, inline_max_bytes, &[], None).await
 }
@@ -873,124 +892,6 @@ pub(crate) async fn run_lsp_status_tool_with_roots(
     }
 }
 
-async fn run_lsp_status_inner(
-    args: Value,
-    cwd: &Path,
-    inline_max_bytes: usize,
-    client_workspace_roots: &[PathBuf],
-    mgr: &LspManager,
-    sessions: Option<&agyrs_edits::WorkspaceSessions>,
-) -> Result<ToolOutput, ToolOutput> {
-    let parsed: LspStatusArgs = deserialize_lsp_args(args, "lsp_status")?;
-    let action = parsed.action.as_deref().unwrap_or("status");
-    let allowed_roots = build_allowed_roots(cwd, client_workspace_roots);
-    let resolved_target = parsed
-        .path
-        .as_deref()
-        .map(|raw| resolve_path_in_allowed_roots(raw, cwd, &allowed_roots))
-        .transpose()
-        .map_err(ToolOutput::err)?;
-    let abs_target = resolved_target.as_ref().map(|(p, _)| p.as_path());
-    let boundary_root = resolved_target.as_ref().map_or(cwd, |(_, r)| *r);
-    let lang = match parsed.language.as_deref() {
-        Some(raw) => Some(
-            LspLanguage::from_str_name(raw)
-                .ok_or_else(|| ToolOutput::err(format!("Error: unknown LSP language '{raw}'.")))?,
-        ),
-        None => abs_target.and_then(LspLanguage::from_path),
-    };
-
-    match action {
-        "status" => {}
-        "hook_diagnostics" => {
-            return hook::diagnostics(mgr, boundary_root, abs_target, &parsed, sessions).await;
-        }
-        "warmup" | "restart" => {
-            let l = lang.ok_or_else(|| {
-                ToolOutput::err(format!(
-                    "Error: lsp_status action '{action}' requires 'language' or 'path'."
-                ))
-            })?;
-            let res = match (action, abs_target) {
-                ("warmup", Some(t)) => mgr.warmup_at(t, boundary_root, l).await,
-                ("warmup", None) => mgr.warmup(cwd, l).await,
-                (_, Some(t)) => mgr.restart_at(t, boundary_root, l).await,
-                (_, None) => mgr.restart(cwd, l).await,
-            };
-            res.map_err(|e| ToolOutput::err(format!("Error: LSP {action} failed: {e}")))?;
-        }
-        "stop" => match (lang, abs_target) {
-            (Some(l), Some(t)) => {
-                mgr.stop_at(t, boundary_root, l).await;
-            }
-            (Some(l), None) => {
-                mgr.stop(cwd, l).await;
-            }
-            (None, _) => mgr.shutdown_all().await,
-        },
-        other => {
-            return Err(ToolOutput::err(format!(
-                "Error: unknown lsp_status action '{other}' (expected status, warmup, restart, or stop)."
-            )));
-        }
-    }
-
-    let extra_project_root = match (abs_target, lang) {
-        (Some(target), Some(l)) => Some(agyrs_lsp::find_project_root(target, l, boundary_root)),
-        _ => None,
-    };
-    let mut roots = allowed_roots;
-    if let Some(project_root) = extra_project_root {
-        let canon_proj = canonicalize_best_effort(&project_root);
-        if !roots
-            .iter()
-            .any(|r| canonical_paths_eq(&canonicalize_best_effort(r), &canon_proj))
-        {
-            roots.push(project_root);
-        }
-    }
-    let mut snap = mgr.status_snapshot(&roots);
-    if action == "status" {
-        broker::append_status(mgr, &roots, &mut snap).await;
-    }
-    if action == "status"
-        && parsed.language.is_some()
-        && let Some(filter_lang) = lang
-    {
-        snap.servers.retain(|srv| srv.language == filter_lang);
-    }
-    let mut lines = vec![format!(
-        "LSP proxy: disabled={} max_servers={} idle_timeout={}s servers={}",
-        snap.disabled,
-        snap.max_servers,
-        snap.idle_timeout_secs,
-        snap.servers.len()
-    )];
-    for srv in &snap.servers {
-        lines.push(format!(
-            "  - {} ({}) [{}] installed={} open_docs={} pid={:?}{}",
-            srv.language.as_str(),
-            srv.server_name,
-            serde_json::to_string(&srv.state)
-                .unwrap_or_default()
-                .trim_matches('"'),
-            srv.installed,
-            srv.open_documents,
-            srv.pid,
-            srv.last_error
-                .as_deref()
-                .map_or_else(String::new, |e| format!(" err={e}"))
-        ));
-    }
-    let text = lines.join("\n");
-    let text = enforce_char_and_byte_budget(&text, inline_max_bytes, inline_max_bytes);
-    Ok(ToolOutput {
-        text,
-        is_error: false,
-        structured_content: serde_json::to_value(&snap).ok(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1012,6 +913,151 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         dir
+    }
+
+    // Change the target at a protocol boundary, without racing sleeps against startup.
+    async fn query_semantic_refs_during(change_on: &str, args: Value) -> ToolOutput {
+        let base = temp_test_dir("refs-source");
+        let repo = base.join("test/project");
+        let sibling = base.join("tests/other");
+        for dir in [&repo, &sibling] {
+            std::fs::create_dir_all(dir.join("tests")).expect("create test directory in workspace");
+            std::fs::write(dir.join("tests/check.ts"), "foo();\n").expect("write test call site");
+        }
+        std::fs::write(repo.join("tsconfig.json"), "{}")
+            .expect("write TypeScript project configuration");
+        std::fs::write(sibling.join("caller.ts"), "foo();\n")
+            .expect("write sibling workspace call site");
+        let file = repo.join("main.ts");
+        std::fs::write(&file, "function foo() {}\nfunction bar() {}\n")
+            .expect("write initial reference target");
+        let script = base.join("refs.mjs");
+        let server = r#"
+import fs from "node:fs";
+let buffer = Buffer.alloc(0);
+for await (const chunk of process.stdin) {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep < 0) break;
+    const length = Number(/Content-Length:\s*(\d+)/i.exec(buffer.toString("ascii", 0, sep))[1]);
+    const end = sep + 4 + length;
+    if (buffer.length < end) break;
+    const {method, params, id} = JSON.parse(buffer.toString("utf8", sep + 4, end));
+    buffer = buffer.subarray(end);
+    if (method === "exit") process.exit(0);
+    if (id === undefined) continue;
+    if (method === CHANGE_ON) {
+      fs.writeFileSync("main.ts", "function bar() {}\nfoo();\n");
+      fs.writeFileSync("moved.ts", "export function foo() {}\n");
+    }
+    let result = null;
+    if (method === "initialize") result = {capabilities: {textDocumentSync:1}};
+    if (method === "textDocument/references") {
+      fs.writeFileSync("references.sent", JSON.stringify(params.position));
+      const {uri} = params.textDocument;
+      const start = params.position;
+      result = [{uri, range: {start, end: {...start, character: start.character + 3}}}];
+      for (const path of ["tests/check.ts", "../../tests/other/caller.ts", "../../tests/other/tests/check.ts",
+                          "../../tests/dependency/lib.ts", "../../tests/dependency/lib.test.ts"]) {
+        result.push({uri: new URL(path, uri).href,
+          range: {start: {line:0, character:0}, end: {line:0, character:3}}});
+      }
+    }
+    const body = JSON.stringify({jsonrpc: "2.0", id, result});
+    process.stdout.write("Content-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body);
+  }
+}
+"#;
+        std::fs::write(
+            &script,
+            server.replace("CHANGE_ON", &json!(change_on).to_string()),
+        )
+        .expect("write mock reference server");
+        let manager = LspManager::with_overrides(
+            1,
+            Duration::from_secs(60),
+            false,
+            HashMap::from([(LspLanguage::TypeScript, script)]),
+        );
+        let out = run_semantic_refs_inner(
+            args,
+            &repo,
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+            None,
+            &[repo.clone(), sibling],
+            &manager,
+        )
+        .await
+        .unwrap_or_else(|out| out);
+        manager.shutdown_all().await;
+        let moved = std::fs::read_to_string(file)
+            .expect("read reference target after query")
+            .starts_with("function bar");
+        let requested = repo.join("references.sent").exists();
+        std::fs::remove_dir_all(base).expect("remove reference query fixture");
+        assert_eq!(moved, !change_on.is_empty(), "{}", out.text);
+        assert_eq!(requested, change_on != "initialize", "{}", out.text);
+        out
+    }
+
+    #[tokio::test]
+    async fn semantic_refs_rejects_position_moved_during_startup() {
+        let out =
+            query_semantic_refs_during("initialize", json!({"path":"main.ts","line":1})).await;
+        assert!(out.is_error, "a stale cursor must be retried: {}", out.text);
+        assert!(
+            out.text.contains("changed") && !out.text.starts_with("[semantic]"),
+            "{}",
+            out.text
+        );
+    }
+
+    #[tokio::test]
+    async fn semantic_refs_fallback_discovers_the_moved_declaration() {
+        let out =
+            query_semantic_refs_during("initialize", json!({"path":"main.ts","symbol":"foo"}))
+                .await;
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.starts_with("[static]"), "{}", out.text);
+        assert!(out.text.contains("changed"), "{}", out.text);
+        assert!(out.text.contains("moved.ts:L1"), "{}", out.text);
+    }
+
+    #[tokio::test]
+    async fn semantic_refs_rejects_position_moved_before_reply() {
+        let out = query_semantic_refs_during(
+            "textDocument/references",
+            json!({"path":"main.ts","symbol":"foo"}),
+        )
+        .await;
+        assert!(
+            out.text.contains("changed") && !out.text.starts_with("[semantic]"),
+            "{}",
+            out.text
+        );
+    }
+
+    #[tokio::test]
+    async fn semantic_refs_excludes_tests_relative_to_each_workspace() {
+        let out = query_semantic_refs_during(
+            "",
+            json!({"path":"main.ts","symbol":"foo","exclude_tests":true}),
+        )
+        .await;
+        let data = out.structured_content.as_ref().expect("semantic response");
+        assert_eq!(data["mode"], "lsp", "{}", out.text);
+        assert_eq!(data["total"], 3, "{}", out.text);
+        assert_eq!(data["locations"][2]["path"], "[external]");
+        assert_eq!(data["locations"][2]["snippet"], "[external]");
+        assert_eq!(data["locations"][0]["path"], "main.ts");
+        assert!(
+            data["locations"][1]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("/other/caller.ts")
+        );
     }
 
     #[tokio::test]
@@ -1349,17 +1395,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[tokio::test]
-    async fn diagnostics_multi_file_shares_overall_deadline_budget() {
-        let dir = temp_test_dir("shared-budget");
-        std::fs::write(dir.join("tsconfig.json"), "{}").expect("tsconfig");
-        let f1 = dir.join("a.ts");
-        let f2 = dir.join("b.ts");
-        let f3 = dir.join("c.ts");
-        std::fs::write(&f1, "const a = 1;\n").expect("write a");
-        std::fs::write(&f2, "const b = 2;\n").expect("write b");
-        std::fs::write(&f3, "const c = 3;\n").expect("write c");
-
+    fn silent_lsp_script(dir: &Path) -> PathBuf {
         let script = dir.join("silent_diag.mjs");
         std::fs::write(
             &script,
@@ -1394,6 +1430,114 @@ process.stdin.on("data", (chunk) => {
 "#,
         )
         .expect("write silent_diag.mjs");
+        script
+    }
+
+    #[tokio::test]
+    async fn lsp_stop_rejects_unresolved_path_without_stopping_other_projects() {
+        let root = temp_test_dir("scoped-stop");
+        let ts = LspLanguage::TypeScript;
+        let mgr = LspManager::with_overrides(
+            3,
+            Duration::from_secs(60),
+            false,
+            HashMap::from([(ts, silent_lsp_script(&root))]),
+        );
+        let mut started = Vec::new();
+        for name in ["first", "second"] {
+            let project = root.join(name);
+            std::fs::create_dir(&project).unwrap();
+            std::fs::write(project.join("tsconfig.json"), "{}").unwrap();
+            std::fs::write(project.join("main.ts"), "const x = 1;").unwrap();
+            started.push(mgr.warmup(&project, ts).await.unwrap().pid.unwrap());
+        }
+        std::fs::write(root.join("first/README.md"), "# Project").unwrap();
+        let running = || {
+            mgr.status_snapshot(&[])
+                .servers
+                .into_iter()
+                .filter_map(|server| server.pid)
+                .collect::<Vec<_>>()
+        };
+        let stop = |args| run_lsp_status_inner(args, &root, 4096, &[], &mgr, None);
+        let invalid = stop(json!({"action":"stop", "path":"first/README.md"})).await;
+        let after_invalid = running();
+        std::fs::write(root.join("standalone.ts"), "const x = 1;").unwrap();
+        let parent = mgr.warmup(&root, ts).await.unwrap().pid.unwrap();
+        assert!(running().contains(&parent));
+        let standalone = stop(json!({"action":"stop", "path":"standalone.ts"})).await;
+        let after_standalone = running();
+        let scoped = stop(json!({"action":"stop", "path":"first/main.ts"})).await;
+        let after_scoped = running();
+        let all = stop(json!({"action":"stop"})).await;
+        let after_all = running();
+        mgr.shutdown_all().await;
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(
+            after_invalid, started,
+            "unresolved path stopped live servers"
+        );
+        let error = invalid.expect_err("unknown file extension requires an explicit language");
+        assert!(
+            error.is_error && error.text.contains("language"),
+            "{}",
+            error.text
+        );
+        standalone.expect("stop the standalone file's own server");
+        assert_eq!(
+            after_standalone, started,
+            "parent file stopped nested projects"
+        );
+        scoped.expect("stop only the project selected by the TypeScript file");
+        assert_eq!(after_scoped, [started[1]]);
+        all.expect("bare stop should still stop all servers");
+        assert!(after_all.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lsp_stop_rejects_invalid_selectors_instead_of_broadening_scope() {
+        let root = temp_test_dir("blank-stop");
+        std::fs::create_dir(root.join("folder.ts")).unwrap();
+        let mgr = LspManager::with_overrides(1, Duration::from_secs(60), true, HashMap::new());
+        let stop = |args| run_lsp_status_inner(args, &root, 4096, &[], &mgr, None);
+        let mut accepted = Vec::new();
+        for args in [
+            json!({"action":"stop","path":" "}),
+            json!({"action":"stop","language":""}),
+            json!({"action":"stop","path":" ", "language":"ts"}),
+            json!({"action":"stop","path":null}),
+            json!({"action":"stop","language":null}),
+            json!({"action":"stop","path":"."}),
+            json!({"action":"stop","language":"unknown"}),
+            json!({"action":"stop","path":"misspelled/main.ts"}),
+            json!({"action":"stop","path":"missing","language":"ts"}),
+            json!({"action":"stop","path":"folder.ts"}),
+        ] {
+            if stop(args.clone()).await.is_ok() {
+                accepted.push(args);
+            }
+        }
+        let explicit = stop(json!({"action":"stop","path":".","language":"typescript"})).await;
+        let language_only = stop(json!({"action":"stop","language":"ts"})).await;
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(accepted.is_empty(), "accepted broader stops: {accepted:?}");
+        explicit.expect("an explicit language resolves a directory target");
+        language_only.expect("language-only stop remains scoped to the workspace");
+    }
+
+    #[tokio::test]
+    async fn diagnostics_multi_file_shares_overall_deadline_budget() {
+        let dir = temp_test_dir("shared-budget");
+        std::fs::write(dir.join("tsconfig.json"), "{}").expect("tsconfig");
+        let f1 = dir.join("a.ts");
+        let f2 = dir.join("b.ts");
+        let f3 = dir.join("c.ts");
+        std::fs::write(&f1, "const a = 1;\n").expect("write a");
+        std::fs::write(&f2, "const b = 2;\n").expect("write b");
+        std::fs::write(&f3, "const c = 3;\n").expect("write c");
+
+        let script = silent_lsp_script(&dir);
 
         let mut ov = HashMap::new();
         ov.insert(LspLanguage::TypeScript, script);
@@ -1657,9 +1801,7 @@ process.stdin.on("data", (chunk) => {
         );
     }
 
-    #[tokio::test]
-    async fn diagnostics_renders_related_information_masks_external_paths_and_preserves_batch_order()
-     {
+    fn diagnostics_fixture() -> (PathBuf, PathBuf, LspManager) {
         let base = temp_test_dir("related-order");
         let repo = base.join("repo");
         let outside = base.join("outside");
@@ -1688,6 +1830,7 @@ process.stdin.on("data", (chunk) => {
         let script = base.join("related_order_lsp.mjs");
         let script_body = format!(
             r#"
+import fs from "node:fs";
 const HELPER_URI = {helper_uri_json};
 const SECRET_URI = {secret_uri_json};
 const LONG_NOTE = {long_note_json};
@@ -1728,6 +1871,9 @@ process.stdin.on("data", (chunk) => {{
       send({{ jsonrpc: "2.0", id: msg.id, result: uris.map(uri => ({{uri, range}})) }});
     }} else if (msg.method === "textDocument/diagnostic") {{
       const uri = msg.params.textDocument.uri;
+      if (uri === HELPER_URI) {{
+        fs.appendFileSync(new URL("z_first.ts", HELPER_URI), "const broken = ;\n");
+      }}
       if (uri.endsWith("/z_first.ts")) {{
         send({{
           jsonrpc: "2.0",
@@ -1786,6 +1932,83 @@ process.stdin.on("data", (chunk) => {{
         let mut ov = HashMap::new();
         ov.insert(LspLanguage::TypeScript, script);
         let mgr = LspManager::with_overrides(2, Duration::from_secs(60), false, ov);
+        (base, repo, mgr)
+    }
+
+    #[tokio::test]
+    async fn diagnostics_rechecks_large_documents_without_expanding_syntax_fallback() {
+        let (base, repo, mgr) = diagnostics_fixture();
+        let padding = " ".repeat(MAX_READ_BYTES_FOR_LSP as usize);
+        std::fs::write(
+            repo.join("z_first.ts"),
+            format!("const bad = 1;\n{padding}\n"),
+        )
+        .expect("write file larger than the syntax-only limit");
+        let query = |paths| {
+            run_diagnostics_inner(
+                diagnostic_args(json!({"paths": paths})),
+                &repo,
+                (Duration::from_secs(5), Duration::from_secs(15)),
+                Arc::new(TreeSitterAstAnalyzer),
+                None,
+                &[],
+                &mgr,
+            )
+        };
+        let fresh = query(json!(["z_first.ts"])).await;
+        // The second RPC appends text to the first file. Its old semantic
+        // diagnostics must be discarded, and the static read must stay bounded.
+        let stale = query(json!(["z_first.ts", "helper.ts"])).await;
+        mgr.shutdown_all().await;
+        std::fs::remove_dir_all(base).expect("remove large diagnostics fixture");
+        let fresh = fresh.expect("large file should keep its LSP response");
+        assert!(
+            fresh.text.contains("[semantic] [z_first.ts]"),
+            "{}",
+            fresh.text
+        );
+        assert!(fresh.text.contains("primary line 1"), "{}", fresh.text);
+        let stale = stale.expect("second file should keep its LSP response");
+        assert!(!stale.text.contains("primary line 1"), "{}", stale.text);
+        let error = format!("exceeds {MAX_READ_BYTES_FOR_LSP} byte LSP file limit");
+        assert!(stale.text.contains(&error), "{}", stale.text);
+        assert!(
+            stale.text.contains("[semantic] [helper.ts]"),
+            "{}",
+            stale.text
+        );
+    }
+
+    #[tokio::test]
+    async fn diagnostics_rechecks_earlier_replies_after_the_batch_finishes() {
+        let (base, repo, mgr) = diagnostics_fixture();
+        // The mock writes invalid syntax to z_first.ts during the second RPC.
+        let out = run_diagnostics_inner(
+            diagnostic_args(json!({"paths":["z_first.ts", "helper.ts"]})),
+            &repo,
+            (Duration::from_secs(5), Duration::from_secs(15)),
+            Arc::new(TreeSitterAstAnalyzer),
+            None,
+            &[],
+            &mgr,
+        )
+        .await
+        .expect("mixed diagnostic batch");
+        mgr.shutdown_all().await;
+        std::fs::remove_dir_all(base).expect("remove diagnostics fixture");
+        assert!(out.text.contains("[static] [z_first.ts]"), "{}", out.text);
+        assert!(out.text.contains("source changed"), "{}", out.text);
+        assert!(!out.text.contains("primary line 1"), "{}", out.text);
+        let items = &out.structured_content.expect("structured data")["diagnostics"];
+        assert_eq!(items[0]["mode"], "tree-sitter");
+        assert_eq!(items[0]["path"], "z_first.ts");
+        assert!(out.text.contains("[semantic] [helper.ts]"), "{}", out.text);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_renders_related_information_masks_external_paths_and_preserves_batch_order()
+     {
+        let (base, repo, mgr) = diagnostics_fixture();
         let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
         let out = match run_diagnostics_inner(

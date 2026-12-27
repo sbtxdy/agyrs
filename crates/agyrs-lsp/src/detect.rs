@@ -367,25 +367,13 @@ pub fn resolve_explicit_path(
     )
 }
 
-/// Probes all supported languages under `workspace_root` without launching processes.
-pub fn detect_available_servers(
-    workspace_root: &Path,
-) -> Vec<(LspLanguage, Option<LspDetectedServer>)> {
-    [
-        LspLanguage::Rust,
-        LspLanguage::TypeScript,
-        LspLanguage::Python,
-        LspLanguage::Go,
-        LspLanguage::Cpp,
-    ]
-    .into_iter()
-    .map(|lang| {
-        let root = find_project_root(workspace_root, lang, workspace_root);
-        let detected = resolve_language_server(lang, &root).ok();
-        (lang, detected)
-    })
-    .collect()
-}
+pub(crate) const SUPPORTED_LANGUAGES: [LspLanguage; 5] = [
+    LspLanguage::Rust,
+    LspLanguage::TypeScript,
+    LspLanguage::Python,
+    LspLanguage::Go,
+    LspLanguage::Cpp,
+];
 
 fn resolve_explicit_override(
     lang: LspLanguage,

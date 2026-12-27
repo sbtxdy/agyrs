@@ -6,6 +6,20 @@ use serde_json::json;
 use std::fs;
 
 #[test]
+fn semantic_refs_broker_requires_the_resolved_source_revision() {
+    let mut op = json!({"References": {
+        "position": [0, 9], "include_declaration": true, "budget": Duration::from_secs(5)
+    }});
+    assert!(
+        serde_json::from_value::<Semantic>(op.clone()).is_err(),
+        "unbound cursor accepted"
+    );
+    op["References"]["revision"] = json!(agyrs_core::rev::content_rev("function foo() {}\n"));
+    let request = serde_json::from_value::<Semantic>(op.clone()).unwrap();
+    assert_eq!(json!(request), op);
+}
+
+#[test]
 fn closed_protocol_rejects_commands_edits_and_unknown_fields() {
     for query in [
         json!({"Exec":{"command":"echo"}}),
@@ -72,6 +86,42 @@ fn invalidation_frames_keep_each_declared_roots_changes_private() {
         );
     }
     assert!(invalidation_frame(PathBuf::from("C:/ws/other"), &paths, created).is_none());
+}
+
+#[tokio::test]
+async fn status_distinguishes_a_cold_broker_from_a_delayed_or_timed_out_reply() {
+    let root = std::env::temp_dir().join(super::super::generate_session_token());
+    let endpoint = BrokerPipe::new(&root).expect("endpoint");
+    let budget = Duration::from_secs(2);
+    assert!(matches!(probe_status(&root, budget).await, Ok(None)));
+
+    let listener = endpoint.listen(true).expect("listen");
+    let serve = async {
+        listener.connect().await.unwrap();
+        let mut reader = BufReader::new(listener);
+        let request = read_bounded_ndjson_line_buf(&mut reader, MAX_IPC_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        let frame: Frame = serde_json::from_str(&request).unwrap();
+        assert!(matches!(frame.query, Query::Status));
+        sleep(Duration::from_millis(300)).await;
+        // Older brokers do not include the configuration transition flag.
+        let response = json!({"servers": [], "lookups": 0, "pid": 123});
+        write_ndjson_value(reader.get_mut(), &response)
+            .await
+            .unwrap();
+        reader
+    };
+    let (reply, _socket) = tokio::join!(probe_status(&root, budget), serve);
+    let status = reply.unwrap().unwrap();
+    assert_eq!(status.pid, 123);
+    assert!(!status.updating);
+    let _silent = endpoint.listen(false).unwrap();
+    assert!(matches!(
+        probe_status(&root, Duration::from_millis(50)).await,
+        Err("timed out")
+    ));
 }
 
 #[tokio::test]

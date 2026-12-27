@@ -1,7 +1,7 @@
-use super::{LspClient, LspError, PositionEncoding, content_rev, indexing_timeout, to_lsp_col};
+use super::{LspClient, LspError, PositionEncoding, indexing_timeout, to_lsp_col};
 use crate::diag_parse::parse_pos;
 use crate::position::{byte_col_to_lsp_col, lsp_col_to_byte_col};
-use agyrs_core::paths::file_uri_to_path;
+use agyrs_core::paths::{canonicalize_best_effort, file_uri_to_path};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -164,26 +164,31 @@ impl LspClient {
     ) -> Result<LspInspection, LspError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let _guard = self.doc_sync_lock.lock().await;
-        let (uri, version, source, _) = self.sync_document_inner(path).await?;
-        if content_rev(&source) != expected_rev {
+        let synced = self
+            .sync_for_query(&canonicalize_best_effort(path), false)
+            .await?;
+        if synced.rev != expected_rev {
             return Err(LspError::Protocol {
                 method: "inspect".to_string(),
                 message: "source changed after resolving target; retry".to_string(),
             });
         }
-        self.resync_other_open_docs_inner(path).await;
+        self.resync_other_open_docs_inner(&synced.path).await;
         drop(_guard);
         if !self.wait_for_initial_ready(deadline).await? {
             return Err(indexing_timeout("inspect", timeout));
         }
         let encoding = self.caps.position_encoding;
+        let source = &synced.raw_content;
+        let uri = &synced.uri;
         let params = json!({
             "textDocument": { "uri": uri },
-            "position": { "line": line0, "character": to_lsp_col(&source, line0, column0, encoding) },
+            "position": { "line": line0, "character": to_lsp_col(source, line0, column0, encoding) },
         });
         let mut refs_params = params.clone();
         refs_params["context"] = json!({"includeDeclaration":false});
-        let query = |method, params| self.request_with_retry(method, params, deadline, timeout);
+        let query =
+            |method, params| self.request_for_document(&synced, method, params, deadline, timeout);
         let hints = async {
             let Some((start, end)) = hint_lines.filter(|_| self.caps.supports_inlay_hints) else {
                 return Ok(None);
@@ -214,12 +219,7 @@ impl LspClient {
             query("textDocument/references", refs_params),
             hints,
         );
-        if !self.document_is_current(path, version, expected_rev) {
-            return Err(LspError::Protocol {
-                method: "inspect".into(),
-                message: "source changed during inspection; retry".into(),
-            });
-        }
+        self.check_source(&synced, "inspect").await?;
         Ok(LspInspection {
             server: self.detected.server_name.clone(),
             definitions: definitions

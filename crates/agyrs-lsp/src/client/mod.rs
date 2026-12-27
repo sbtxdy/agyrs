@@ -3,6 +3,7 @@ mod diagnostics;
 mod external;
 pub(crate) mod hierarchy;
 pub(crate) mod inspection;
+mod snapshot;
 mod watched;
 
 use crate::client_ready::{self, ProgressSettle, StartCancelToken, indexing_timeout};
@@ -20,6 +21,7 @@ use agyrs_core::rev::content_rev;
 use agyrs_core::workspace::{FileChangeStamp, FileFingerprint, read_stamped_text_auto_gb};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use snapshot::{SyncedDoc, source_changed};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,7 +29,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Mutex as AsyncMutex;
 
-const MAX_SYNC_DOC_BYTES: u64 = 16 * 1024 * 1024;
+/// On-disk byte limit for synchronizing a document and verifying its revision.
+pub const MAX_SYNC_DOC_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_OPEN_DOCS: usize = 64;
 
 fn sync_read_error(path: &Path) -> LspError {
@@ -55,7 +58,7 @@ pub(crate) fn open_doc_key(path: &Path) -> String {
     posix.to_ascii_lowercase()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct OpenDocState {
     path: PathBuf,
     uri: String,
@@ -74,13 +77,14 @@ struct OpenDocState {
     diagnostic_baseline: Option<(String, Arc<[u64]>)>,
 }
 
-#[derive(Debug, Clone)]
-struct SyncedDoc {
-    path: PathBuf,
-    uri: String,
-    version: i64,
-    raw_content: Arc<str>,
-    before_seq: u64,
+impl OpenDocState {
+    fn begin_change(&mut self) -> i64 {
+        // A cancelled send can still reach the server. Reserve its version now
+        // and force another full change on retry, even if the text was restored.
+        self.sync_pending = true;
+        self.version = self.version.saturating_add(1);
+        self.version
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -300,14 +304,6 @@ impl LspClient {
         change.generation
     }
 
-    fn document_is_current(&self, path: &Path, version: i64, rev: &str) -> bool {
-        let key = open_doc_key(&canonicalize_best_effort(path));
-        self.open_docs
-            .lock()
-            .get(&key)
-            .is_some_and(|doc| !doc.sync_pending && doc.version == version && doc.rev == rev)
-    }
-
     async fn sync_target_and_other_open_docs(&self, path: &Path) -> Result<SyncedDoc, LspError> {
         let _guard = self.doc_sync_lock.lock().await;
         self.sync_target_and_other_open_docs_inner(path).await
@@ -319,17 +315,9 @@ impl LspClient {
     ) -> Result<SyncedDoc, LspError> {
         let canon = canonicalize_best_effort(path);
         self.resync_other_open_docs_inner(&canon).await;
-        let (uri, mut version, raw_content, mut before_seq) =
-            self.sync_document_inner(&canon).await?;
-        self.refresh_clangd_diagnostics(&canon, &mut version, &mut before_seq)
-            .await?;
-        Ok(SyncedDoc {
-            path: canon,
-            uri,
-            version,
-            raw_content,
-            before_seq,
-        })
+        let mut doc = self.sync_for_query(&canon, false).await?;
+        self.refresh_clangd_diagnostics(&mut doc).await?;
+        Ok(doc)
     }
 
     /// Synchronizes non-batch open docs once, then synchronizes every path in `paths`.
@@ -356,15 +344,8 @@ impl LspClient {
                 results.push(Ok(existing.clone()));
                 continue;
             }
-            match self.sync_document_inner(&canon).await {
-                Ok((uri, version, raw_content, before_seq)) => {
-                    let doc = SyncedDoc {
-                        path: canon,
-                        uri,
-                        version,
-                        raw_content,
-                        before_seq,
-                    };
+            match self.sync_for_query(&canon, false).await {
+                Ok(doc) => {
                     synced_by_key.insert(doc_key, doc.clone());
                     results.push(Ok(doc));
                 }
@@ -374,9 +355,7 @@ impl LspClient {
 
         for result in &mut results {
             if let Ok(doc) = result
-                && let Err(error) = self
-                    .refresh_clangd_diagnostics(&doc.path, &mut doc.version, &mut doc.before_seq)
-                    .await
+                && let Err(error) = self.refresh_clangd_diagnostics(doc).await
             {
                 *result = Err(error);
             }
@@ -424,16 +403,9 @@ impl LspClient {
     async fn sync_document_if_open(&self, path: &Path) -> Result<(), LspError> {
         let _guard = self.doc_sync_lock.lock().await;
         let canon = canonicalize_best_effort(path);
-        {
-            let mut docs = self.open_docs.lock();
-            let Some(doc) = docs.get_mut(&open_doc_key(&canon)) else {
-                return Ok(());
-            };
-            // A failed or cancelled refresh must invalidate outstanding replies, even
-            // when the file has become unreadable or exceeds the synchronization cap.
-            doc.sync_pending = true;
+        if self.open_docs.lock().contains_key(&open_doc_key(&canon)) {
+            self.sync_document(&canon, false, true).await?;
         }
-        self.sync_document(&canon, false, false).await?;
         Ok(())
     }
 
@@ -463,13 +435,6 @@ impl LspClient {
         Ok(Some(removed.uri))
     }
 
-    async fn sync_document_inner(
-        &self,
-        path: &Path,
-    ) -> Result<(String, i64, Arc<str>, u64), LspError> {
-        self.sync_document(path, true, false).await
-    }
-
     /// Re-reads disk bytes unconditionally, avoiding Windows coarse (~15.6 ms)
     /// NTFS `ChangeTime` collisions across rapid same-size in-place overwrites.
     pub(super) async fn sync_document_fresh(
@@ -495,10 +460,11 @@ impl LspClient {
         })?;
 
         let probe = (!force_read).then(|| FileChangeStamp::probe_regular_file(&canon));
-        let mut existing = {
+        // Diagnostics may publish a new baseline while we read or send. Never
+        // replace a live entry with a snapshot taken before either operation.
+        let mut existing_uri = {
             let mut docs = self.open_docs.lock();
-            let doc = docs.get_mut(&doc_key);
-            if let Some(doc) = doc {
+            if let Some(doc) = docs.get_mut(&doc_key) {
                 if promote {
                     doc.last_used = self.doc_tick.fetch_add(1, Ordering::Relaxed);
                 }
@@ -515,12 +481,21 @@ impl LspClient {
                         doc.diagnostics_floor,
                     ));
                 }
+                Some(doc.uri.clone())
+            } else {
+                None
             }
-            docs.get(&doc_key).cloned()
         };
         let read_started = SystemTime::now();
-        let (content, fingerprint, stamp) = read_stamped_text_auto_gb(&canon, MAX_SYNC_DOC_BYTES)
-            .ok_or_else(|| sync_read_error(&canon))?;
+        let Some((content, fingerprint, stamp)) =
+            read_stamped_text_auto_gb(&canon, MAX_SYNC_DOC_BYTES)
+        else {
+            // A failed refresh must invalidate outstanding replies, including oversized files.
+            if let Some(doc) = self.open_docs.lock().get_mut(&doc_key) {
+                doc.sync_pending = true;
+            }
+            return Err(sync_read_error(&canon));
+        };
         let stamp = if stamp.is_stable_at(fingerprint, read_started) {
             stamp
         } else {
@@ -528,23 +503,21 @@ impl LspClient {
         };
         let raw_content: Arc<str> = content.into();
         let new_rev = content_rev(&raw_content);
-        if existing.as_ref().is_some_and(|prev| prev.uri != uri)
-            && let Some(prev) = existing.take()
-        {
+        if let Some(old_uri) = existing_uri.take_if(|old| old.as_str() != uri) {
             self.record_workspace_change(self.transport.diagnostic_sequence());
             self.open_docs.lock().remove(&doc_key);
-            self.transport.mark_superseded_uri(&prev.uri, &uri);
-            self.transport.clear_published_diagnostics(&prev.uri);
+            self.transport.mark_superseded_uri(&old_uri, &uri);
+            self.transport.clear_published_diagnostics(&old_uri);
             let _ = self
                 .transport
                 .notify(
                     "textDocument/didClose",
-                    json!({ "textDocument": { "uri": prev.uri } }),
+                    json!({ "textDocument": { "uri": old_uri } }),
                 )
                 .await;
         }
         let before_seq = self.transport.diagnostic_sequence();
-        match existing {
+        match existing_uri {
             None => {
                 let victim = {
                     let docs = self.open_docs.lock();
@@ -602,22 +575,24 @@ impl LspClient {
                 );
                 Ok((uri, version, raw_content, before_seq))
             }
-            Some(mut prev) => {
-                prev.sync_pending = false;
-                prev.path = canon;
-                prev.fingerprint = fingerprint;
-                prev.stamp = stamp;
-                prev.raw_content = Arc::clone(&raw_content);
-                if prev.rev == new_rev {
-                    let doc_uri = prev.uri.clone();
-                    let version = prev.version;
-                    let floor = prev.diagnostics_floor;
-                    self.open_docs.lock().insert(doc_key, prev);
-                    return Ok((doc_uri, version, raw_content, floor));
-                }
-                let next_version = prev.version.saturating_add(1);
-                let doc_uri = prev.uri.clone();
-                prev.diagnostics_generation = self.record_workspace_change(before_seq);
+            Some(doc_uri) => {
+                let closed = || source_changed("sync_document");
+                let refresh = |doc: &mut OpenDocState| {
+                    doc.path = canon;
+                    doc.fingerprint = fingerprint;
+                    doc.stamp = stamp;
+                    doc.raw_content = Arc::clone(&raw_content);
+                };
+                let next_version = {
+                    let mut docs = self.open_docs.lock();
+                    let doc = docs.get_mut(&doc_key).ok_or_else(closed)?;
+                    if !doc.sync_pending && doc.rev == new_rev {
+                        refresh(doc);
+                        return Ok((doc_uri, doc.version, raw_content, doc.diagnostics_floor));
+                    }
+                    doc.begin_change()
+                };
+                let generation = self.record_workspace_change(before_seq);
                 self.transport
                     .notify(
                         "textDocument/didChange",
@@ -627,10 +602,15 @@ impl LspClient {
                         }),
                     )
                     .await?;
-                prev.version = next_version;
-                prev.rev = new_rev;
-                prev.diagnostics_floor = before_seq;
-                self.open_docs.lock().insert(doc_key, prev);
+                {
+                    let mut docs = self.open_docs.lock();
+                    let doc = docs.get_mut(&doc_key).ok_or_else(closed)?;
+                    refresh(doc);
+                    doc.sync_pending = false;
+                    doc.rev = new_rev;
+                    doc.diagnostics_floor = before_seq;
+                    doc.diagnostics_generation = generation;
+                }
                 let _ = self
                     .transport
                     .notify(
@@ -671,17 +651,6 @@ impl LspClient {
         .await
     }
 
-    async fn request_with_retry(
-        &self,
-        method: &str,
-        params: Value,
-        deadline: tokio::time::Instant,
-        total_timeout: Duration,
-    ) -> Result<Value, LspError> {
-        client_ready::request_with_retry(&self.transport, method, params, deadline, total_timeout)
-            .await
-    }
-
     async fn request_with_cold_invalid_params_retry(
         &self,
         method: &str,
@@ -708,15 +677,18 @@ impl LspClient {
     pub async fn references(
         &self,
         path: &Path,
-        line0: u32,
-        utf8_byte_col0: u32,
+        ((line0, utf8_byte_col0), cursor_rev): ((u32, u32), Option<&str>),
         include_declaration: bool,
         timeout: Duration,
     ) -> Result<Vec<LspLocation>, LspError> {
         let deadline = tokio::time::Instant::now() + timeout;
+        const METHOD: &str = "textDocument/references";
         let synced = self.sync_target_and_other_open_docs(path).await?;
+        if cursor_rev.is_some_and(|rev| rev != synced.rev) {
+            return Err(source_changed(METHOD));
+        }
         if !self.wait_for_initial_ready(deadline).await? {
-            return Err(indexing_timeout("textDocument/references", timeout));
+            return Err(indexing_timeout(METHOD, timeout));
         }
         let lsp_col = to_lsp_col(
             &synced.raw_content,
@@ -729,39 +701,39 @@ impl LspClient {
             "position": { "line": line0, "character": lsp_col },
             "context": { "includeDeclaration": include_declaration }
         });
-        let mut result = self
-            .request_with_retry("textDocument/references", params.clone(), deadline, timeout)
-            .await?;
+        let request =
+            |params| self.request_for_document(&synced, METHOD, params, deadline, timeout);
+        let mut result = request(params.clone()).await?;
 
         if result.as_array().is_none_or(Vec::is_empty)
             && (self.active_progress_count() > 0
                 || (include_declaration && self.started_at.elapsed() < Duration::from_secs(5)))
         {
+            self.check_source(&synced, METHOD).await?;
             let should_retry = match self
                 .wait_for_progress_settle(deadline, Duration::from_millis(300))
                 .await?
             {
                 ProgressSettle::TimedOut => {
-                    return Err(indexing_timeout("textDocument/references", timeout));
+                    return Err(indexing_timeout(METHOD, timeout));
                 }
                 ProgressSettle::IdleNoActivity => tokio::time::Instant::now() < deadline,
                 ProgressSettle::Settled => {
                     if tokio::time::Instant::now() >= deadline {
-                        return Err(indexing_timeout("textDocument/references", timeout));
+                        return Err(indexing_timeout(METHOD, timeout));
                     }
                     true
                 }
             };
             if should_retry {
-                result = self
-                    .request_with_retry("textDocument/references", params, deadline, timeout)
-                    .await?;
+                result = request(params).await?;
                 if result.as_array().is_none_or(Vec::is_empty) && self.active_progress_count() > 0 {
-                    return Err(indexing_timeout("textDocument/references", timeout));
+                    return Err(indexing_timeout(METHOD, timeout));
                 }
             }
         }
 
+        self.check_source(&synced, METHOD).await?;
         let Some(items) = result.as_array() else {
             return Ok(Vec::new());
         };
