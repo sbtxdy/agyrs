@@ -97,6 +97,23 @@ fn filters_regex_with_deduplicated_context_and_ansi_stripping() {
 }
 
 #[test]
+fn block_filter_preserves_case_mode_with_a_trailing_regex_comment() {
+    let ch = channel_with(b"skip\nERROR\r\nerror\nignored\n");
+    for (insensitive, expected) in [(true, "ERROR\r\nerror\n"), (false, "error\n")] {
+        let re = compile_log_pattern("(?x) ^error$ # severity", insensitive).unwrap();
+        let result = select_log_lines(
+            &ch,
+            &LineSelectParams {
+                filter_regex: Some(re),
+                ..LineSelectParams::default()
+            },
+        );
+        assert_eq!(result.text, expected);
+        assert_eq!(result.match_count, expected.lines().count());
+    }
+}
+
+#[test]
 fn tail_bytes_without_offset_selects_newest_and_sets_clipped_line_start() {
     let ch = OutputChannel::new(StreamEncoding::Auto, true);
     let prefix = "header line\n";
@@ -216,19 +233,14 @@ fn filters_multi_chunk_spilled_log_preserving_alignment_and_ansi() {
         ..crate::output::channel::ChannelConfig::default()
     });
 
-    // Push > 600 KiB across multiple 256 KiB scan chunks, with an unclosed ANSI sequence spanning lines.
-    let mut payload = String::new();
-    for i in 0..12_000 {
-        if i == 11_998 {
-            payload.push_str("\x1b[31mpre-hit-open\n");
-        } else if i == 11_999 {
-            payload.push_str("NEEDLE-FINAL\x1b[0m\n");
-        } else {
-            payload.push_str(&format!(
-                "noise-{i:05} abcdefghijklmnopqrstuvwxyz0123456789\n"
-            ));
-        }
-    }
+    // Split the preceding ANSI line exactly at the read boundary. The hit follows it
+    // in the next block and must retain the context decoded by the line scanner.
+    let noise = "noise abcdefghijklmnopqrstuvwxyz0123456789\n";
+    let prefix = "\n\x1b[31mpre-hit-";
+    let mut payload = noise.repeat(SCAN_CHUNK_BYTES / noise.len() + 1);
+    payload.truncate(SCAN_CHUNK_BYTES - prefix.len());
+    payload.push_str(prefix);
+    payload.push_str("open\nNEEDLE-FINAL\x1b[0m\n");
     ch.push(payload.as_bytes());
     ch.finish();
     assert!(ch.spill_path().is_some());
@@ -505,27 +517,17 @@ fn forward_selection_stops_early_on_tail_bytes_and_max_matches_over_large_log() 
 #[test]
 fn block_prefilter_handles_overlong_lines_bare_cr_case_insensitive_and_cross_chunk_context() {
     let ch = OutputChannel::with_config(crate::output::channel::ChannelConfig {
-        memory_cap: 1024 * 1024,
+        memory_cap: 2 * SCAN_CHUNK_BYTES,
         ..crate::output::channel::ChannelConfig::default()
     });
-    // Emit > 512 KiB so the block prefilter spans multiple 512 KiB chunks.
-    for i in 0..8_500 {
-        if i == 4_200 {
-            ch.push(b"pre-1\npre-2\nfoo\rbar match line\npost-1\npost-2\n");
-        } else if i == 6_000 {
-            // Overlong (> MAX_REGEX_LINE) non-matching line must still be counted in `long_lines_skipped`.
-            let mut overlong = vec![b'x'; MAX_REGEX_LINE + 32];
-            overlong.push(b'\n');
-            ch.push(&overlong);
-        } else if i == 7_000 {
-            ch.push(b"ctx-a\r\nctx-b\r\nANCHOR_END\r\nctx-c\r\n");
-        } else {
-            ch.push(
-                format!("normal filler line {i:06} with padding payload abcdefghijklmnop\n")
-                    .as_bytes(),
-            );
-        }
-    }
+    ch.push(b"pre-1\npre-2\nfoo\rbar match line\npost-1\npost-2\n");
+    // A skipped line must be reported even when a later block can use the prefilter.
+    let mut overlong = vec![b'x'; MAX_REGEX_LINE + 32];
+    overlong.push(b'\n');
+    ch.push(&overlong);
+    let filler = b"normal filler line\n";
+    ch.push(&filler.repeat(SCAN_CHUNK_BYTES / filler.len() + 1));
+    ch.push(b"ctx-a\r\nctx-b\r\nANCHOR_END\r\nctx-c\r\n");
     ch.finish();
 
     // 1. Bare `\r` inside line matched by `.` under raw mode (`strip_ansi: false`) must not be missed by CRLF prefilter.
@@ -599,7 +601,7 @@ fn block_prefilter_handles_overlong_lines_bare_cr_case_insensitive_and_cross_chu
         );
         assert_eq!(
             res.match_count, 1,
-            "pattern {pat} must still match line 7000"
+            "pattern {pat} must still match the later block"
         );
         assert!(res.text.contains("ANCHOR_END"));
     }

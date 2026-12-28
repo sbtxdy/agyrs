@@ -332,6 +332,7 @@ fn select_log_lines_inner(
     let block_prefilter = params
         .filter_regex
         .as_ref()
+        .filter(|_| !wide)
         .and_then(BlockPrefilter::from_regex);
     let mut ctx = LineScanCtx {
         channel,
@@ -398,27 +399,32 @@ fn select_log_lines_inner(
         let bytes = &raw_chunk[..len];
         let mut pos = 0usize;
 
-        if let (Some(re), Some(pf)) = (params.filter_regex.as_ref(), block_prefilter.as_ref())
-            && !wide
-            && !skipping
-            && line_buf.is_empty()
-            && line_start >= ctx.selection.start
-            && ctx.selection.trailing == 0
-            && !(line_start == 0 && encoding == StreamEncoding::Auto && starts_with_utf8_bom(bytes))
-            && let Some(last_nl) = memchr::memrchr(b'\n', bytes)
-            && let Some((consumed, stopped)) =
-                ctx.try_scan_block_fast(&bytes[..last_nl + 1], cursor, re, pf)
-        {
-            pos = consumed;
-            cursor += consumed as u64;
-            line_start = cursor;
-            if stopped {
-                stop_early = true;
-                break 'scan;
-            }
-        }
-
+        // A chunk can begin in a split line or pending context. Finish that prefix normally,
+        // then try the remaining complete lines once, even if the fast path declines the block.
+        let mut block = params.filter_regex.as_ref().zip(block_prefilter.as_ref());
         while pos < len {
+            let remaining = &bytes[pos..];
+            if let Some((re, pf)) = block.take_if(|_| {
+                !skipping
+                    && line_raw_len == 0
+                    && line_start >= ctx.selection.start
+                    && ctx.selection.trailing == 0
+                    && !(line_start == 0
+                        && encoding == StreamEncoding::Auto
+                        && starts_with_utf8_bom(remaining))
+            }) && let Some(last_nl) = memchr::memrchr(b'\n', remaining)
+                && let Some((consumed, stopped)) =
+                    ctx.try_scan_block_fast(&remaining[..=last_nl], cursor, re, pf)
+            {
+                pos += consumed;
+                cursor += consumed as u64;
+                line_start = cursor;
+                if stopped {
+                    stop_early = true;
+                    break 'scan;
+                }
+                continue;
+            }
             let lf = encoding.newline_forward(bytes, pos);
             let next = lf.map_or(len, |idx| idx + unit);
             let seg = &bytes[pos..next];

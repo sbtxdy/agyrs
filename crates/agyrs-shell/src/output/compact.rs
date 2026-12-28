@@ -10,7 +10,7 @@ use super::sanitize::{detect_binary_decoded_text, format_binary_placeholder};
 use crate::shared::limits::{MAX_PATTERN_LENGTH, OUTPUT_CAP_BYTES};
 use crate::shared::preview::{clip_json_utf8_bytes, json_content_len};
 use encoding_rs::Encoding;
-use regex::{Regex, RegexBuilder};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::Path;
@@ -73,17 +73,14 @@ pub fn compile_log_pattern(pattern: &str, case_insensitive: bool) -> Result<Rege
             "log regex must be a string of 1 to {MAX_PATTERN_LENGTH} characters."
         ));
     }
-    let validated = RegexBuilder::new(pattern)
-        .case_insensitive(case_insensitive)
-        .build()
-        .map_err(|e| format!("log regex: {e}"))?;
-    if case_insensitive {
-        let wrapped = format!("(?i:{pattern})");
-        if let Ok(re) = RegexBuilder::new(&wrapped).build() {
-            return Ok(re);
-        }
-    }
-    Ok(validated)
+    // BlockPrefilter rebuilds the regex from as_str(), which omits builder flags.
+    // A prefix also survives a trailing (?x) comment that would swallow a closing ')'.
+    let compiled = if case_insensitive {
+        Regex::new(&format!("(?i){pattern}"))
+    } else {
+        Regex::new(pattern)
+    };
+    compiled.map_err(|e| format!("log regex: {e}"))
 }
 
 const MAX_COMPACT_TAIL_BYTES: usize = 64 * 1024;
