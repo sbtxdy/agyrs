@@ -71,43 +71,48 @@ Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. Use `current_i
 
 ## Windows runtimes
 
-- Each launch is fresh. Prefer `bash` (Git Bash, MSYS conversion off, `cygpath -m` for native args), `pwsh` for objects, `python` for data.
-- Output, logs and checks are **unmasked**. Avoid secrets. Redact before sharing. Audits, command previews and diagnostics stay masked.
-- On `HOST_APPROVAL_REQUIRED` stop for native approval, including during verification.
+- Each launch is fresh. Use `bash` (Git Bash, MSYS conversion off, `cygpath -m` for native paths), `pwsh` for objects, `python` for data.
+- Batch independent paths via `find … -exec tool {} +` or `find … -print0 | xargs -0 -r tool`. Use `-LiteralPath` in PowerShell.
+- When all Bash stages must pass, use `set -o pipefail` and end with the pipeline or chain via `&&`. `head` can cause SIGPIPE. In PowerShell save `$LASTEXITCODE` right after a native check and `exit` with it.
+- **Unmasked** output/logs/checks. Avoid secrets and redact before sharing. Audits, command previews and diagnostics stay masked.
+- Stop on `HOST_APPROVAL_REQUIRED` for native approval, even during checks.
 <!-- agyrs:host=codex -->
-- Use `exec_command` for native approval. Read compact shell JSON from `content`. Default: `AGYRS_SHELL_SCRUB_ENV=1`.
+- Use `exec_command` for approval. Read JSON from `content`. Default `AGYRS_SHELL_SCRUB_ENV=1`.
 <!-- agyrs:end -->
 <!-- agyrs:host=antigravity -->
-- Use `run_command` for confirmation, plus `manage_task` for long-lived services. Default: `AGYRS_SHELL_SCRUB_ENV=0`.
+- Confirm via `run_command`. Track services via `manage_task`. Default `AGYRS_SHELL_SCRUB_ENV=0`.
 <!-- agyrs:end -->
 - Scrubbing filters inherited variables. `ANTIGRAVITY_*` stays out even via `AGYRS_SHELL_PRESERVE_ENV`.
-- Record a baseline with authorized `agyrs verify --record --session-id ID -- cargo test`.
+- Authorized baseline via `agyrs verify --record --session-id ID -- cargo test`.
 
 ## `exec` — Short commands
 
-- `verify_record:true` records on exit, even after handoff. Save `verify_record.current_id` and `log_id`. Long replayable builds auto-summarize. Use `options.verify_compact:"off"` for raw previews, `options.digest:true` for data, `options.encoding` for UTF-16LE or GB18030.
-- Without `foreground_wait_ms` in schema, calls and batches cap at 120,000 ms.
-- Use `program` (absolute or `PATH`, local .exe/.cmd/.bat) + literal `args` (`[]` for none). Omit `shell` and `login`. Shell interpreters and wrappers are blocked by name and target. WinGet links retain `argv[0]`.
-- Missing program → `PROGRAM_NOT_FOUND`. Batch args with `"` or newlines → `SPAWN_FAILED`, no fallback. Check exit, output and `locked_by` on lock errors.
+- `verify_record:true` records on exit even after handoff. Check exit and `verify_record.status`. Keep `verify_record.current_id` and `log_id`.
+- Avoid piping checks. In `options` use `filter_regex` + `context_lines` or `tail_lines`. Long builds auto-summarize. Use `verify_compact:"off"` for raw, `digest:true` for data, `encoding` for UTF-16LE/GB18030.
+- No `foreground_wait_ms` in schema → 120 s cap for calls/batches. Only explicit `timeout_ms` survives handoff.
+- Local `program` (.exe/.cmd/.bat, absolute or `PATH`) + literal `args` (`[]` if none). Omit `shell`/`login`. Shells/wrappers blocked by name and target. WinGet keeps `argv[0]`.
+- Missing → `PROGRAM_NOT_FOUND`. `.cmd`/`.bat` reject `"`, newlines or >8191 UTF-16 units total with `SPAWN_FAILED`. No fallback. Use `stdin` for bulk data if supported. Check `locked_by` on lock errors.
 
 ## `exec_batch` — Independent parallel commands
 
 <!-- agyrs:host=codex -->
 Search for `agyrs exec_batch`.
 <!-- agyrs:end -->
-- Batch 1-16 commands with a concurrency limit. Use `fail_fast` when later work should stop after the first failure.
-- For literal argv use `{"program":"node","args":["--version"]}`. Set `shell`/`login` only on scripts in mixed batches. Commands in a batch are independent and run under the configured concurrency limit.
-- Each command has an independent result and retained log. Check `verify_summary` and `log_id`.
-- Page with `result_cursor` alone. No commands run.
-- Omit retired dependency fields, `mutex`, `reserve_output_bytes` and `resume_id`. Shell variables `$OUT_*` and `$FILE_*` receive no batch data. Pass values explicitly across calls.
+- 1–16 independent commands, `concurrency` up to 8. `fail_fast` cancels running items and skips pending ones.
+- In mixed batches set `shell`/`login` only on script items.
+- Check `verify_summary` and each `log_id`.
+- `result_cursor` alone pages without rerunning.
+- Omit dependency fields, `mutex`, `reserve_output_bytes`, `resume_id`. Pass data explicitly. No `$OUT_*`/`$FILE_*` injection.
 
 ## `log_read` — Log paging
 
-One ID + `failure_context:true` for errors, drift and rerun hints. Decode via `options.encoding`. Follow `read_hint` or `cursor.tool` + `cursor.arguments`. Truncation can leave `complete:false` and no cursor. `remaining` counts readable bytes. For `omitted` use `offset_bytes` or `stderr_offset_bytes`.
+- Reuse one ID + `failure_context:true` for errors, drift and rerun hints.
+- Search retained logs via `options.filter_regex`, `max_matches`, optional `context_lines`. Omit tails initially. Decode via `options.encoding`.
+- Follow `read_hint` or `cursor.tool` + `cursor.arguments`. Capture loss can leave `complete:false` without a cursor. `remaining` counts readable bytes. For `omitted` use `offset_bytes`/`stderr_offset_bytes`.
 
 ## `job_start` — Background commands
 
-Keep `job_id` on this connection.
+Run services directly without `&` or detached launchers. Keep `job_id` on this connection.
 
 ## `job_wait` — Continue a handoff
 
@@ -115,15 +120,15 @@ Keep `job_id` on this connection.
 Search for `agyrs job_wait`.
 <!-- agyrs:end -->
 
-Use `job_ids` and `mode:"any"` or `"all"` with one `wait_ms`. Check `condition_met` and exits. With `by_input_order:true`, match `jobs` and optional `statuses` to input IDs by index. One `job_id` reads output or readiness. Resume at the last safe offset. `timeout_ms` persists. Never poll via sleep. `status_known:false` means unknown outcome.
+Use `job_ids` + `mode:"any"`/`"all"`. Check `condition_met` and exits. `by_input_order:true` aligns `jobs` and optional `statuses` by input index. One `job_id` for output/readiness. Resume at last safe offset. `wait_ms` limits waiting only. Never poll via sleep. `status_known:false` means unknown.
 
 ## `job_list` — Find active jobs
 
-Recover jobs on this connection. Follow each cursor with `result_cursor` alone.
+Recover on this connection. Page with `result_cursor` alone.
 
 ## `job_kill` — Stop jobs
 
-Stop only intended IDs on this connection. After validation, the server checks cancellation and dispatches `job_kill`. Later cancellation ends only the response wait. The stop continues, so check the outcome with `job_wait` or `job_list`.
+Stop intended IDs on this connection only. Cancellation is checked after validation. Once dispatched, the stop continues despite request cancellation. Confirm via `job_wait` or `job_list`.
 
 ## Windows diagnostics
 
