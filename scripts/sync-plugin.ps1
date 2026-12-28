@@ -422,7 +422,12 @@ if ($HostTarget -ne 'Codex') {
     }
 }
 if ($HostTarget -ne "Antigravity") {
-    if (-not $CodexDir) { $CodexDir = Join-Path (Split-Path $RepoRoot -Parent) "agyrs-codex" }
+    if (-not $CodexDir) {
+        if ($env:LOCALAPPDATA -notmatch '^(?:[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+)') {
+            throw 'Set LOCALAPPDATA to an absolute path or specify -CodexDir.'
+        }
+        $CodexDir = Join-Path $env:LOCALAPPDATA 'agyrs\codex-marketplace'
+    }
     $CodexDir = Resolve-CallerAbsolutePath -InputPath $CodexDir -BaseDir $CallerCwd
     if ($SkipShell -or $SkipSkills) { throw "Codex requires the full plugin. Use -HostTarget Antigravity for partial sync." }
     . (Join-Path $PSScriptRoot "sync-codex.ps1")

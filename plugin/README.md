@@ -60,7 +60,7 @@ pwsh -File scripts/sync-plugin.ps1
 | --- | --- |
 | `All` (default) | Installs the plugin in both hosts, checks the Codex bundle and cache, compares engine hashes and runs the Antigravity verifier. Requires Node.js. |
 | `Antigravity` | Installs under `~/.gemini/config/plugins/agyrs/` and smoke-tests the engine. Use `-Verify` for a separate full installation check with Node.js. |
-| `Codex` | Updates the sibling `agyrs-codex` marketplace, installs the plugin and verifies the cache. Open a new Codex session to review hook trust in `/hooks`. |
+| `Codex` | Updates the marketplace at `%LOCALAPPDATA%\agyrs\codex-marketplace` by default, installs the plugin and verifies the cache. Open a new Codex session to review hook trust in `/hooks`. |
 
 Use `-PluginDir <dir>` for the Antigravity installation and `-CodexDir <dir>` for the dedicated marketplace. `-InstallCodex:$false` skips Codex cache installation and verification. `-SkipShell`, `-SkipSkills` or `-ReadPreviewLines` selects Antigravity when `-HostTarget` is omitted. Codex requires the full plugin.
 

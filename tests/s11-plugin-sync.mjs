@@ -747,6 +747,16 @@ export async function s11PluginPackagingAndSync({
     assert.match(runSync({ ...defaults, dryRun: true }), /Would install and verify the Codex plugin/);
     assert.equal(fs.existsSync(codexDir), false);
     assert.equal(fs.existsSync(codexHome), false);
+
+    const defaultMarket = path.join(stateDir, "agyrs", "codex-marketplace");
+    const marketOpts = { repoRoot: releasePkgDir, pluginDir, hostTarget: "Codex", marketOnly: true };
+    const preview = runSync({ ...marketOpts, dryRun: true });
+    assert.ok(preview.includes(path.join(defaultMarket, "plugins", "agyrs")), preview);
+    assert.equal(fs.existsSync(defaultMarket), false);
+    assert.throws(() => runSync({ ...marketOpts, dryRun: true }, { LOCALAPPDATA: "relative" }), /LOCALAPPDATA/);
+    runSync(marketOpts);
+    assert.ok(fs.existsSync(path.join(defaultMarket, ".agents", "plugins", "marketplace.json")));
+    assert.match(runSync({ ...marketOpts, verify: true }), /marketplace only/);
     const synced = runSync({ ...defaults, toolLoading: "eager" });
     assert.match(synced, /Codex installation consistency: passed/);
     assert.match(synced, /Codex plugin enabled: true/);

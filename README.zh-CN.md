@@ -177,7 +177,7 @@ Codex 默认启用作业工具。Antigravity 可通过 [`-ShellTools`](plugin/RE
 
 ## 升级
 
-Antigravity 默认安装到 `~/.gemini/config/plugins/agyrs/`。Codex 市场包位于源码目录或解压目录的同级目录 `agyrs-codex`。
+Antigravity 默认安装到 `~/.gemini/config/plugins/agyrs/`。Codex 市场包默认放在 `%LOCALAPPDATA%\agyrs\codex-marketplace`。要沿用其他位置的市场，用 `-CodexDir` 指定已注册的路径。
 在原同步命令后加 `-DryRun` 预览升级。预览会列出将移除的顶层规则和技能，可能不会逐一显示目录内的文件。
 Antigravity 默认保留自定义的 `rules/AGENTS.md` 和 `hooks.json`。详见[受管文件与自定义钩子](plugin/README.md#upgrade-and-file-ownership)。
 

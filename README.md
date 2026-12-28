@@ -177,7 +177,7 @@ Set these options before starting the server. The [configuration reference](docs
 
 ## Upgrades
 
-By default, Antigravity installs to `~/.gemini/config/plugins/agyrs/`. The Codex marketplace lives in `agyrs-codex` next to the source or extracted folder.
+By default, Antigravity installs to `~/.gemini/config/plugins/agyrs/`. The Codex marketplace defaults to `%LOCALAPPDATA%\agyrs\codex-marketplace`. To keep an existing marketplace elsewhere, pass its registered path with `-CodexDir`.
 Use the same sync command with `-DryRun` to preview an upgrade. It lists top-level rule and skill removals but can omit nested files.
 Antigravity normally preserves custom `rules/AGENTS.md` and `hooks.json`. See [file ownership and custom hooks](plugin/README.md#upgrade-and-file-ownership).
 
