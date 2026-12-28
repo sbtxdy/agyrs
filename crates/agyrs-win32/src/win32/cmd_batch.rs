@@ -6,8 +6,9 @@ use std::path::Path;
 
 use super::handle::ensure_os_str_no_interior_nul;
 
-/// Maximum Win32 `CreateProcessW` command line length in UTF-16 code units (excluding trailing NUL).
-pub const MAX_WIN32_CMDLINE_UTF16: usize = 32_767;
+/// CreateProcessW allows 32,767 UTF-16 code units including the terminating NUL.
+/// All checks below measure the command line before that terminator is appended.
+pub const MAX_WIN32_CMDLINE_UTF16: usize = 32_767 - 1;
 
 /// Maximum `cmd.exe` command line length in UTF-16 code units (excluding trailing NUL).
 pub const MAX_CMD_EXE_CMDLINE_UTF16: usize = 8_191;

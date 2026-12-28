@@ -6,7 +6,6 @@
 
 use crate::env::is_windowsapps_dir;
 use crate::exec::runner::LaunchRequest;
-use crate::exec::runtimes::Runtime;
 use crate::shared::win_path::{has_drive_root_prefix, is_symlink_or_reparse_point};
 use crate::win32::{SpawnSpec, build_cmd_batch_command_line};
 use agyrs_core::paths::{
@@ -72,11 +71,8 @@ pub(super) fn open_local_exe(path: &Path) -> Option<(File, PathBuf)> {
 }
 
 fn resolve_cmd_executable_for_batch(env: &[(String, String)]) -> Option<PathBuf> {
-    let cmd_exe = if env.is_empty() {
-        PathBuf::from(std::env::var_os("COMSPEC")?)
-    } else {
-        PathBuf::from(env_value(env, "COMSPEC")?.trim())
-    };
+    // Only the explicit native argv path calls this. Never fall back to the host environment.
+    let cmd_exe = PathBuf::from(env_value(env, "COMSPEC")?.trim());
     (has_drive_root_prefix(cmd_exe.to_str()?)
         && cmd_exe.file_name()?.eq_ignore_ascii_case("cmd.exe")
         && cmd_exe.is_file())
@@ -87,32 +83,23 @@ pub(super) fn prepare_batch_shim_plan(
     req: &LaunchRequest,
     batch_path: PathBuf,
     args: Vec<String>,
-) -> Option<DirectSpawnPlan> {
+) -> Result<DirectSpawnPlan, String> {
     let cwd_raw = req.cwd.to_string_lossy();
-    if cwd_raw.starts_with(r"\\")
-        || cwd_raw.starts_with("//")
-        || cwd_raw.encode_utf16().count() >= 248
-    {
-        return None;
+    if cwd_raw.starts_with(r"\\") || cwd_raw.starts_with("//") {
+        return Err("cwd must be a local drive path".into());
     }
-
-    let has_cd_override = if req.env.is_empty() {
-        std::env::var_os("CD").is_some()
-    } else {
-        env_value(&req.env, "CD").is_some()
-    };
-    if args.iter().any(|a| a.contains('%')) && has_cd_override {
-        return None;
+    if cwd_raw.encode_utf16().count() >= 248 {
+        return Err("cwd must be shorter than 248 UTF-16 code units".into());
     }
-
-    // Native argv has no source shell for fallback. It must carry its own COMSPEC.
-    if req.runtime == Runtime::Native && req.env.is_empty() {
-        return None;
+    if args.iter().any(|a| a.contains('%')) && env_value(&req.env, "CD").is_some() {
+        return Err("arguments containing '%' require an unset CD environment variable".into());
     }
-    let cmd_exe = resolve_cmd_executable_for_batch(&req.env)?;
-    build_cmd_batch_command_line(&cmd_exe, &batch_path, &args).ok()?;
+    let cmd_exe = resolve_cmd_executable_for_batch(&req.env)
+        .ok_or("COMSPEC must point to a local cmd.exe")?;
+    // The builder reports only the violated constraint, never the supplied paths or argv.
+    build_cmd_batch_command_line(&cmd_exe, &batch_path, &args).map_err(|err| err.to_string())?;
 
-    Some(DirectSpawnPlan::Batch {
+    Ok(DirectSpawnPlan::Batch {
         spec: SpawnSpec {
             executable: cmd_exe,
             args,

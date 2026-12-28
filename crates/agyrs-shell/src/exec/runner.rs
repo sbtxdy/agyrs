@@ -142,11 +142,10 @@ async fn launch_inner(
     // Free-form `command` requests always continue through the selected real shell.
     let direct_spec = if let Some(args) = native_args.take_if(|_| is_batch_path(&req.executable)) {
         let plan =
-            prepare_batch_shim_plan(&req, req.executable.clone(), args).ok_or_else(|| {
-                spawn_invalid(
-                    "Cannot safely launch this batch file with the supplied argv, cwd or COMSPEC."
-                        .into(),
-                )
+            prepare_batch_shim_plan(&req, req.executable.clone(), args).map_err(|reason| {
+                spawn_invalid(format!(
+                    "Cannot safely launch this batch file because {reason}."
+                ))
             })?;
         Some(plan)
     } else {

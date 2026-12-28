@@ -1104,11 +1104,19 @@ test('Native argv launches local batch files and rejects unrepresentable argumen
         assert.equal(result.json.exit_code, 0, result.text)
         assert.equal(result.json.stdout.trimEnd(), `${file} "two words" "left&right"`)
       }
-      for (const arg of ['quote"foo', 'line\nbreak']) {
+      for (const [arg, reason] of [
+        ['quote"foo', /batch argument/],
+        ['line\nbreak', /control characters/],
+        ['中'.repeat(8191), /8191 UTF-16 code units/],
+        // At the raw request cap the batch launcher still reports its own smaller limit.
+        ['x'.repeat(32767 - path.length - 1), /8191 UTF-16 code units/],
+      ]) {
         const rejected = await session.call('exec', { cwd: repoRoot, program: path, args: [arg] })
         assert.equal(rejected.raw.isError, true, rejected.text)
         assert.equal(rejected.json.error_code, 'SPAWN_FAILED', rejected.text)
         assert.match(rejected.json.hint, /Cannot safely launch this batch file/)
+        assert.match(rejected.json.hint, reason)
+        assert.ok(!rejected.json.hint.includes(arg))
       }
     }
   } finally {

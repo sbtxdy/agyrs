@@ -158,8 +158,8 @@ pub async fn describe_spawn_failure(
 
     if is_name_too_long_spawn_error(err) {
         return SpawnFailureDescription {
-            detail: format!("{raw_msg}\nWrite the command to a script file and execute that file instead."),
-            hint: "The command line is too long for Windows (32767 characters). Write it to a script file and execute that file instead.".to_string(),
+            detail: raw_msg,
+            hint: "The Windows path or command line is too long. Shorten paths or pass large inputs via stdin if supported.".into(),
         };
     }
 

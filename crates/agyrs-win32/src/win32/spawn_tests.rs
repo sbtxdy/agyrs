@@ -415,35 +415,32 @@ fn spawn_process_enforces_win32_cmdline_utf16_limit() {
     let dummy_exe = temp.join(format!("agyrs-limit-{}.exe", uuid::Uuid::new_v4()));
     let exe_display = dummy_exe.to_string_lossy();
     let prefix_units = quote_win32_arg(&exe_display).encode_utf16().count() + 1;
-    let exact_arg_units = MAX_WIN32_CMDLINE_UTF16 - prefix_units;
-
-    let at_limit_spec = SpawnSpec {
+    // CreateProcessW counts the final NUL. Use the OS boundary independently of our constant.
+    let exact_arg_units = 32_766 - prefix_units;
+    let mut spec = SpawnSpec {
         executable: dummy_exe.clone(),
-        args: vec!["a".repeat(exact_arg_units)],
-        cwd: temp.clone(),
-        env: Vec::new(),
-        has_stdin: false,
-        merge_stderr: false,
-        use_job: false,
-    };
-    let at_limit_err = spawn_process(&at_limit_spec).expect_err(
-        "nonexistent exe at 32767 units should pass preflight and fail in CreateProcessW",
-    );
-    assert_ne!(at_limit_err.kind(), io::ErrorKind::InvalidInput);
-
-    let over_limit_spec = SpawnSpec {
-        executable: dummy_exe,
-        args: vec!["a".repeat(exact_arg_units + 1)],
+        args: vec![format!("🚀{}", "a".repeat(exact_arg_units - 2))],
         cwd: temp,
         env: Vec::new(),
         has_stdin: false,
         merge_stderr: false,
         use_job: false,
     };
+    assert!(SpawnSpec::win32_command_line_fits(&exe_display, &spec.args));
+    let at_limit_err = spawn_process(&spec).expect_err(
+        "nonexistent exe at 32766 units should pass preflight and fail in CreateProcessW",
+    );
+    assert_ne!(at_limit_err.kind(), io::ErrorKind::InvalidInput);
+
+    spec.args[0].push('a');
+    assert!(!SpawnSpec::win32_command_line_fits(
+        &exe_display,
+        &spec.args
+    ));
     let over_limit_err =
-        spawn_process(&over_limit_spec).expect_err("32768 UTF-16 code units must be rejected");
+        spawn_process(&spec).expect_err("32767 UTF-16 code units must be rejected");
     assert_eq!(over_limit_err.kind(), io::ErrorKind::InvalidInput);
-    assert!(over_limit_err.to_string().contains("32767"));
+    assert!(over_limit_err.to_string().contains("32766"));
 }
 
 #[test]
