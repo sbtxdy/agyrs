@@ -30,7 +30,7 @@ The first diff covers unstaged changes to tracked files. The second covers stage
 
 ## Codex defaults
 
-[Codex](../codex/mcp.json) starts `./bin/agyrs.exe` from the plugin root. It enables 19 MCP tools including four `job_*` tools and marks `batch_search`, `read_slices` and `exec` eager. It defaults to `AGYRS_OUTPUT_PROFILE=adaptive`, `AGYRS_SHELL_REQUIRE_CWD=1` and `AGYRS_SHELL_SCRUB_ENV=1`.
+[Codex](../codex/mcp.json) starts `./bin/agyrs.exe` from the plugin root. It enables 19 MCP tools and marks `batch_search`, `apply_edits`, `read_slices` and `exec` eager. The other 15 tools, including `quick_outline` and all four `job_*` tools, are available on demand. It defaults to `AGYRS_OUTPUT_PROFILE=adaptive`, `AGYRS_SHELL_REQUIRE_CWD=1` and `AGYRS_SHELL_SCRUB_ENV=1`.
 
 The [managed hooks](../codex/hooks.json) call `agyrs.exe hook-codex <Event>` from `$env:PLUGIN_ROOT\bin`. They handle `SessionStart`, `UserPromptSubmit`, and the `PreToolUse` and `PostToolUse` events for `apply_patch`.
 

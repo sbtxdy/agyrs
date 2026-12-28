@@ -307,10 +307,17 @@ pub(crate) fn finalize_glob_walk_output(
     };
     let body = match empty_hint {
         Some(hint) => format!("{base_empty}\n{hint}"),
-        None if !query.include_ignored && !base_empty.contains("hint:") => {
-            format!(
-                "{base_empty}\nHint: set include_ignored: true to include gitignored/build paths."
-            )
+        None if !base_empty.contains("hint:") => {
+            let mut body = base_empty;
+            if is_single_positive && pattern.contains('/') && query.kind == GlobKind::File {
+                body.push_str("\nBatch shorter globs with a text query for the identifier.");
+            }
+            if !query.include_ignored {
+                body.push_str(
+                    "\nHint: set include_ignored: true to include gitignored/build paths.",
+                );
+            }
+            body
         }
         None => base_empty,
     };

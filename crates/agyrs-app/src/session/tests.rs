@@ -496,6 +496,8 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
         let preview: String = instructions.chars().take(247).collect();
         assert!(preview.starts_with("Deps: analyze(action=pack_context,"));
         assert!(preview.contains("One small file: one read."));
+        assert!(preview.contains("Batch reads"));
+        assert!(instructions.contains("Promise.all for independent reads"));
         assert!(instructions.contains("analyze(action=symbol_refs,symbol,def_file) for aliases"));
         assert!(preview.contains("analyze(cwd,action=task_context,symbol[,def_file])"));
         assert!(preview.contains("action=pack_context,paths,from_deps"));
@@ -510,7 +512,10 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
             .filter_map(|t| t["name"].as_str())
             .collect();
         eager.sort_unstable();
-        assert_eq!(eager, vec!["batch_search", "exec", "read_slices"]);
+        assert_eq!(
+            eager,
+            vec!["apply_edits", "batch_search", "exec", "read_slices"]
+        );
         {
             assert_eq!(
                 session.shell.host_profile().inline_max_bytes,

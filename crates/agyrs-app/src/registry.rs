@@ -934,7 +934,7 @@ mod tests {
         assert_eq!(data["codex_default_tools"], json!(codex.tool_names()));
         assert_eq!(
             data["codex_eager_tools"],
-            json!(["batch_search", "read_slices", "exec"])
+            json!(["batch_search", "apply_edits", "read_slices", "exec"])
         );
         let code_eager = [
             "batch_search",

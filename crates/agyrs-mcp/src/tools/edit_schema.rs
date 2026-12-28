@@ -88,7 +88,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
         "name": "apply_edits",
         "title": "Apply atomic edits",
         "description": format!(
-            "Atomic CAS. edits or cached plan_id. One snapshot. symbol scopes target. end_target=whole-line range, insert=before|after (whole-line). {inline_max_bytes}B max."
+            "Atomic CAS. Use edits with path, expected_rev, target, replacement or cached plan_id. One snapshot. symbol scopes target. end_target=whole-line range, insert=before|after (whole-line). {inline_max_bytes}B max."
         ),
         "annotations": tool_annotations_with_open_world(false, true),
         "inputSchema": {

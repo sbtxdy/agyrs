@@ -85,6 +85,411 @@ async fn definition_body_reaches_late_files_before_forty_refs_on_all_routes() {
 }
 
 #[tokio::test]
+async fn automatic_short_definitions_preserve_the_search_and_allow_opt_out() {
+    let ws = TempWorkspace::new("short-definitions");
+    let src = "fn call() { compute(); }\r\nfn compute() {\r\n    apply(\"中文\");\r\n}\r\n";
+    ws.write_file("src/a.rs", src);
+    ws.write_file("src/b.rs", "fn other() {\n    finish();\n}\n");
+    let rev = agyrs_core::rev::content_rev(&src.replace("\r\n", "\n"));
+    let lookup = json!({"type":"text","pattern":"compute","enclosing":true});
+    let query = json!({"queries":[
+        lookup,
+        {"type":"regex","pattern":"fn (compute|other)","enclosing_role":"def"},
+        {"type":"text","pattern":"compute","enclosing":true,"definition_body":false},
+        {"type":"text","pattern":"compute","enclosing_role":"ref"},
+        {"type":"text","pattern":"compute","enclosing_role":"def","output_mode":"count"},
+        {"type":"text","pattern":"compute","enclosing_role":"def","definition_body":false},
+        {"type":"text","pattern":"compute"}
+    ]});
+    let cold = search(&ws, query.clone(), false).await;
+    let hot = search(&ws, query, true).await;
+    assert_eq!(cold.text, hot.text);
+    assert!(!hot.is_error, "{}", hot.text);
+    let parts: Vec<_> = hot.text.split("## Query ").skip(1).collect();
+    assert_eq!(parts.len(), 7);
+    let preview = format!("[rev:{rev}]\nfn compute() {{\n    apply(\"中文\");\n}}");
+    assert!(parts[0].contains(&preview), "{}", hot.text);
+    assert!(parts[0].find("[ref in fn call").unwrap() < parts[0].find("[def fn compute").unwrap());
+    assert!(
+        parts[1].contains(&preview) && parts[1].contains("finish();"),
+        "{}",
+        hot.text
+    );
+    for part in &parts[2..] {
+        assert!(
+            !part.contains("[rev:") && !part.contains("apply("),
+            "{part}"
+        );
+    }
+
+    let one = search(&ws, json!({"queries":[lookup]}), false).await;
+    assert!(one.text.contains(&preview), "{}", one.text);
+    ws.write_file("src/b.rs", "fn compute() {\n    another();\n}\n");
+    let ambiguous = search(&ws, json!({"queries":[lookup]}), true).await;
+    assert!(
+        ambiguous.text.contains("(2 def, 1 ref)") && !ambiguous.text.contains("[rev:"),
+        "{}",
+        ambiguous.text
+    );
+}
+
+#[tokio::test]
+async fn literal_fn_prefix_accepts_one_name_but_not_broader_patterns() {
+    let ws = TempWorkspace::new("fn-prefix");
+    ws.write_file("input.rs", "pub fn settle() {\n    pay();\n}\n");
+    let args = json!({"queries":[
+        {"type":"text","pattern":"fn settle","enclosing":true},
+        {"type":"regex","pattern":"fn settle","enclosing":true},
+        {"type":"text","pattern":"fn settle","enclosing":true,"definition_body":false},
+        {"type":"regex","pattern":"fn (settle)","enclosing":true},
+        {"type":"text","pattern":"fn sett","enclosing":true},
+        {"type":"text","pattern":"fn settle(","enclosing":true}
+    ]});
+    let cold = search(&ws, args.clone(), false).await;
+    let hot = search(&ws, args, true).await;
+    assert_eq!(cold.text, hot.text);
+    let parts: Vec<_> = hot.text.split("## Query ").skip(1).collect();
+    assert_eq!(parts.len(), 6);
+    for (index, part) in parts.iter().enumerate() {
+        assert!(part.contains("fn settle()"), "{part}");
+        assert_eq!(part.contains("pay();"), index < 2, "{part}");
+        assert_eq!(part.contains("[rev:"), index < 2, "{part}");
+    }
+}
+
+#[tokio::test]
+async fn repeated_methods_share_scope_rows_without_replacing_hits_or_cursors() {
+    let ws = TempWorkspace::new("method-scope");
+    let source = "impl Writer {\n    fn send(&self) {}\n    fn retry(&self) {\n        self.send();\n    }\n}\n";
+    ws.write_file("writer.rs", &source.replace('\n', "\r\n"));
+    ws.write_file("other.rs", "impl Reader {\n    fn send(&self) {}\n}\n");
+    ws.write_file("calls.rs", "fn call(out: &Writer) {\n    out.send();\n    out.send();\n}\nfn read(\n    input: &Reader,\n) {\n    input.send();\n}\nfn maybe(ctx: &Context) {\n    let inner = &ctx.reader;\n    inner.send();\n}\n");
+    let q = json!({"type":"regex","pattern":"send(_all)?","enclosing":true});
+    let args = json!({"queries":[q,q]});
+    let cold = search(&ws, args.clone(), false).await;
+    let hot = search(&ws, args.clone(), true).await;
+    assert_eq!(cold.text, hot.text);
+    assert_eq!(
+        hot.text.matches("(2 def, 5 ref)").count(),
+        2,
+        "{}",
+        hot.text
+    );
+    for row in [
+        "[scope L1] impl Writer {",
+        "[scope L1] impl Reader {",
+        "[scope L1] fn call(out: &Writer) {",
+        "[scope L6] input: &Reader,",
+        "[scope L11] let inner = &ctx.reader;",
+    ] {
+        assert_eq!(hot.text.matches(row).count(), 1, "{}", hot.text);
+    }
+    assert_eq!(hot.text.matches("[scope ").count(), 5);
+    let rev = agyrs_core::rev::content_rev(source);
+    assert_eq!(hot.text.matches("[rev:").count(), 3);
+    assert!(hot.text.contains(&format!("writer.rs [rev:{rev}]")));
+    let mut plain = q.clone();
+    plain["definition_body"] = json!(false);
+    let bare = search(&ws, json!({"queries":[plain,plain]}), true).await;
+    let stripped = hot
+        .text
+        .lines()
+        .filter(|s| !s.contains("[scope "))
+        .map(|s| s.split_once(" [rev:").map_or(s, |(path, _)| path))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(stripped, bare.text.trim_end());
+    let tight = search(
+        &ws,
+        json!({"queries":[q,q],"max_chars":bare.text.chars().count()}),
+        true,
+    )
+    .await;
+    assert_eq!(tight.text, bare.text);
+    assert_eq!(tight.structured_content, bare.structured_content);
+    ws.write_file("writer.rs", &source.replace("Writer", "Sender"));
+    let changed = search(&ws, args, true).await;
+    assert!(changed.text.contains("impl Sender {") && !changed.text.contains("impl Writer {"));
+    let new_rev = agyrs_core::rev::content_rev(&source.replace("Writer", "Sender"));
+    assert!(changed.text.contains(&format!("writer.rs [rev:{new_rev}]")));
+    assert!(!changed.text.contains(&rev));
+    let mut limited = q.clone();
+    limited["max_results"] = json!(6);
+    let page = search(&ws, json!({"queries":[limited]}), true).await;
+    assert!(!page.text.contains("[scope "));
+    let last = search(&ws, next(&page, 6), true).await;
+    assert!(!last.text.contains("[scope "));
+}
+
+#[tokio::test]
+async fn method_scope_rejects_mixed_names_shadowing_and_explicit_context() {
+    let ws = TempWorkspace::new("scope-boundaries");
+    ws.write_file("api.rs", "impl One {\n    fn act(&self) {}\n}\nimpl Two {\n    fn act(&self) {}\n    fn other(&self) {}\n}\n");
+    ws.write_file("use.rs", "fn a(item: &One) {\n    let item = &ctx.alt;\n    item.act();\n}\nfn b(inner: &Ctx) {\n    inner.child.act();\n    // inner.act();\n    log(\"inner.act()\");\n}\nfn c(item: &One) {\n    if let Some(item) = other {\n        item.act();\n    }\n}\n");
+    let result = search(
+        &ws,
+        json!({"queries":[
+            {"type":"text","pattern":"act","enclosing":true},
+            {"type":"regex","pattern":"act|other","enclosing":true},
+            {"type":"text","pattern":"act","enclosing":true,"context_lines":1},
+            {"type":"text","pattern":"act","enclosing":true,"definition_body":true},
+            {"type":"text","pattern":"act","enclosing":true,"exclude_comments":true}
+        ]}),
+        false,
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.text);
+    let parts: Vec<_> = result.text.split("## Query ").skip(1).collect();
+    assert_eq!(parts.len(), 5);
+    assert_eq!(parts[0].matches("[scope ").count(), 2, "{}", parts[0]);
+    assert!(parts[0].contains("impl One {") && parts[0].contains("impl Two {"));
+    assert!(parts[1..].iter().all(|part| !part.contains("[scope ")));
+}
+
+#[tokio::test]
+async fn forwarders_share_only_the_unique_sibling_signature_when_it_fits() {
+    let ws = TempWorkspace::new("forwarded-methods");
+    let source = "impl Queue {\n    fn post(&self, id: u8) {\n        self.push(id, false);\n    }\n    fn flush(&self, id: u8) {\n        self.push(id, true);\n    }\n    fn push(&self, id: u8, drain: bool) {\n        process(id, drain);\n    }\n}\n";
+    ws.write_file("lib.rs", &source.replace('\n', "\r\n"));
+    let queries = json!([
+        {"type":"text","path":"lib.rs","pattern":"fn post","definition_body":true},
+        {"type":"text","path":"lib.rs","pattern":"flush","enclosing":true},
+        {"type":"regex","path":"lib.rs","pattern":"fn (post|flush)","definition_body":true}
+    ]);
+    let args = json!({"queries":queries});
+    let cold = search(&ws, args.clone(), false).await;
+    let hot = search(&ws, args.clone(), true).await;
+    assert_eq!(cold.text, hot.text);
+    let sig = "\n  [same impl L8] fn push(&self, id: u8, drain: bool) {";
+    assert_eq!(hot.text.matches(sig).count(), 1, "{}", hot.text);
+    assert!(!hot.text.contains("process("));
+    assert!(
+        hot.text.contains("self.push(id, false);") && hot.text.contains("self.push(id, true);")
+    );
+    let plain = hot.text.replace(sig, "");
+    assert!(plain.chars().count() >= agyrs_core::limits::DEFAULT_SEARCH_MIN_MAX_CHARS);
+    let tight = search(
+        &ws,
+        json!({"queries":queries,"max_chars":plain.chars().count()}),
+        false,
+    )
+    .await;
+    assert_eq!(tight.text, plain);
+    assert_eq!(tight.structured_content, hot.structured_content);
+    let auto = search(&ws, json!({"queries":[queries[1]]}), true).await;
+    assert!(auto.text.contains(sig), "{}", auto.text);
+    ws.write_file("lib.rs", &source.replace("drain: bool", "retry: bool"));
+    let changed = search(&ws, args, true).await;
+    assert!(changed.text.contains("retry: bool") && !changed.text.contains("drain: bool"));
+}
+
+#[tokio::test]
+async fn forwarding_does_not_guess_ambiguous_external_or_complex_calls() {
+    let ws = TempWorkspace::new("forwarding-ambiguity");
+    let target = "fn run(&self, flag: bool) {\n    work(flag);\n}";
+    let query = json!({"queries":[{"type":"text","pattern":"fn wrap","definition_body":true}]});
+    for (call, methods) in [
+        ("self.run(true);", format!("{target}\n{target}")),
+        ("self.run(true);", format!("}}\nimpl Other {{\n{target}")),
+        ("self.run(true);", target.replace("&self, flag", "selfish")),
+        ("other.run(false);", target.to_owned()),
+        ("self.run(check());", target.to_owned()),
+        ("self.wrap();", target.to_owned()),
+        ("// self.run(true);", target.to_owned()),
+    ] {
+        ws.write_file(
+            "src.rs",
+            &format!("impl Runner {{\nfn wrap(&self) {{\n    {call}\n}}\n{methods}\n}}\n"),
+        );
+        let result = search(&ws, query.clone(), false).await;
+        assert!(
+            result.text.contains(call) && !result.text.contains("[same impl "),
+            "{}",
+            result.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn content_scope_appears_once_and_query_errors_keep_the_field_location() {
+    let ws = TempWorkspace::new("scoped-results");
+    for path in ["src/handlers/one.rs", "src/handlers/two.rs"] {
+        ws.write_file(path, "fn hit() {}\n");
+    }
+    let result = search(
+        &ws,
+        json!({"queries":[
+            {"type":"text","pattern":"hit","path":"src/handlers/one.rs"},
+            {"type":"text","pattern":"hit","path":"src/handlers"},
+            {"type":"text","pattern":"miss","path":"src/handlers"},
+            {"type":"text","pattern":"hit","path":"src"}
+        ]}),
+        false,
+    )
+    .await;
+    let parts: Vec<_> = result.text.split("## Query ").skip(1).collect();
+    assert_eq!(parts[0].matches("src/handlers/one.rs").count(), 1);
+    assert!(parts[0].contains("\nsrc/handlers/one.rs\n  1: fn hit() {}"));
+    assert_eq!(parts[1].matches("src/handlers").count(), 1);
+    assert!(parts[1].contains("[Base: \"src/handlers\"]"));
+    assert!(parts[2].contains("(in src/handlers)") && parts[3].contains("(in src)"));
+    let wrong = search(
+        &ws,
+        json!({"queries":[],"exclude_tests":true,"context_lines":1}),
+        false,
+    )
+    .await;
+    assert!(
+        wrong.is_error
+            && wrong.text.contains("queries[].exclude_tests")
+            && wrong.text.contains("queries[].context_lines")
+    );
+}
+
+#[tokio::test]
+async fn optional_bodies_fit_both_limits_and_never_force_truncation() {
+    let ws = TempWorkspace::new("short-definition-budget");
+    let function = |name: &str, lines: usize, pad: usize| {
+        format!(
+            "fn {name}() {{\n    // {}\n{}}}\n",
+            "a".repeat(pad),
+            "\n".repeat(lines - 3)
+        )
+    };
+    let at_limit = function("accepted", 16, 0);
+    let at_limit = function("accepted", 16, 513 - at_limit.len());
+    assert_eq!(at_limit.trim_end_matches('\n').len(), 512);
+    let over = at_limit.replace("accepted", "oversized");
+    ws.write_file(
+        "lib.rs",
+        &format!("{at_limit}{over}{}", function("too_many", 17, 2)),
+    );
+    let query =
+        json!({"type":"regex","pattern":"accepted|oversized|too_many","enclosing_role":"def"});
+    let full = search(&ws, json!({"queries":[query]}), false).await;
+    assert_eq!(full.text.matches("[rev:").count(), 1, "{}", full.text);
+    assert!(full.text.contains(&at_limit), "{}", full.text);
+    assert!(full.text.contains("[def fn oversized") && full.text.contains("[def fn too_many"));
+    let mut off = query.clone();
+    off["definition_body"] = json!(false);
+    for (max_chars, bytes) in [(500, 4096), (1200, 790)] {
+        let run = |q: Value| {
+            run_batch_search(
+                json!({"max_chars":max_chars, "queries":[q]}),
+                &ws.root,
+                ToolRuntimeConfig {
+                    inline_max_bytes: bytes,
+                    ..ToolRuntimeConfig::default()
+                },
+                Arc::new(TreeSitterAstAnalyzer),
+            )
+        };
+        let plain = run(off.clone()).await;
+        let tight = run(query.clone()).await;
+        assert!(
+            !plain.is_error && plain.text.contains("too_many"),
+            "{}",
+            plain.text
+        );
+        assert_eq!(tight.text, plain.text);
+        assert_eq!(tight.structured_content, plain.structured_content);
+    }
+}
+
+#[tokio::test]
+async fn missing_bodies_share_one_replayable_read_across_queries_and_files() {
+    let ws = TempWorkspace::new("grouped-definition-reads");
+    let source = |name: &str| {
+        format!(
+            "fn {name}() {{\n    // {}\n    done_{name}();\n}}\n",
+            "a".repeat(2600)
+        )
+    };
+    ws.write_file(
+        "src/a.rs",
+        &format!("{}\n{}", source("first"), source("second")),
+    );
+    ws.write_file("src/b.rs", &source("last"));
+    let args = json!({"max_chars":1800,"queries":[
+        {"type":"text","pattern":"fn first","definition_body":true},
+        {"type":"regex","pattern":"fn (first|second|last)","definition_body":true},
+        {"type":"text","pattern":"fn last","definition_body":true,"encoding":"utf-8"}
+    ]});
+    let cold = search(&ws, args.clone(), false).await;
+    let hot = search(&ws, args, true).await;
+    assert_eq!(cold.text, hot.text);
+    assert!(!hot.is_error, "{}", hot.text);
+    let requests: Vec<Value> = hot
+        .text
+        .lines()
+        .filter_map(|row| {
+            row.split_once("read_slices ")
+                .map(|(_, s)| serde_json::from_str(s).unwrap())
+        })
+        .collect();
+    assert_eq!(
+        requests,
+        vec![
+            json!({"slices":[
+                {"path":"src/a.rs","start_line":1,"end_line":4},
+                {"path":"src/a.rs","start_line":6,"end_line":9},
+                {"path":"src/b.rs","start_line":1,"end_line":4}
+            ]}),
+            json!({"encoding":"utf-8","slices":[{"path":"src/b.rs","start_line":1,"end_line":4}]})
+        ],
+        "{}",
+        hot.text
+    );
+    assert!(!hot.text.contains("done_"));
+    let read =
+        agyrs_outline::run_read_slices(requests[0].clone(), &ws.root, ToolRuntimeConfig::default())
+            .await;
+    assert!(!read.is_error, "{}", read.text);
+    for name in ["first", "second", "last"] {
+        assert_eq!(
+            read.text.matches(&format!("done_{name}();")).count(),
+            1,
+            "{}",
+            read.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn grouped_reads_split_at_the_selector_limit_without_repeating_prior_ranges() {
+    let ws = TempWorkspace::new("many-definition-reads");
+    let padding = "z".repeat(16500);
+    let source: String = (0..31)
+        .map(|i| format!("fn item_{i:02}() {{\n    // {padding}\n}}\n"))
+        .collect();
+    ws.write_file("items.rs", &source);
+    let result = search(
+        &ws,
+        json!({"max_chars":12000,"queries":[
+            {"type":"regex","pattern":"fn item_[0-9]+","definition_body":true},
+            {"type":"text","pattern":"fn item_00","definition_body":true}
+        ]}),
+        false,
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.text);
+    let groups: Vec<Value> = result
+        .text
+        .lines()
+        .filter_map(|s| {
+            let (_, args) = s.split_once("read_slices ")?;
+            Some(serde_json::from_str(args).expect("replayable request"))
+        })
+        .collect();
+    let counts: Vec<_> = groups
+        .iter()
+        .map(|v| v["slices"].as_array().expect("slices").len())
+        .collect();
+    assert_eq!(counts, [30, 1], "{}", result.text);
+    assert_eq!(groups[1]["slices"][0]["start_line"], 91);
+}
+
+#[tokio::test]
 async fn ranked_pages_rebuild_context_for_earlier_refs_and_reject_changed_definitions() {
     let ws = TempWorkspace::new("ranked-pages");
     let source = "fn call() {\n    target(); // one\n    target(); // two\n}\nfn target() {\n    body();\n}\n";

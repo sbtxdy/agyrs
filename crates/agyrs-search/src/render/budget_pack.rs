@@ -13,7 +13,8 @@ use super::summary::{
     resolve_skip_note_suffix, summarize_omitted_dirs_for_base,
 };
 use crate::parse::types::{
-    ContentSectionData, EnclosingTag, SearchLine, SortBy, TextCost, is_non_prod_path, measure_cost,
+    ContentSectionData, DefinitionPreview, EnclosingTag, SearchLine, SortBy, TextCost,
+    is_non_prod_path, measure_cost,
 };
 
 struct BudgetedLineEntry {
@@ -309,8 +310,11 @@ pub fn format_budgeted_content_section(
                 continue;
             }
             let entry_idx = match_entries.len();
-            let is_def =
-                l.annotation.as_ref().is_some_and(EnclosingTag::is_def) || l.definition.is_some();
+            let is_def = l.annotation.as_ref().is_some_and(EnclosingTag::is_def)
+                || matches!(
+                    l.definition.as_deref(),
+                    Some(DefinitionPreview::Short(_) | DefinitionPreview::Requested { .. })
+                );
             if is_def {
                 def_indices.push(entry_idx);
                 if first_def_line.is_none() {
@@ -575,6 +579,7 @@ mod tests {
             name: name.to_string(),
             start_line: start,
             end_line: end,
+            signature: None,
         }
     }
 

@@ -804,6 +804,29 @@ function Read-ToolSelection {
     }
 }
 
+# Restore quick_outline only for the stock registrations that omitted it.
+# Leave explicit selections, read-only profiles and custom tool metadata alone.
+function Test-PreviousEagerDefaults($Server) {
+    $settings = Get-ConfigField $Server tools
+    if ($null -eq $settings -or $null -ne $settings.PSObject.Properties["quick_outline"]) { return $false }
+    $selection = Read-ToolSelection $Server
+    if ($selection.HasExplicitTools -or $selection.HasExplicitEager -or $selection.ReadOnly) { return $false }
+    $defaults = switch ($selection.Profile) {
+        "all" { $ToolManifest.default_eager_tools }
+        "code" { $ToolManifest.code_eager_tools }
+        default { return $false }
+    }
+    if ($defaults -cnotcontains "quick_outline") { return $false }
+    $entries = @($settings.PSObject.Properties)
+    $previous = @($defaults | Where-Object { $_ -cne "quick_outline" })
+    if (-not (Test-SameStringSet -A @($entries | ForEach-Object Name) -B $previous)) { return $false }
+    foreach ($entry in $entries) {
+        $flag = Get-ConfigField $entry.Value eager
+        if ($flag -isnot [bool] -or -not $flag -or @($entry.Value.PSObject.Properties).Count -ne 1) { return $false }
+    }
+    return $true
+}
+
 function Merge-ExtraArgs {
     param([object[]]$ArgList)
     $valueFlags = @("--writable-dir", "--read-only-dir")
@@ -924,6 +947,10 @@ function Render-McpConfigJson {
                 $settings.PSObject.Properties.Remove($name)
                 $updatedSelection = $true
             }
+        }
+        if (Test-PreviousEagerDefaults $unified) {
+            $settings | Add-Member -NotePropertyName quick_outline -NotePropertyValue ([pscustomobject]@{ eager = $true })
+            $updatedSelection = $true
         }
         if (-not $override) {
             if ($correctCommand -and -not $updatedSelection) { return $null }

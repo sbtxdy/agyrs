@@ -242,7 +242,7 @@ impl McpHandler for UnifiedSession {
                     );
                 }
                 sections.push("One small file: one read.".to_owned());
-                sections.push("Use absolute cwd if accepted.".to_owned());
+                sections.push("Batch reads per absolute cwd.".to_owned());
                 sections.push("text(r.structuredContent?.text ?? r.content).".to_owned());
             }
             let tools = self
@@ -265,13 +265,28 @@ impl McpHandler for UnifiedSession {
                 format!("Inspect workspace source (read-only; tools: {tools}).")
             });
             if codex_code {
-                if has_analyze {
+                if self.registry.find("batch_search").is_some() {
                     sections.push(
-                        "All call sites: analyze(action=symbol_refs,symbol,def_file) for aliases. Production: exclude_tests=true. Use inline calls and import hints. Only recheck unclear bindings or gaps. Fixes: query."
+                        "Unknown path? Use batch_search for topic globs and literal text together. Test paths can reveal the module. Try plain words there before guessing identifiers. Batch exact callee names and missing details."
                             .to_owned(),
                     );
                 }
-                sections.push("Long results: store(key,r) then load(key).".to_owned());
+                if has_analyze {
+                    sections.push(
+                        "Use analyze(action=symbol_refs,symbol,def_file) for aliases. For production only pass exclude_tests=true to analyze. Reuse inline calls and import hints. Check gaps and ambiguities. Fixes use query."
+                            .to_owned(),
+                    );
+                }
+                if self.registry.find("read_slices").is_some() {
+                    sections.push(
+                        "Use one read_slices for gaps across files. Group symbols per file, one slice per range. Prefer a hit line + small radius, including post-edit checks."
+                            .to_owned(),
+                    );
+                }
+                sections.push(
+                    "Discover tools together. Use Promise.all for independent reads across tools in one JS call. Long results: store(key,r) then load(key)."
+                        .to_owned(),
+                );
             }
         }
         if self.registry.has_shell() {

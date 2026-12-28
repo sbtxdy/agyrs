@@ -625,7 +625,9 @@ async fn empty_search_results_emit_actionable_hints() {
             "queries": [
                 { "type": "text", "pattern": "alphafeature", "case_sensitive": true },
                 { "type": "text", "pattern": "missing_token", "case_sensitive": false, "path": "src", "file_type": "rs" },
-                { "type": "glob", "pattern": "**/dist/*.js" }
+                { "type": "glob", "pattern": "**/dist/*.js" },
+                { "type": "glob", "pattern": "**/*feature*/**/*.rs" },
+                { "type": "glob", "pattern": "**/*app*" }
             ]
         }),
         &ws.root,
@@ -640,8 +642,20 @@ async fn empty_search_results_emit_actionable_hints() {
     let q3_start = out.text.find("## Query 3 ").expect("q3");
     let q1 = &out.text[q1_start..q2_start];
     let q2 = &out.text[q2_start..q3_start];
-    let q3 = &out.text[q3_start..];
+    let q4_start = out.text.find("## Query 4 ").expect("q4");
+    let q5_start = out.text.find("## Query 5 ").expect("q5");
+    let q3 = &out.text[q3_start..q4_start];
+    let q4 = &out.text[q4_start..q5_start];
+    let q5 = &out.text[q5_start..];
 
+    assert!(
+        q4.contains("(no files matched)") && q4.contains("shorter globs"),
+        "{q4}"
+    );
+    assert!(
+        q5.contains("app.rs") && !q5.contains("shorter globs"),
+        "{q5}"
+    );
     assert!(
         q1.contains("(no matches)")
             && q1.contains("Hint:")

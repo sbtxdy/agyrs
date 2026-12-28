@@ -328,7 +328,7 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         cli_subcommand: "apply",
         read_only: false,
         default_eager: true,
-        codex_eager: false,
+        codex_eager: true,
         build_definition: build_apply_edits_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("apply_edits", a),
     },
@@ -499,7 +499,7 @@ const SOURCE_ENCODINGS: &str = "auto, utf-8, utf-16le, utf-16be, gb18030, gbk.";
 fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
     let slice_props = json!({
         "path": {"type": "string"},
-        "expected_rev": s_str("12-hex rev."),
+        "expected_rev": s_str("12 hex."),
         "since_rev": {"type":"string"},
         "error_cursor": {"type":"string"},
         "start_char": {"type":"integer","minimum":0},
@@ -507,15 +507,15 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
         "end_line": {"type": "integer", "minimum": 1},
         "line": {"type": "integer", "minimum": 1},
         "radius": {"type": "integer", "minimum": 0, "maximum": MAX_SLICE_RADIUS, "default": 8},
-        "symbol": s_str("Name, T::member or T.member."),
-        "symbols": s_str_array(Some(1), 30, "Same file."),
+        "symbol": {"type": "string"},
+        "symbols": s_str_array(Some(1), 30, "One file."),
         "kind": {"type":"string"},
         "context_lines": {"type": "integer", "minimum": 0, "maximum": MAX_SLICE_CONTEXT_LINES}
     });
     json!({
         "name": "read_slices",
         "title": "Read file slices",
-        "description": format!("Lines/symbols + rev ({inline_max_bytes}B). Replay cursor.arguments or resume request."),
+        "description": format!("Batch symbols/ranges (start_line/end_line), rev ({inline_max_bytes}B). Fill gaps only. Prefer line + small radius. One call across files. Replay cursor.arguments or resume request."),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object", "required": ["slices"], "additionalProperties": false,
@@ -523,10 +523,10 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
                 "cwd": {"type":"string"},
                 "encoding": s_str(SOURCE_ENCODINGS),
                 "session_id": {"type":"string"},
-                "since_rev": s_str("Resident diff. One plain path, once. No dedup/preview_lines."),
-                "dedup": s_bool("Skip fully read ranges per session/rev."),
+                "since_rev": s_str("Diff one path. No dedup/preview_lines."),
+                "dedup": s_bool("Skip seen per session/rev."),
                 "max_chars": {"type":"integer","minimum":agyrs_core::limits::MIN_SLICE_MAX_CHARS.min(inline_max_bytes),"maximum":inline_max_bytes},
-                "preview_lines": s_int(1, None, "Head + gaps. One plain path."),
+                "preview_lines": s_int(1, None, "One plain path."),
                 "skeleton_fallback": s_bool("Outline long symbols."),
                 "slices": {
                     "type": "array", "minItems": 1, "maxItems": 30,
@@ -551,9 +551,9 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
     let query_props = json!({
         "type": s_enum(&["text", "regex", "glob", "git", "fuzzy", "symbol", "ast"], "fuzzy: paths. symbol: names/paths/docs."),
         "language": s_str(format!("Required for ast only ($X, $_, $$$ARGS). rs/js/ts/tsx/py/go/c/cpp{csharp}/ps1/java/bash.")),
-        "pattern": s_str("Nonempty pattern, terms or read-only git args."),
+        "pattern": s_str("Pattern, terms or read-only git args."),
         "path": {"type":"string"},
-        "glob": s_str("Exclude with !dir/."),
+        "glob": s_str("Path filter. Exclude with !dir/."),
         "kind": s_enum(&["file", "directory", "all"], "Glob. Default file."),
         "max_depth": s_int(MIN_MAX_DEPTH, Some(MAX_MAX_DEPTH), "Omit for git."),
         "multiline": s_bool("Text/regex."),
@@ -561,16 +561,19 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "file_type": s_str("Language/ext. Omit for kind=directory."),
         "sort_by": s_enum(&["path", "mtime"], "Default path."),
         "case_sensitive": s_bool("Text/regex true, glob false."),
-        "context_lines": s_int(0, None, format!("Default 0, max {MAX_CONTEXT_LINES}.")),
+        "context_lines": {
+            "type": "integer", "minimum": 0, "default": 0,
+            "description": format!("Omit for repo/dir or body previews. Known file max {MAX_CONTEXT_LINES}.")
+        },
         "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), format!("Default {DEFAULT_MAX_RESULTS}, fuzzy {DEFAULT_FUZZY_MAX_RESULTS}.")),
         "max_line_chars": s_int(MIN_MAX_LINE_CHARS, Some(MAX_MAX_LINE_CHARS), "Default 240."),
         "include_ignored": s_bool("Gitignored and hidden files."),
         "with_stats": s_bool("Glob line counts and sizes."),
         "encoding": s_str(SOURCE_ENCODINGS),
         "word_boundary": s_bool("ASCII identifier boundaries."),
-        "enclosing": s_bool("Text/regex AST labels. For totals omit or set enclosing_role=def/ref."),
-        "definition_body": s_bool("Text/regex content, def/all. Source + rev."),
-        "exclude_tests": s_bool("Skip test files."),
+        "enclosing": s_bool("Text/regex labels. Totals need enclosing_role."),
+        "definition_body": s_bool("Text/regex def/all + rev. False skips previews."),
+        "exclude_tests": s_bool("Skip test files. Omit for renames or all references."),
         "enclosing_role": s_enum(&["all", "def", "ref"], "Text/regex AST role."),
         "exclude_comments": {"type":"boolean"},
         "exclude_strings": {"type":"boolean"}
@@ -579,7 +582,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "name": "batch_search",
         "title": "Batch search",
         "description": format!(
-            "Search files and code. Files: {{\"queries\":[{{\"type\":\"glob\",\"pattern\":\"**/*\"}}]}}. All calls: check aliases. queries[].output_mode: text/regex/glob/ast. max_depth. {inline_max_bytes}B."
+            "Batch independent queries. For production-only call chains, start with queries[].exclude_tests:true and queries[].enclosing:true. For broad text/regex (repo or directory) use queries[].context_lines:0. On misses change terms or scope. Function bodies only? Batch exact names with queries[].definition_body:true + queries[].enclosing_role:\"def\". Reuse [def] body + rev and [same impl L...] candidate signatures. [ref in fn ...] gives the outer name without a header read. Batch topic globs (**/*term*) and literal text by module. Rename? Start with old and new names, queries[].enclosing:true, tests too. Omit definition_body for [scope L...] clues + rev. Batch missing symbols/ranges. Recheck edits. Files: {{\"queries\":[{{\"type\":\"glob\",\"pattern\":\"**/*\"}}]}}. All calls: check aliases. queries[].output_mode: text/regex/glob/ast. max_depth. {inline_max_bytes}B."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
@@ -614,7 +617,7 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
         "name": "quick_outline",
         "title": "Quick AST outline",
         "description": format!(
-            "AST outlines by view/kinds ({inline_max_bytes}B). Directory: {{\"paths\":[\".\"]}}. Match Parent.member/Parent::member. Use signatures for compact type fields."
+            "Skip if source suffices. Group independent reads in one turn. AST outlines by view/kinds ({inline_max_bytes}B). Directory: {{\"paths\":[\".\"]}}. Match Parent.member/Parent::member. Use signatures for compact type fields."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {

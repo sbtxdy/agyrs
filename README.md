@@ -125,7 +125,7 @@ The preview should show one replacement and zero modified files. To preview edit
 
 For a real change over MCP, stay in the same session and pass the absolute workspace `cwd` wherever supported.
 
-1. Use `checkpoint` to mark a baseline before editing. Read each target with `read_slices` and use the file's `rev` as `expected_rev`. Reserve `view_rev` for comparing reports.
+1. Use `checkpoint` to mark a baseline before editing. Use the source `rev` from a complete search body or `read_slices` as `expected_rev`. Reserve `view_rev` for comparing reports.
 2. Preview `apply_edits` with `dry_run:true`, `show_diff:true` and `strict_rev:true`. For supported code, use `syntax_check:"strict"` to block new syntax errors.
 3. Review the diff. To apply it, send `plan_id` with the same edits and options, omitting `dry_run`. If the source changed, read it again and preview a fresh plan.
 4. Inspect `write`, `verify` and `rollback` separately. Inline verification runs after writing. For synchronous checks, set `rollback_on_verify_fail:true` to request rollback on failure.
@@ -139,10 +139,15 @@ In the source checkout, run this focused check before and after a change. Keep t
 agyrs verify --record --session-id dev -- cargo test -p agyrs-core invalidate_paths
 ```
 
-After the second run, use `agyrs verify-delta --session-id dev --json`. Check `verify` for the command outcome and `tests` for test execution.
-`complete` describes the coverage of the comparison. `tests:"zero"` means no tests ran.
+After the second run, use `agyrs verify-delta --session-id dev --json`. Check `verify` for the command outcome and `tests` for test execution. `complete` describes the coverage of the comparison. `tests:"zero"` means no tests ran.
 
 ## Tool reference
+
+Codex and Antigravity mark `batch_search`, `apply_edits`, `read_slices` and `exec` for preloading by default. Antigravity also preloads `quick_outline`. Other enabled tools are available on demand.
+
+- In `batch_search`, group known functions in `text` or `regex` queries with `queries[].definition_body:true` for prioritized bodies and source revisions. At zero context, `enclosing_role:"def"` (up to four definitions) or `enclosing:true` (one definition for a bare name or `fn NAME`) can include short bodies automatically. These previews need a complete result, matching revision and space for all 2–16 lines (up to 512 UTF-8 bytes). Set `definition_body:false` to skip them. When space permits, a short Rust method forwarding to `self` can include a unique candidate signature from the same `impl`, shown once per batch. For a few same-named Rust methods and their references, `enclosing:true` can also show nearby `impl` or receiver declarations as `[scope L…]` with file revisions. Verify ambiguous bindings separately.
+- Search groups missing requested bodies into `read_slices` requests by encoding. Fill known gaps in one call per workspace and encoding. Use `symbols` per file and one slice per range, up to 30 selectors after expansion. Keep required post-edit checks.
+- For paginated source, a single path without selectors gets a shorter first MCP page (4 KiB by default, 2,560 bytes with expanded reads such as Codex adaptive). Files that fit still come back in full. Try top-level `preview_lines: 80` for an unknown location. In a large search batch, `[spill Q2 L60-74]` locates the second query on lines 60–74 of the saved result.
 
 For an unfamiliar project, start with `analyze` and `{"action":"task_context","query":"fix cache invalidation"}`. Omit `query` for a module map.
 

@@ -242,7 +242,6 @@ pub(crate) fn finalize_text_or_regex_section(
     } else {
         "[lexical]"
     };
-    let mut section_header = format!("{header}{suffix} {evidence}");
     let mut missing = stats.missing_grammars;
     if query.enclosing {
         missing.extend(
@@ -259,12 +258,8 @@ pub(crate) fn finalize_text_or_regex_section(
             .join("\n");
         return ExecutedQuerySection::err(header, &message);
     }
-    for name in missing {
+    if !missing.is_empty() {
         coverage.scan_gap("missing_grammar");
-        section_header.push_str(&format!(
-            " [partial: {}]",
-            agyrs_core::lang::grammar_unavailable(name)
-        ));
     }
     if res.budget_exceeded {
         coverage.scan_gap("scan_budget");
@@ -283,7 +278,39 @@ pub(crate) fn finalize_text_or_regex_section(
     } else if res.truncated && coverage.complete() {
         coverage.omit("match_limit");
     }
-    if query.definition_body {
+    // Content already prints its exact filename or common directory. Keep
+    // the original scope for empty, partial, external and differently rooted hits.
+    let mut header = header;
+    if coverage.complete()
+        && result_page.is_none()
+        && query.output_mode == OutputMode::Content
+        && let Some(path) = query.path.as_deref()
+        && !path.is_empty()
+        && res.external_base.is_none()
+    {
+        let repeated = match res.files.as_slice() {
+            [only] => only.file == path,
+            [] => false,
+            files => {
+                let paths: Vec<_> = files.iter().map(|file| file.file.as_str()).collect();
+                agyrs_core::paths::extract_common_base_dir(&paths)
+                    .is_some_and(|(base, _)| base == path)
+            }
+        };
+        if repeated && let Some(short) = header.strip_suffix(&format!(" (in {path})")) {
+            header.truncate(short.len());
+        }
+    }
+    let mut section_header = format!("{header}{suffix} {evidence}");
+    for name in missing {
+        section_header.push_str(&format!(
+            " [partial: {}]",
+            agyrs_core::lang::grammar_unavailable(name)
+        ));
+    }
+    if query.definition_body
+        || (coverage.complete() && query.wants_short_definitions(ast_stats.total_defs))
+    {
         crate::ast::enclosing::attach_definition_previews(
             query,
             &mut res,
@@ -291,6 +318,12 @@ pub(crate) fn finalize_text_or_regex_section(
             &section_header,
             preview_budget,
         );
+    } else if coverage.complete()
+        && result_page.is_none()
+        && (2..=4).contains(&ast_stats.total_defs)
+        && ast_stats.total_refs > 0
+    {
+        crate::ast::method_scope::attach(query, &mut res, ast_caches);
     }
     let mut section = format_text_or_regex_section(query, section_header, res);
     section.result_page = result_page;

@@ -24,7 +24,7 @@ description: Explore code with agyrs batch_search, quick_outline, read_slices, i
 - All calls: check the symbol and its aliases with `symbol_refs` and `def_file`.
 <!-- agyrs:end -->
 <!-- agyrs:host=codex -->
-- All calls: `symbol_refs` + `symbol` + `def_file` for aliases. Production: `exclude_tests:true`. Check gaps or ambiguity only.
+- All calls: `symbol_refs` + `symbol` + `def_file` for aliases. Set top-level `exclude_tests:true` on `analyze` for production only. Check gaps or ambiguity.
 <!-- agyrs:end -->
 - Fixes: `task_context` + `query` (verb + subject). Neither: map. Retry weak hits by name/file. Same query: `view_rev` → `since_rev`. Edits use file `rev`.
 - Check `scan_complete`, `results_omitted`, `reasons` and truncation. `complete` covers the report or spill read.
@@ -47,13 +47,16 @@ Find `agyrs inspect`. Run `agyrs inspect --help` or `agyrs schema --host codex i
 <!-- agyrs:host=antigravity -->
 - All calls: search for the symbol and its aliases, skip impact.
 <!-- agyrs:end -->
-- Files: `{"queries":[{"type":"glob","pattern":"**/*"}]}`. Narrow large globs.
+- Batch topic globs (`**/*term*`) and literal `text`. Use paths to find the module, then plain terms before guessing names.
+- Repo/dir `text`/`regex` default to `queries[].context_lines:0`. Files `{"queries":[{"type":"glob","pattern":"**/*"}]}`.
 - `fuzzy` ranks paths (default 10), `symbol` ranks definitions (`Type::method`), `git` is read-only. Omit `output_mode`.
 - `text`/`regex`/`glob`/`ast` support `output_mode:"totals"` per query, `"summary"` for detail or `"count"` per file (per directory for `glob`).
-- `text`/`regex` allow `enclosing:true` in `content`, `count` or `summary`. Filter totals via `enclosing_role:"def"` or `"ref"`. `definition_body:true` requires `content` and role `def` or `all`.
+- For production-only calls, start with `queries[].exclude_tests:true` and `queries[].enclosing:true`. `[ref in fn …]` gives the outer name without a header read.
+- For `text`/`regex` bodies, batch exact names with `queries[].definition_body:true` in `content`. Add `queries[].enclosing_role:"def"` to omit calls. Reuse `[def …]`, `rev` and `[same impl L…]` candidate signatures.
+- Rename with `queries[].enclosing:true` on old and new names, including tests. Omit `definition_body` and context for `[scope L…]` clues and `rev` on small searches for same-named Rust methods. Check ambiguous bindings and post-edit references. `definition_body:false` skips previews.
+- `enclosing:true` labels `content`, `count`, `summary`. Filter totals via `enclosing_role:"def"` (no refs) or `"ref"`.
 - `{"type":"ast","language":"ts","pattern":"pair($X,$X)"}` matches repeated subtrees. `$_` skips one node and `$$$ARGS` captures a list. Ranges are half-open UTF-8 bytes after BOM removal and CRLF normalization. Captures can clip. Edit with source `rev`.
-- 1-based `query_index`. Restart on rev mismatch.
-- Keep `next_results` through spill reads. `format:"jsonl"`: `start_line` to `end_line`. No cursor: narrow or raise budget.
+- `query_index` starts at 1. Read `[spill Q2 L60-74]` at lines 60–74. Keep `next_results` (`jsonl` uses `start_line`/`end_line`). Restart on drift. Without a cursor, narrow or raise budget.
 - `[lexical]` means text, `[static]` syntax or graph, `[semantic]` LSP. Check `[partial]` and `[weak match; missing: …]`. `[incomplete scan: ...]` counts are lower bounds. Narrow `path`/`glob`, set `encoding` for `text`/`regex`/`ast` or search one file (50 MiB cap).
 
 ## `quick_outline` — Large-file AST navigation
@@ -65,9 +68,9 @@ Find `agyrs inspect`. Run `agyrs inspect --help` or `agyrs schema --host codex i
 <!-- agyrs:host=antigravity -->
 - Pass `resume request` JSON verbatim. Wrap `resume slice` in `slices:[…]`.
 <!-- agyrs:end -->
-- Ranges/symbols share `max_chars`. Try `skeleton_fallback`. Any `expected_rev` (12 hex) disables dedup for the request.
-- `preview_lines:150` takes one plain path. Follow cursors. Resume manually after the last complete line (268 → 269).
-- Top-level `dedup:true` skips fully read ranges (`Unchanged`) per session/rev. Trim partial overlaps. Omit to reread.
+- Omit the shared `max_chars` for previews. Try `preview_lines:80` for one plain path or `skeleton_fallback` for long symbols. Any `expected_rev` (12 hex) disables dedup.
+- Fill gaps in one call per `cwd` across files. Group `symbols` per file, one slice per range (`start_line`/`end_line`, max 30 selectors after expansion). Prefer hit `line` + small `radius`. Keep required checks.
+- Top-level `dedup:true` skips seen ranges (`Unchanged`) per session/rev. Trim overlaps. Omit to reread.
 - Diff one plain path via `since_rev` alone in-session. Reread expired history.
 
 ## `trace` — Call paths

@@ -663,6 +663,24 @@ export async function s11PluginPackagingAndSync({
     assert.ok(!mcpRaw.includes("__AGYRS_BIN__"), "Unrendered __AGYRS_BIN__ placeholder");
     assert.equal(mcpJson.mcpServers[serviceName].command, targetBin);
     assert.equal(mcpJson.mcpServers.shell, undefined);
+    assert.deepEqual(mcpJson.mcpServers[serviceName].tools, {
+      batch_search: { eager: true }, apply_edits: { eager: true }, quick_outline: { eager: true }, read_slices: { eager: true },
+    });
+    // Previous code-only and unified installs omitted quick_outline from the eager set.
+    const checkEagerUpgrade = (dir, config, current) => {
+      const previous = structuredClone(current);
+      delete previous.mcpServers.agyrs.tools.quick_outline;
+      const pinned = structuredClone(previous);
+      const server = pinned.mcpServers.agyrs;
+      server.args.push("--eager-tools", Object.keys(server.tools).join(","));
+      fs.writeFileSync(config, JSON.stringify(pinned));
+      runSync({ repoRoot, pluginDir: dir, binPath });
+      assert.deepEqual(readJsonNoBom(config).parsed, pinned);
+      fs.writeFileSync(config, JSON.stringify(previous));
+      runSync({ repoRoot, pluginDir: dir, binPath });
+      assert.deepEqual(readJsonNoBom(config).parsed, current);
+    };
+    checkEagerUpgrade(pluginDir, mcpConfigPath, mcpJson);
     const codeOnlyEnv = mcpJson.mcpServers[serviceName].env || {};
     assert.equal(codeOnlyEnv.AGYRS_MAX_INLINE_BYTES, "10200");
     assert.deepEqual(
@@ -1471,6 +1489,8 @@ export async function s11PluginPackagingAndSync({
         assert.equal(unifiedMcp.mcpServers.agyrs.command, unifiedCodeBin);
         assert.deepEqual(Object.keys(unifiedMcp.mcpServers), ["agyrs"]);
         const server = unifiedMcp.mcpServers.agyrs;
+        assert.deepEqual(server.tools, { ...mcpJson.mcpServers[serviceName].tools, exec: { eager: true } });
+        checkEagerUpgrade(unifiedDir, unifiedMcpPath, unifiedMcp);
         assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);
         const { raw: unifiedHooksRaw, parsed: unifiedHooks } = readJsonNoBom(path.join(unifiedDir, "hooks.json"));
         assert.ok(!unifiedHooksRaw.includes("__AGYRS_BIN_CMD__"), "Unrendered __AGYRS_BIN_CMD__ placeholder in unified hooks.json");
@@ -1798,6 +1818,7 @@ export async function s11PluginPackagingAndSync({
         );
         assert.equal(migratedHotDoc.mcpServers.agyrs.args.includes("--hot-reload-worker"), false);
         assert.equal(migratedHotDoc.mcpServers.agyrs.env.AGYRS_HOT_RELOAD, undefined);
+        assert.deepEqual(migratedHotDoc.mcpServers.agyrs.tools, preHotReloadUnified.mcpServers.agyrs.tools);
         assert.equal(migratedHotDoc.mcpServers.agyrs.args.includes("--ipc"), false);
         assert.equal(migratedHotDoc.mcpServers.agyrs.env.AGYRS_MAX_INLINE_BYTES, "12000");
         assert.equal(migratedHotDoc.mcpServers.agyrs.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "4096");

@@ -6,8 +6,8 @@ use super::summary::{
     summarize_omitted_dirs_for_base,
 };
 use crate::parse::types::{
-    ContentSectionData, EnclosingRole, ExecutedQuerySection, OutputMode, SearchLine, SearchQuery,
-    TextSearchResult,
+    ContentSectionData, DefinitionPreview, EnclosingRole, EnclosingTag, ExecutedQuerySection,
+    OutputMode, SearchLine, SearchQuery, SearchQueryType, TextSearchResult,
 };
 use agyrs_core::budget::{slice_safe_chars, slice_safe_chars_tail, slice_utf8_bytes};
 use std::collections::HashMap;
@@ -159,17 +159,37 @@ pub(crate) fn line_prefix(line: &SearchLine) -> String {
 
 pub fn format_annotated_line(line: &SearchLine, max_line_chars: usize) -> String {
     let prefix = line_prefix(line);
-    if let Some(definition) = line.definition.as_ref() {
-        if let Some(body) = definition.body.as_ref() {
-            return format!("{prefix}{body}");
+    match line.definition.as_deref() {
+        Some(
+            DefinitionPreview::Short(body)
+            | DefinitionPreview::Requested {
+                body: Some(body), ..
+            },
+        ) => {
+            if let Some(EnclosingTag::Def {
+                signature: Some(sig),
+                ..
+            }) = &line.annotation
+            {
+                format!("{prefix}{body}\n  [same impl L{}] {}", sig.line, sig.text)
+            } else {
+                format!("{prefix}{body}")
+            }
         }
-        let snippet = format_line_snippet(line, max_line_chars);
-        if snippet.trim().is_empty() {
-            return format!("{prefix}{}", definition.locator);
+        Some(DefinitionPreview::Requested { body: None, read }) => {
+            let snippet = format_line_snippet(line, max_line_chars);
+            if snippet.trim().is_empty() {
+                format!("{prefix}{read}")
+            } else {
+                format!("{prefix}{snippet} — {read}")
+            }
         }
-        return format!("{prefix}{snippet} — {}", definition.locator);
+        Some(DefinitionPreview::Scope { line: number, text }) => {
+            let snippet = format_line_snippet(line, max_line_chars);
+            format!("{prefix}{snippet}\n  [scope L{number}] {text}")
+        }
+        None => format!("{prefix}{}", format_line_snippet(line, max_line_chars)),
     }
-    format!("{prefix}{}", format_line_snippet(line, max_line_chars))
 }
 
 pub fn file_omission_marker(omitted: usize) -> String {
@@ -284,8 +304,8 @@ pub fn fit_shrunk_match_line(
     max_line_chars: usize,
 ) -> Option<String> {
     let prefix = line_prefix(line);
-    if let Some(definition) = line.definition.as_ref() {
-        let compact = format!("{prefix}{}", definition.locator);
+    if let Some(DefinitionPreview::Requested { read, .. }) = line.definition.as_deref() {
+        let compact = format!("{prefix}{read}");
         if compact.len() <= max_bytes && compact.chars().count() <= max_chars {
             return Some(compact);
         }
@@ -313,7 +333,7 @@ pub fn fit_shrunk_match_line(
     (full.chars().count() <= max_chars && full.len() <= max_bytes).then_some(full)
 }
 
-fn format_file_matches(res: &TextSearchResult, max_line_chars: usize) -> String {
+fn format_file_matches(res: &TextSearchResult, max_line_chars: usize, show_revs: bool) -> String {
     if res.files.is_empty() {
         return "(no matches)".to_string();
     }
@@ -330,7 +350,28 @@ fn format_file_matches(res: &TextSearchResult, max_line_chars: usize) -> String 
                 .iter()
                 .map(|l| format_annotated_line(l, max_line_chars))
                 .collect();
-            format!("{display_file}\n{}", lines.join("\n"))
+            // Contextual hits can serve as edit anchors. Reuse the same snapshot
+            // as paging without reading or hashing files on the rendering path.
+            let scoped = !show_revs
+                && fm.lines.iter().any(|line| {
+                    matches!(
+                        line.definition.as_deref(),
+                        Some(DefinitionPreview::Scope { .. })
+                    )
+                });
+            if (show_revs || scoped)
+                && !res.truncated
+                && !res.budget_exceeded
+                && !fm.source_rev.is_empty()
+            {
+                format!(
+                    "{display_file} [rev:{}]\n{}",
+                    fm.source_rev,
+                    lines.join("\n")
+                )
+            } else {
+                format!("{display_file}\n{}", lines.join("\n"))
+            }
         })
         .collect();
     let footer = if res.truncated {
@@ -401,7 +442,10 @@ fn build_actionable_empty_hint(query: &SearchQuery, res: &TextSearchResult) -> O
         push_tip(&mut tips, "try case_sensitive: false");
     }
 
-    // Tier 2: default-value tips only fill remaining slots.
+    // Tier 2: use remaining slots to suggest a different search.
+    if query.query_type == SearchQueryType::Regex {
+        push_tip(&mut tips, "batch simpler text patterns");
+    }
     if query.case_sensitive && !query.case_sensitive_explicit && has_ascii_alpha {
         push_tip(&mut tips, "try case_sensitive: false");
     }
@@ -453,6 +497,43 @@ pub(crate) fn format_empty_body(query: &SearchQuery, res: &TextSearchResult) -> 
     base.to_string()
 }
 
+fn section_text(header: &str, res: &TextSearchResult, body: String) -> String {
+    let mut text = header.to_owned();
+    if let Some(banner) = format_incomplete_scan_banner(
+        res.budget_exceeded,
+        res.discovery_truncated,
+        &res.skip_notes,
+    ) {
+        text.push('\n');
+        text.push_str(&banner);
+    }
+    text.push('\n');
+    text.push_str(&body);
+    let notes = format_skip_notes(&res.skip_notes, true);
+    if !notes.is_empty() {
+        text.push('\n');
+        text.push_str(&notes);
+    }
+    text
+}
+
+fn content_body(res: &TextSearchResult, max_line_chars: usize, show_revs: bool) -> String {
+    let mut body = format_file_matches(res, max_line_chars, show_revs);
+    if res.budget_exceeded {
+        body.push_str("\n... [scan budget reached — narrow 'path' or 'glob']");
+    }
+    body
+}
+
+pub(super) fn refresh_definition_text(section: &mut ExecutedQuerySection) {
+    if let Some(data) = &section.content_result {
+        // Short bodies already contain a rev. Recompute scoped file headers
+        // so dropping a declaration also drops its optional edit anchor.
+        let body = content_body(&data.result, data.max_line_chars, false);
+        section.text = section_text(&section.header, &data.result, body);
+    }
+}
+
 pub fn format_text_or_regex_section(
     query: &SearchQuery,
     header: String,
@@ -463,22 +544,6 @@ pub fn format_text_or_regex_section(
         return ExecutedQuerySection::ok(header, &body);
     }
 
-    let incomplete_banner = format_incomplete_scan_banner(
-        res.budget_exceeded,
-        res.discovery_truncated,
-        &res.skip_notes,
-    );
-    let effective_header = match incomplete_banner.as_deref() {
-        Some(banner) => format!("{header}\n{banner}"),
-        None => header.clone(),
-    };
-
-    let skip_notes_text = format_skip_notes(&res.skip_notes, true);
-    let skip_suffix = if skip_notes_text.is_empty() {
-        String::new()
-    } else {
-        format!("\n{skip_notes_text}")
-    };
     let budget_note = if res.budget_exceeded {
         SCAN_BUDGET_REACHED_CLAUSE
     } else {
@@ -548,7 +613,7 @@ pub fn format_text_or_regex_section(
         };
 
         return ExecutedQuerySection {
-            text: format!("{effective_header}\n{body}{footer}{skip_suffix}"),
+            text: section_text(&header, &res, body + &footer),
             header,
             is_error: false,
             content_result: None,
@@ -560,15 +625,11 @@ pub fn format_text_or_regex_section(
     let formatted_body = if res.files.is_empty() {
         format_empty_body(query, &res)
     } else {
-        let base = format_file_matches(&res, query.max_line_chars);
-        if res.budget_exceeded {
-            format!("{base}\n... [scan budget reached — narrow 'path' or 'glob']")
-        } else {
-            base
-        }
+        let show_revs = query.enclosing && query.context_lines > 0 && !query.definition_body;
+        content_body(&res, query.max_line_chars, show_revs)
     };
 
-    let text = format!("{effective_header}\n{formatted_body}{skip_suffix}");
+    let text = section_text(&header, &res, formatted_body);
     let content_result = (!res.files.is_empty()).then_some(ContentSectionData {
         result: res,
         max_line_chars: query.max_line_chars,

@@ -403,6 +403,76 @@ async fn batch_search_spills_oversized_results_and_respects_budget() {
 }
 
 #[tokio::test]
+async fn batch_search_spill_locates_hidden_queries_without_skipping_prefix_rows() {
+    if !spill_env::available() {
+        return;
+    }
+    let ws = TempWorkspace::new("spill-query-nav");
+    // A filename can look exactly like another query header in the result body.
+    let decoy = "## Query 2 [text] beta [lexical]";
+    ws.write_file(decoy, &format!("alpha {}\n", "界".repeat(32)).repeat(32));
+    ws.write_file("tail.txt", "beta second_result\ngamma third_result\n");
+    let config = ToolRuntimeConfig {
+        inline_max_bytes: 2_400,
+        spill_enabled: true,
+        spill_max_chars: 32_000,
+        ..ToolRuntimeConfig::default()
+    };
+    let max_chars = 730;
+    let out = run_batch_search(
+        json!({
+            "max_chars": max_chars,
+            "queries": [
+                {"type":"text", "pattern":"alpha"},
+                {"type":"text", "pattern":"beta"},
+                {"type":"text", "pattern":"gamma"}
+            ]
+        }),
+        &ws.root,
+        config,
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    let path = extract_spill_path(&out.text).expect("spill path");
+    let _cleanup = SpillFileGuard(Some(path.clone()));
+    let full = std::fs::read_to_string(&path).unwrap();
+    let rows: Vec<_> = full.lines().collect();
+    let out = agyrs_core::budget::clamp_tool_output_to_wire_bytes(out, config.inline_max_bytes);
+    assert!(out.text.len() <= config.inline_max_bytes && out.text.chars().count() <= max_chars);
+
+    let seen = full
+        .lines()
+        .zip(out.text.lines())
+        .take_while(|(a, b)| a == b)
+        .count();
+    assert!(rows[..seen].contains(&decoy), "{}", out.text);
+    let meta = out.structured_content.unwrap();
+    assert_eq!(meta["cursor"]["tool"], "read_slices");
+    let slice = &meta["cursor"]["arguments"]["slices"][0];
+    assert_eq!(slice["path"], json!(path));
+    assert_eq!(slice["start_line"], seen + 1);
+    assert_eq!(slice["end_line"], rows.len());
+    assert_eq!(slice["expected_rev"], agyrs_core::rev::content_rev(&full));
+
+    let q2 = rows
+        .iter()
+        .rposition(|s| s.starts_with("## Query 2 "))
+        .unwrap()
+        + 1;
+    let q3 = rows
+        .iter()
+        .rposition(|s| s.starts_with("## Query 3 "))
+        .unwrap()
+        + 1;
+    assert!(q2 > seen && q3 > q2);
+    assert!(rows[q3 - 3].ends_with("second_result"));
+    assert!(rows.last().unwrap().ends_with("third_result"));
+    let nav = format!("[spill Q2 L{q2}-{}, Q3 L{q3}-{}]", q3 - 2, rows.len());
+    assert!(out.text.contains(&nav), "expected {nav} in {}", out.text);
+}
+
+#[tokio::test]
 async fn tiny_budget_spills_query_cursors_without_losing_replay_or_source_binding() {
     if !spill_env::available() {
         return;

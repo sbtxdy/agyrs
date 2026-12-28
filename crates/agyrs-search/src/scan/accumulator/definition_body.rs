@@ -130,6 +130,12 @@ impl<'a> DefinitionScan<'a> {
             }
             if self.query.context_lines > 0 || self.result.has_definitions() {
                 self.result.source = self.entry.snapshot();
+                if self.query.context_lines == 0 {
+                    self.entry.mark_forwarders(
+                        &self.result.file.abs_path,
+                        self.result.groups[..REFERENCE].iter_mut().flatten(),
+                    );
+                }
             }
         }
         self.result

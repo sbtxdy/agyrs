@@ -2,19 +2,19 @@
 
 Follow host requirements. Never mutate in Plan Mode. Respect permissions and protected directories across all tools.
 
-When a check fails, report the disk state, diagnostic and cause separately. With only a receipt, say “root cause unknown” even after rollback. Check the diff and baseline before attributing failures or proposing fixes.
+Report disk state, diagnostic and cause separately on failure. With only a receipt say “root cause unknown” even after rollback. Check diff and baseline before attribution or fixes.
 
-- `batch_search` finds files with `{"queries":[{"type":"glob","pattern":"**/*"}]}`. For all calls include aliases. Use `summary` or `count` for text, regex, glob and AST. Use `enclosing` only for text or regex. Omit `output_mode` for fuzzy, symbol and read-only Git.
-- `analyze` action `task_context` accepts a verb and term in `query`. For callers and tests use `symbol` and optional `def_file`. Cite direct calls only with clear binding and test scope. Check gaps and ambiguous references. For an entry and its imports start with `{"action":"pack_context","paths":["src/main.ts"],"from_deps":2}`.
-- `quick_outline` maps large files.
+- `batch_search` groups queries. Repo/dir `queries[].context_lines:0`. Production calls only? `queries[].exclude_tests:true`. Check aliases. Files `{"queries":[{"type":"glob","pattern":"**/*"}]}`. Bodies only? `queries[].definition_body:true` + `queries[].enclosing_role:"def"`. Rename with tests + `queries[].enclosing:true`. Omit `definition_body`. Check `[scope L…]` clues. Reuse bodies, `rev`, `[ref in …]` outer fn and `[same impl L…]` hints. Glob/AST `summary`/`count`. Omit `output_mode` for fuzzy/symbol/read-only Git.
+- `analyze` action `task_context` takes `query` (verb + term) or `symbol` (optional `def_file`) for callers/tests. Check bindings, gaps and test scope. Imports `{"action":"pack_context","paths":["src/main.ts"],"from_deps":2}`.
+- `quick_outline` only for gaps. Batch reads in one turn.
 - `inspect` finds definitions, implementations, callers and tests.
 - `trace` follows call paths.
-- `read_slices` accepts a verbatim resume request. In the same session and `cwd`, replay `cursor.tool` with `cursor.arguments`. Otherwise resume at the first unread line. Top-level `dedup:true` skips fully read ranges at the same `rev` unless any `expected_rev` is set. Omit it for missing text. Diff one plain path with `since_rev` alone.
-- `apply_edits` supports atomic multi-file changes, renames, deletes, version checks and strict syntax. Use the file's `rev`. Omit line numbers for unique targets. Scope repeats by `symbol`. Check `[effects: ...]` before retrying. Ordinary edits within one file can use the host editor.
-- `rename_symbol` previews semantic renames before applying them.
-- `code_actions` previews semantic fixes before applying them.
-- `checkpoint` marks a baseline for attribution or coordinated undo. Preview rollback first.
-- `changes` accepts a known baseline label as `target`. Treat `unavailable` as missing evidence.
+- `read_slices` once per `cwd` for gaps. Group `symbols` per file, one slice per range or `line` + small `radius`. Keep checks. Replay resume requests or `cursor.tool` + `cursor.arguments` in-session. Top-level `dedup:true` skips fully seen ranges per `rev` unless given `expected_rev`. Diff one path via `since_rev` alone.
+- `apply_edits` edits, renames and deletes atomically with optional strict syntax. Set `expected_rev` from `rev`. Omit lines for unique targets. Scope repeats by `symbol`. Check `[effects: ...]` before retrying. Host editor optional for simple single-file edits.
+- `rename_symbol` previews semantic renames.
+- `code_actions` previews semantic fixes.
+- `checkpoint` marks a baseline for attribution or undo. Preview rollback first.
+- `changes` takes a baseline label as `target`. `unavailable` means missing evidence.
 - `verify_delta` compares recorded checks for the same workspace and session.
 - `apply_edits` + `exec` allow authorized inline `verify` checks. Prefer deterministic checks under 15 seconds.
 - `exec` runs a command or simple sequence. For `HOST_APPROVAL_REQUIRED` request confirmation via host `run_command`. Keep services and remote or destructive operations on host tools.

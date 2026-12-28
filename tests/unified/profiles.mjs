@@ -13,14 +13,21 @@ import {
 } from './support.mjs'
 
 test('host profile aligns advertised and actual code and compact shell budgets', options, async t => {
-  for (const [name, limit, eager] of [['codex-mcp-client', 16384, 3], ['Antigravity', 10200, 0], ['other', 9800, 5]]) {
+  for (const [name, limit, eager] of [
+    ['codex-mcp-client', 16384, ['batch_search', 'apply_edits', 'read_slices', 'exec']],
+    ['Antigravity', 10200, []],
+    ['other', 9800, ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'exec']],
+  ]) {
     const { client, dir } = await connect(t, [], tmpdir(), {
       AGYRS_MAX_INLINE_BYTES: null, AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: null,
       AGYRS_SHELL_STRUCTURED_CONTENT: '0', AGYRS_SHELL_COMPACT_DEFAULT: '1',
     }, name)
     const { tools } = await client.listTools()
     assert.equal(tools.find(tool => tool.name === 'read_slices').inputSchema.properties.max_chars.maximum, limit)
-    assert.equal(tools.filter(tool => tool._meta?.['anthropic/alwaysLoad']).length, eager)
+    assert.deepEqual(
+      tools.filter(tool => tool._meta?.['anthropic/alwaysLoad']).map(tool => tool.name),
+      eager,
+    )
     if (name === 'Antigravity') {
       assert.equal(tools.length, 15)
       for (const tool of tools) {
@@ -51,6 +58,43 @@ test('host profile aligns advertised and actual code and compact shell budgets',
     assert.equal(approval.error_code, 'HOST_APPROVAL_REQUIRED')
     const expected = { 'codex-mcp-client': 'exec_command', Antigravity: 'run_command', other: 'host approval flow' }
     assert.ok(approval.hint.includes(expected[name]), approval.hint)
+  }
+})
+
+test('MCP limits a bare source page only when the file already needs pagination', options, async t => {
+  for (const host of ['codex', 'Antigravity']) {
+    const { client, dir } = await connect(t, [], tmpdir(), {
+      AGYRS_MAX_INLINE_BYTES: null, AGYRS_OUTPUT_PROFILE: host === 'codex' ? 'adaptive' : null,
+    }, host)
+    const path = 'source.rs'
+    const lines = Array.from({ length: 1000 }, (_, i) => '// row ' + (i + 1) + ' ' + 'x'.repeat(40))
+    const read = async (slice, args = {}) => {
+      const result = await call(client, 'read_slices', { cwd: dir, slices: [slice], ...args })
+      assert.equal(result.isError, undefined, toolText(result))
+      return { body: toolText(result), ...result.structuredContent }
+    }
+    writeFileSync(join(dir, path), lines.slice(0, 120).join('\n'))
+    const small = await read({ path })
+    assert.equal(small.complete, true)
+    assert.match(small.body, /120:\/\/ row 120 /)
+    writeFileSync(join(dir, path), lines.join('\n'))
+    const first = await read({ path })
+    assert.equal(first.complete, false)
+    assert.ok(Buffer.byteLength(first.body) <= 4096)
+    if (host === 'codex') assert.ok(Buffer.byteLength(first.body) <= 2560)
+    const shown = first.body.match(/^\d+:\/\/ row /gm).length
+    const next = first.cursor.arguments.slices[0]
+    assert.equal(next.start_line, shown + 1)
+    assert.equal(next.end_line, lines.length)
+    assert.match(next.expected_rev, /^[\da-f]{12}$/)
+    const replay = await call(client, 'read_slices', first.cursor.arguments)
+    assert.equal(replay.isError, undefined, toolText(replay))
+    assert.ok(toolText(replay).includes(next.start_line + ':' + lines[shown]))
+    assert.ok(Buffer.byteLength(toolText(replay)) > 4096)
+    assert.match((await read({ path, start_line: 1, end_line: 120 })).body, /120:\/\/ row 120 /)
+    assert.ok(Buffer.byteLength((await read({ path }, { max_chars: 8000 })).body) > 4096)
+    const preview = await read({ path }, { preview_lines: 20 })
+    assert.equal(preview.cursor.arguments.slices[0].start_line, 21)
   }
 })
 
@@ -120,6 +164,28 @@ test('both hosts can replay discovery and recovery examples against real files',
     writeFileSync(join(dir, 'src/lib.ts'), "export { value } from './config'\n")
     writeFileSync(join(dir, 'src/config.ts'), 'export const value = 42\n')
     const { tools } = await client.listTools()
+    const descriptionOf = name => tools.find(tool => tool.name === name).description
+    const searchProps = tools.find(tool => tool.name === 'batch_search').inputSchema.properties
+    assert.equal(searchProps.queries.items.properties.context_lines.default, 0)
+    assert.equal(searchProps.context_lines, undefined)
+    assert.match(descriptionOf('batch_search'), /production-only call chains.*queries\[\]\.exclude_tests:true.*queries\[\]\.enclosing:true/)
+    assert.match(searchProps.queries.items.properties.exclude_tests.description, /Omit for renames or all references/)
+    assert.match(descriptionOf('batch_search'), /topic glob.*literal text.*old and new names.*\[scope L/)
+    assert.match(descriptionOf('batch_search'), /queries\[\]\.enclosing:true.*[Oo]mit definition_body/)
+    if (host === 'codex') {
+      assert.match(client.instructions, /topic globs and literal text together/)
+      assert.match(descriptionOf('batch_search'), /topic globs.*queries\[\]\.path.*production-only call chains/)
+    } else {
+      assert.doesNotMatch(descriptionOf('batch_search'), /topic globs.*production-only call chains/)
+    }
+    assert.match(descriptionOf('batch_search'), /broad text\/regex.*repo or directory.*queries\[\]\.context_lines:0.*missing symbols\/ranges/)
+    assert.match(descriptionOf('batch_search'), /Batch independent queries.*change terms or scope.*definition_body:true/)
+    assert.match(descriptionOf('batch_search'), /queries\[\]\.definition_body:true.*queries\[\]\.enclosing_role:"def"/)
+    assert.match(descriptionOf('batch_search'), /queries\[\]\.definition_body:true.*\[def\].*\[ref in /)
+    assert.match(descriptionOf('read_slices'), /Batch symbols\/ranges.*Fill gaps only/)
+    assert.match(descriptionOf('read_slices'), /[Oo]ne call across files/)
+    if (host === 'codex') assert.match(client.instructions, /one read_slices.*symbols per file.*slice per range/)
+    assert.match(descriptionOf('quick_outline'), /Skip if source suffices.*one turn/)
     for (const [name, expected] of [
       ['batch_search', /src\/config\.ts/],
       ['quick_outline', /src\/main\.ts/],
@@ -165,6 +231,7 @@ test('search and outline omit unavailable analyze routes on both hosts', options
     const { client } = await connect(t, ['--tools', 'batch_search,quick_outline'], tmpdir(), {}, host)
     const { tools } = await client.listTools()
     assert.doesNotMatch(client.instructions ?? '', /analyze|symbol_refs|task_context|pack_context/)
+    assert.doesNotMatch(client.instructions ?? '', /read_slices/)
     assert.deepEqual(tools.map(tool => tool.name).sort(), ['batch_search', 'quick_outline'])
     assert.match(tools.find(tool => tool.name === 'batch_search').description, /check aliases/)
     for (const tool of tools) {
@@ -398,6 +465,142 @@ test('explicit host, budget, eager and code permissions take precedence over cli
   assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
 })
 
+test('both hosts return short definitions and fill the remaining gaps in one mixed read', options, async t => {
+  for (const host of ['codex', 'Antigravity']) {
+    const { client, dir } = await connect(t, ['--read-only'], tmpdir(), {}, host)
+    writeFileSync(join(dir, 'values.rs'), [
+      'fn scale(x: u8) -> u8 {', '    x * 3', '}',
+      'fn offset() -> u8 {', '    7', '}',
+      'fn lower() -> u8 { 1 }', 'fn upper() -> u8 { 99 }',
+    ].join('\n'))
+    writeFileSync(join(dir, 'entry.rs'), [
+      'const MIN: u8 = 2;', 'fn caller() -> u8 {', '    scale(offset())', '}', 'const MAX: u8 = 40;',
+    ].join('\n'))
+    mkdirSync(join(dir, 'tests'))
+    writeFileSync(join(dir, 'tests/check.rs'), 'fn sample() -> u8 {\n    scale(1)\n}\n')
+    const search = await call(client, 'batch_search', { cwd: dir, queries: [
+      { type: 'text', pattern: 'scale', definition_body: true },
+      { type: 'regex', pattern: 'offset', enclosing_role: 'def' },
+    ] })
+    assert.equal(search.isError, undefined, toolText(search))
+    const [scale, offset] = toolText(search).split(/^## Query /m).slice(1)
+    const rev = scale.match(/\[def fn scale [^\]]+\] \[rev:([a-f0-9]{12})\]\nfn scale[^\n]*\n    x \* 3\n}/)?.[1]
+    assert.ok(rev, scale)
+    assert.match(scale, /\[ref in fn caller /)
+    assert.match(scale, /\[ref in fn sample /)
+    const production = await call(client, 'batch_search', { cwd: dir, queries: [
+      { type: 'text', pattern: 'scale', exclude_tests: true, enclosing: true },
+    ] })
+    assert.equal(production.isError, undefined, toolText(production))
+    assert.match(toolText(production), /\[ref in fn caller /)
+    assert.doesNotMatch(toolText(production), /sample|check\.rs/)
+    assert.match(offset, /\[def fn offset [^\]]+\].*\nfn offset[^\n]*\n    7\n}/)
+    assert.doesNotMatch(offset, /\[ref in /)
+    const gaps = await call(client, 'read_slices', { cwd: dir, slices: [
+      { path: 'values.rs', symbols: ['lower', 'upper'], expected_rev: rev },
+      { path: 'entry.rs', start_line: 1, end_line: 1 },
+      { path: 'entry.rs', start_line: 5, end_line: 5 },
+    ] })
+    const body = toolText(gaps)
+    assert.equal(gaps.isError, undefined, body)
+    assert.match(body, /fn lower\(\) -> u8 \{ 1 }/)
+    assert.match(body, /fn upper\(\) -> u8 \{ 99 }/)
+    assert.match(body, /const MIN: u8 = 2;/)
+    assert.match(body, /const MAX: u8 = 40;/)
+    assert.doesNotMatch(body, /fn scale|fn offset|fn caller/)
+  }
+})
+
+test('both hosts identify same-named Rust methods without dropping references', options, async t => {
+  for (const host of ['codex', 'Antigravity']) {
+    const { client, dir } = await connect(t, ['--read-only'], tmpdir(), {}, host)
+    writeFileSync(join(dir, 'queue.rs'), [
+      'impl Queue {', '    fn push(&self) {}', '}',
+      'impl Stack {', '    fn push(&self) {}', '}',
+      'fn forward(dst: &Queue) {', '    dst.push();', '}',
+    ].join('\n'))
+    const result = await call(client, 'batch_search', { cwd: dir, queries: [
+      { type: 'regex', pattern: 'push(_one)?', enclosing: true },
+      { type: 'text', pattern: 'fn forward', enclosing: true },
+    ] })
+    const body = toolText(result)
+    assert.equal(result.isError, undefined, body)
+    assert.match(body, /\(2 def, 1 ref\)/)
+    const scopedRev = body.match(/queue\.rs \[rev:([a-f0-9]{12})\]/)?.[1]
+    assert.ok(scopedRev, body)
+    assert.ok(body.includes(`[rev:${scopedRev}]\nfn forward`), body)
+    assert.match(body, /\[scope L1\] impl Queue \{/)
+    assert.match(body, /\[scope L4\] impl Stack \{/)
+    assert.match(body, /\[ref in fn forward [^\]]+\] +dst\.push\(\);\n +\[scope L7\] fn forward\(dst: &Queue\) \{/)
+    assert.match(body, /\[rev:[a-f0-9]{12}\]\nfn forward\(dst: &Queue\) \{\n    dst\.push\(\);\n}/)
+  }
+})
+
+test('both hosts show a shared Rust parameter list once and keep call sites intact', options, async t => {
+  for (const host of ['codex', 'Antigravity']) {
+    const { client, dir } = await connect(t, ['--read-only'], tmpdir(), {}, host)
+    const path = 'worker.rs'
+    writeFileSync(join(dir, path), [
+      'impl Worker {',
+      '    fn start(&self) {', '        self.set(true);', '    }',
+      '    fn stop(&self) {', '        self.set(false);', '    }',
+      '    fn set(&self, active: bool) {', '        send(active);', '    }', '}',
+    ].join('\r\n'))
+    const queries = ['start', 'stop'].map(pattern => ({
+      type: 'text', pattern, path, definition_body: true, exclude_tests: true,
+    }))
+    const result = await call(client, 'batch_search', { cwd: dir, queries })
+    const body = toolText(result)
+    assert.equal(result.isError, undefined, body)
+    assert.equal(body.match(/worker\.rs/g)?.length, 2)
+    assert.equal(body.match(/\[same impl L8\] fn set\(&self, active: bool\)/g)?.length, 1, body)
+    assert.match(body, /self\.set\(true\);/)
+    assert.match(body, /self\.set\(false\);/)
+    assert.doesNotMatch(body, /send\(active\)/)
+    const wrong = await call(client, 'batch_search', { cwd: dir, queries, exclude_tests: true })
+    assert.equal(wrong.isError, true)
+    assert.match(toolText(wrong), /queries\[\]\.exclude_tests/)
+  }
+})
+
+test('contextual hits supply file revisions for strict edits on both hosts', options, async t => {
+  for (const host of ['codex', 'Antigravity']) {
+    const { client, dir } = await connect(t, [], tmpdir(), {}, host)
+    const path = 'feature.rs'
+    const source = '\uFEFF// 示例\r\nfn before() {}\r\n'
+    writeFileSync(join(dir, path), source)
+    const broad = await call(client, 'batch_search', { cwd: dir, queries: [
+      { type: 'text', pattern: 'before', context_lines: 0 },
+    ] })
+    assert.match(text(broad), /feature\.rs[\s\S]*fn before/)
+    assert.doesNotMatch(text(broad), /示例/)
+    const implicit = await call(client, 'batch_search', { cwd: dir, queries: [
+      { type: 'text', pattern: 'before' },
+    ] })
+    assert.equal(text(implicit), text(broad))
+    const gap = await call(client, 'read_slices', { cwd: dir, slices: [
+      { path, start_line: 1, end_line: 1 },
+    ] })
+    assert.match(text(gap), /示例/)
+    assert.doesNotMatch(text(gap), /fn before/)
+    const search = await call(client, 'batch_search', { cwd: dir, queries: [
+      { type: 'glob', pattern: '**/*feature*' },
+      { type: 'text', pattern: 'before', enclosing: true, context_lines: 1 },
+    ] })
+    const rev = text(search).match(/feature\.rs \[rev:([a-f0-9]{12})\]/)?.[1]
+    assert.ok(rev, text(search))
+    const edit = target => call(client, 'apply_edits', {
+      cwd: dir, strict_rev: true, edits: [{ path, expected_rev: rev, target, replacement: 'after' }],
+    })
+    const applied = await edit('before')
+    assert.equal(applied.isError, undefined, text(applied))
+    const stale = await edit('示例')
+    assert.equal(stale.isError, true, text(stale))
+    assert.match(text(stale), /rev/i)
+    assert.equal(readFileSync(join(dir, path), 'utf8'), source.replace('before', 'after'))
+  }
+})
+
 test('search and analysis distinguish lexical, static and partial results', options, async t => {
   const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_LSP_DISABLE: '1' })
   writeFileSync(join(dir, 'input.rs'), 'pub fn original() {}\noriginal();\n')
@@ -520,8 +723,9 @@ test('prefix budget counts rendered headers and instructions but excludes on-dem
     assert.ok(mcp.allBytes > mcp.eagerBytes && mcp.eagerBytes > 0)
     assert.equal(mcp.hostMeasuredBytes, null)
     assert.equal(turn0Summary.budgetedSchemaBytes, mcp.eagerBytes)
-    const expected = name === 'codex' ? ['batch_search', 'exec', 'read_slices']
-      : ['apply_edits', 'batch_search', 'quick_outline', 'read_slices', ...(name === 'antigravity' ? ['exec'] : [])]
+    const expected = ['apply_edits', 'batch_search', 'read_slices']
+    if (name !== 'codex') expected.push('quick_outline')
+    if (name !== 'antigravity-code') expected.push('exec')
     assert.deepEqual(mcp.eagerTools.sort(), expected.sort())
     assert.ok(mcp.deterministic && sessionStart.deterministic && mcp.instructionsBytes > 0)
     const headers = Object.values(skills.files).reduce((sum, file) => sum + file.frontmatterBytes, 0)
@@ -605,6 +809,8 @@ test('host profile scopes skill guides across CLI export, prompts and resources'
     const { skills } = JSON.parse(exported.stdout)
     const codeGuide = skills['agyrs-code-intel'].text
     assert.match(codeGuide, /pack_context.*Reuse .*full.*gaps/)
+    assert.match(codeGuide, /queries\[\]\.definition_body:true/)
+    assert.match(codeGuide, /one call per `cwd`.*`symbols` per file.*slice per range/)
     if (hostEnv === 'antigravity') {
       assert.doesNotMatch(codeGuide, /symbol_refs/)
       assert.match(codeGuide, /search for the symbol and its aliases/)

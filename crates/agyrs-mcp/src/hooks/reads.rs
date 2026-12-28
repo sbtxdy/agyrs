@@ -151,6 +151,31 @@ fn record(
     let _ = write_json_atomic(&file, &entries);
 }
 
+// The reader expands a soft page to the host limit if that finishes the file.
+// Only shrink an unbounded MCP source read. Explicit selectors, replay cursors,
+// requested budgets and the CLI retain their normal page size.
+fn first_source_page(args: &Value, call: &ToolCallOverrides) -> Option<usize> {
+    const FIRST_PAGE_BYTES: usize = 4 * 1024;
+    // Expanded reads can still return an entire file at the hard limit.
+    // Keep the initial sample smaller only when a continuation is inevitable.
+    const EXPANDED_FIRST_PAGE_BYTES: usize = 2_560;
+    if call.mcp_response
+        && let Some(request) = args.as_object()
+        && request
+            .keys()
+            .all(|key| matches!(key.as_str(), "cwd" | "slices" | "encoding" | "session_id"))
+        && let Some([slice]) = args["slices"].as_array().map(Vec::as_slice)
+        && slice.as_object().is_some_and(|fields| fields.len() == 1)
+        && let Some(path) = slice["path"].as_str()
+        && agyrs_core::lang::is_code_file_for_callers(Path::new(path))
+    {
+        return Some(call.read_soft_bytes.map_or(FIRST_PAGE_BYTES, |limit| {
+            limit.min(EXPANDED_FIRST_PAGE_BYTES)
+        }));
+    }
+    call.read_soft_bytes
+}
+
 pub(crate) async fn read_slices(
     mut args: Value,
     cwd: &Path,
@@ -173,14 +198,10 @@ pub(crate) async fn read_slices(
         .to_owned();
     // The outline reader records coverage from its final inline-budgeted page.
     // Keep that ledger scoped to the same resolved session used for this hook read.
-    let (output, observed) = agyrs_outline::run_read_slices_with_budget(
-        args,
-        &root,
-        cfg,
-        session.clone(),
-        call.read_soft_bytes,
-    )
-    .await;
+    let soft_bytes = first_source_page(&args, &call);
+    let (output, observed) =
+        agyrs_outline::run_read_slices_with_budget(args, &root, cfg, session.clone(), soft_bytes)
+            .await;
     if session.is_empty() || session == "default" || observed.is_empty() {
         return output;
     }

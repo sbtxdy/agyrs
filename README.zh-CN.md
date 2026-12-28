@@ -125,7 +125,7 @@ agyrs apply --path crates/agyrs-core/src/workspace/mod.rs --target "already-warm
 
 通过 MCP 实际修改时，请保持同一会话。支持 `cwd` 的工具都传入工作区绝对路径。
 
-1. 用 `checkpoint` 标记修改前的状态。用 `read_slices` 读取目标文件，把文件的 `rev` 填入 `expected_rev`。`view_rev` 只用于比较报告。
+1. 用 `checkpoint` 标记修改前的状态。把完整搜索正文或 `read_slices` 返回的源码 `rev` 填入 `expected_rev`。`view_rev` 只用于比较报告。
 2. 用 `apply_edits` 预览，设置 `dry_run:true`、`show_diff:true` 和 `strict_rev:true`。对支持语法检查的代码，加 `syntax_check:"strict"` 拦截新语法错误。
 3. 确认差异后，带上 `plan_id` 和原修改内容、原选项，去掉 `dry_run` 后应用。若源码已变，重新读取并预览。
 4. 分别查看 `write`、`verify` 和 `rollback`。附带的验证在写入后运行。如需在同步验证失败时回滚，请提前设置 `rollback_on_verify_fail:true`。
@@ -139,10 +139,15 @@ agyrs apply --path crates/agyrs-core/src/workspace/mod.rs --target "already-warm
 agyrs verify --record --session-id dev -- cargo test -p agyrs-core invalidate_paths
 ```
 
-第二次运行后，用 `agyrs verify-delta --session-id dev --json` 比较结果。看 `verify` 判断命令是否成功，看 `tests` 确认是否执行了测试。
-`complete` 表示比对证据是否完整。`tests:"zero"` 表示没有运行任何测试。
+第二次运行后，用 `agyrs verify-delta --session-id dev --json` 比较结果。看 `verify` 判断命令是否成功，看 `tests` 确认是否执行了测试。`complete` 表示比对证据是否完整。`tests:"zero"` 表示没有运行任何测试。
 
 ## 工具一览
+
+Codex 和 Antigravity 默认将 `batch_search`、`apply_edits`、`read_slices` 和 `exec` 标为常驻。Antigravity 还常驻 `quick_outline`。其余已启用的工具按需加载。
+
+- 在一次 `batch_search` 中按函数名批量查找，给 `text` 或 `regex` 查询设置 `queries[].definition_body:true` 可优先获取正文和源码版本。零上下文下，`enclosing_role:"def"` 命中 1–4 个定义，或 `enclosing:true` 按单个标识符或 `fn 名称` 查到唯一定义时，会尝试自动返回 2–16 行、最多 512 个 UTF-8 字节的完整正文。自动展开要求结果完整、版本一致、预算足够，可用 `definition_body:false` 关闭。预算允许时，简单的 Rust 方法若直接转调 `self` 上的另一方法，还可附带同一 `impl` 中唯一候选的签名，每批只显示一次。 查找少量同名 Rust 方法及其引用时，`enclosing:true` 还可用 `[scope L…]` 显示附近的 `impl` 或接收者声明原文，并附文件版本，供核对归属，不推断类型。
+- 显式请求的正文放不下时，搜索按编码合并精确行段，给出 `read_slices` 请求。同一工作区和编码的已知缺口一次补齐。同文件多个符号放进 `symbols`，独立行段各占一项，展开后每次最多 30 项。保留必要的写后核验。
+- 只给出一个源码路径且需要分页时，MCP 首屏默认以 4 KiB 为目标，启用扩展读取时（如 Codex 自适应模式）为 2,560 字节。能一次返回的文件仍完整显示。未知位置可用顶层 `preview_lines: 80` 预览。多项搜索超出预算时，`[spill Q2 L60-74]` 指向暂存文件中第 2 项结果所在的第 60–74 行。
 
 不熟悉项目时，可先调用 `analyze` 并传入 `{"action":"task_context","query":"修复缓存失效"}`。省略 `query` 可查看模块地图。
 

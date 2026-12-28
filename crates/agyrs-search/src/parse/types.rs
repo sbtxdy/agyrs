@@ -211,6 +211,7 @@ pub struct SearchQuery {
     pub enclosing: bool,
     pub enclosing_role: EnclosingRole,
     pub definition_body: bool,
+    pub definition_body_explicit: bool,
     pub exclude_tests: bool,
     pub exclude_comments: bool,
     pub exclude_strings: bool,
@@ -246,6 +247,7 @@ impl SearchQuery {
             enclosing: false,
             enclosing_role: EnclosingRole::All,
             definition_body: false,
+            definition_body_explicit: false,
             exclude_tests: false,
             exclude_comments: false,
             exclude_strings: false,
@@ -264,6 +266,26 @@ impl SearchQuery {
 
     pub fn has_ast_filters(&self) -> bool {
         self.exclude_comments || self.exclude_strings || self.enclosing_role != EnclosingRole::All
+    }
+
+    /// Reuse existing AST hits only, without changing lexical scans or ranking.
+    pub fn wants_short_definitions(&self, defs: usize) -> bool {
+        !self.definition_body_explicit
+            && self.context_lines == 0
+            && self.output_mode == OutputMode::Content
+            && self.enclosing
+            && match self.enclosing_role {
+                EnclosingRole::Def => (1..=4).contains(&defs),
+                EnclosingRole::All => {
+                    let name = self.pattern.strip_prefix("fn ").unwrap_or(&self.pattern);
+                    defs == 1
+                        && name.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'))
+                        && name
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+                }
+                EnclosingRole::Ref => false,
+            }
     }
 
     pub fn has_explicit_max_results(&self) -> bool {
@@ -343,6 +365,12 @@ impl QueryBudget {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MethodSignature {
+    pub line: usize,
+    pub text: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum EnclosingTag {
     Def {
@@ -350,6 +378,7 @@ pub enum EnclosingTag {
         name: String,
         start_line: usize,
         end_line: usize,
+        signature: Option<Box<MethodSignature>>,
     },
     RefIn {
         kind: String,
@@ -379,6 +408,7 @@ impl EnclosingTag {
                 name,
                 start_line,
                 end_line,
+                ..
             } => format_tagged("def", kind, name, *start_line, *end_line),
             Self::RefIn {
                 kind,
@@ -400,9 +430,31 @@ impl EnclosingTag {
 }
 
 #[derive(Debug, Clone)]
-pub struct DefinitionPreview {
-    pub locator: String,
-    pub body: Option<String>,
+pub enum DefinitionPreview {
+    /// Optional enrichment. Never displace hits, cursor metadata or requested bodies.
+    Short(String),
+    /// A nearby declaration, not a resolved call or an additional search hit.
+    Scope { line: usize, text: String },
+    Requested {
+        body: Option<String>,
+        read: DefinitionRead,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct DefinitionRead {
+    pub encoding: RequestedEncoding,
+    pub slices: Vec<serde_json::Value>,
+}
+
+impl std::fmt::Display for DefinitionRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut args = serde_json::json!({"slices": self.slices});
+        if self.encoding != RequestedEncoding::Auto {
+            args["encoding"] = encoding_cache_key(self.encoding).into();
+        }
+        write!(f, "read_slices {args}")
+    }
 }
 
 #[derive(Debug, Clone)]

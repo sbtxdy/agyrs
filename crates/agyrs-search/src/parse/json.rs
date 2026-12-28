@@ -379,6 +379,7 @@ fn parse_query(raw: &Map<String, Value>) -> Result<SearchQuery, QueryError> {
         enclosing: parse_opt_bool(raw, "enclosing", false)?,
         enclosing_role,
         definition_body: parse_opt_bool(raw, "definition_body", false)?,
+        definition_body_explicit: matches!(raw.get("definition_body"), Some(Value::Bool(_))),
         exclude_tests: parse_opt_bool(raw, "exclude_tests", false)?,
         exclude_comments: parse_opt_bool(raw, "exclude_comments", false)?,
         exclude_strings: parse_opt_bool(raw, "exclude_strings", false)?,

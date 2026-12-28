@@ -2,8 +2,8 @@
 
 use super::{AstCaches, LineNoise};
 use crate::parse::types::{
-    EnclosingTag, OutputMode, SearchLine, SearchQuery, SearchQueryType, TextCost, TextSearchResult,
-    measure_cost,
+    DefinitionPreview, DefinitionRead, EnclosingTag, OutputMode, SearchLine, SearchQuery,
+    SearchQueryType, TextCost, TextSearchResult, measure_cost,
 };
 use crate::pattern::SpanRegex;
 use crate::render::format::{format_annotated_line, line_prefix, symbol_label};
@@ -348,6 +348,7 @@ pub(super) fn classify_matched_line<'a>(
             name: annotation_name(&def_sym.name),
             start_line: def_sym.start_line,
             end_line: def_sym.end_line,
+            signature: None,
         });
         return Some(def_sym);
     }
@@ -438,8 +439,11 @@ pub fn annotate_enclosing_matches(
         .reduce(|| (0, 0), |(d1, r1), (d2, r2)| (d1 + d2, r1 + r2))
 }
 
+const SHORT_DEFINITION_LINES: usize = 16;
+const SHORT_DEFINITION_BYTES: usize = 512;
+
 /// Definition bodies and edit revisions use the exact decoded snapshot seeded by
-/// the scan. Take one forward pass per file, even with many matches in that file.
+/// the scan. Collect bodies in one forward pass per file.
 pub(crate) fn attach_definition_previews(
     query: &SearchQuery,
     result: &mut TextSearchResult,
@@ -462,14 +466,27 @@ pub(crate) fn attach_definition_previews(
                 else {
                     return None;
                 };
+                // One-line declarations are already visible. Never turn a
+                // routine label lookup into a request for a long body.
+                if !query.definition_body
+                    && (end_line <= start_line || end_line - start_line >= SHORT_DEFINITION_LINES)
+                {
+                    return None;
+                }
                 Some((*start_line, *end_line, line))
             })
             .collect();
         if defs.is_empty() {
             continue;
         }
-        defs.sort_by_key(|(start, end, line)| (*start, *end, line.line_number));
         let entry = caches.entry(&file.abs_path, query.encoding);
+        if !query.definition_body {
+            entry.mark_forwarders(
+                &file.abs_path,
+                defs.iter_mut().map(|(_, _, line)| &mut **line),
+            );
+        }
+        defs.sort_by_key(|(start, end, line)| (*start, *end, line.line_number));
         let source = entry
             .source
             .get()
@@ -478,6 +495,9 @@ pub(crate) fn attach_definition_previews(
             .filter(|s| used.fits(budget.chars, budget.bytes) && !s.contains('\u{fffd}'))
             .map(agyrs_core::encoding::normalize_crlf_cow);
         let rev = source.as_deref().map(agyrs_core::rev::content_rev);
+        if !query.definition_body && rev.as_ref() != Some(&file.source_rev) {
+            continue;
+        }
         let mut lines = source.as_deref().unwrap_or_default().split('\n');
         let mut position = 1;
         // External subtrees display their paths relative to [Base: ...].
@@ -493,12 +513,6 @@ pub(crate) fn attach_definition_previews(
                 continue;
             }
             prev_def_span = Some((start, end));
-            let locator = format!(
-                "read_slices {}",
-                serde_json::json!({
-                    "slices":[{"path":path, "start_line":start, "end_line":end}]
-                })
-            );
             let mut body = None;
             if let Some(rev) = &rev
                 && end >= start
@@ -511,6 +525,11 @@ pub(crate) fn attach_definition_previews(
                 }
                 let mut chunk = format!("[rev:{rev}]");
                 let mut cost = used + TextCost::line(&line_prefix(line)) + measure_cost(&chunk);
+                let byte_limit = if query.definition_body {
+                    budget.bytes
+                } else {
+                    budget.bytes.min(cost.bytes + SHORT_DEFINITION_BYTES + 1)
+                };
                 let mut rows = lines.clone();
                 let mut complete = true;
                 for _ in start..=end {
@@ -518,7 +537,7 @@ pub(crate) fn attach_definition_previews(
                         complete = false;
                         break;
                     };
-                    if cost.bytes + row.len() + 1 > budget.bytes {
+                    if cost.bytes + row.len() + 1 > byte_limit {
                         complete = false;
                         break;
                     }
@@ -535,11 +554,18 @@ pub(crate) fn attach_definition_previews(
                     body = Some(chunk);
                 }
             }
+            if !query.definition_body {
+                line.definition = body.map(|text| Box::new(DefinitionPreview::Short(text)));
+                continue;
+            }
             let fallback = body.is_none();
-            line.definition = Some(Box::new(crate::parse::types::DefinitionPreview {
-                locator,
-                body,
-            }));
+            let read = DefinitionRead {
+                encoding: query.encoding,
+                slices: vec![serde_json::json!({
+                    "path":path, "start_line":start, "end_line":end
+                })],
+            };
+            line.definition = Some(Box::new(DefinitionPreview::Requested { body, read }));
             if fallback {
                 used += TextCost::line(&format_annotated_line(line, query.max_line_chars));
             }

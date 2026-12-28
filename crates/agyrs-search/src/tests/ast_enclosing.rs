@@ -478,7 +478,10 @@ async fn definition_body_uses_matching_revision_and_excludes_test_files_on_all_r
         {"type":"text","pattern":"short","definition_body":true,"exclude_tests":true},
         {"type":"regex","pattern":"long","path":"src/module.rs","definition_body":true},
         {"type":"text","pattern":"short","exclude_tests":false},
-        {"type":"glob","pattern":"*.rs","exclude_tests":true}
+        {"type":"glob","pattern":"*.rs","exclude_tests":true},
+        {"type":"text","pattern":"short","enclosing":true,"context_lines":1,"exclude_tests":true},
+        {"type":"regex","pattern":"short","enclosing":true,"context_lines":1,"max_results":200},
+        {"type":"text","pattern":"short","enclosing":true}
     ]);
     let analyzer: Arc<dyn AstAnalyzer> = Arc::new(MockAstAnalyzer::new());
     let cold = run_batch_search(
@@ -514,6 +517,17 @@ async fn definition_body_uses_matching_revision_and_excludes_test_files_on_all_r
     assert!(!sections[1].contains("read_slices {"));
     assert!(sections[2].contains("integration.rs") && !sections[2].contains("[rev:"));
     assert!(!sections[3].contains("integration.rs") && sections[3].contains("module.rs"));
+    // The file revision already used by paging is valid for contextual hits.
+    assert!(
+        sections[4].contains(&format!("module.rs [rev:{rev}]")),
+        "{}",
+        sections[4]
+    );
+    assert!(
+        !sections[5].contains("[rev:"),
+        "unpaged query must not invent a rev"
+    );
+    assert!(!sections[6].contains("[rev:"), "labels alone stay compact");
 }
 
 #[tokio::test]
@@ -1008,6 +1022,7 @@ async fn definition_body_dedups_same_definition_and_preserves_large_match_snippe
             name: name.to_string(),
             start_line: start,
             end_line: end,
+            signature: None,
         });
         line
     };

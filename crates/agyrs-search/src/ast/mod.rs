@@ -2,6 +2,8 @@
 
 pub mod ast_filter;
 pub mod enclosing;
+mod forwarder;
+pub(crate) mod method_scope;
 
 use crate::decode::{decode_bytes_for_search, read_after_stat};
 use crate::parse::types::{DIR_SEARCH_MAX_FILE_BYTES, SearchQuery};

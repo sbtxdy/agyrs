@@ -5,7 +5,7 @@ use super::diff_nav::format_omitted_diff_nav;
 use crate::parse::paging::{
     attach_text_cursor_if_fits, format_text_cursor, render_spilled_preview, text_cursor_overflows,
 };
-use crate::parse::types::{ExecutedQuerySection, measure_cost};
+use crate::parse::types::{DefinitionPreview, EnclosingTag, ExecutedQuerySection, measure_cost};
 use agyrs_core::budget::{
     compute_floored_water_fill_budgets, fit_sections, truncate_with_byte_notice,
     truncate_with_char_notice,
@@ -179,7 +179,7 @@ pub(crate) fn format_batch_search_output(
     max_chars: usize,
     inline_max_bytes: usize,
 ) -> (String, bool) {
-    let batch = render_batch(executed, max_chars, inline_max_bytes);
+    let batch = render_batch(executed, max_chars, inline_max_bytes, None);
     (batch.text, batch.all_failed)
 }
 
@@ -267,6 +267,7 @@ fn render_batch(
     executed: &[ExecutedQuerySection],
     max_chars: usize,
     inline_max_bytes: usize,
+    spill_ranges: Option<&mut Vec<(usize, usize)>>,
 ) -> RenderedBatch {
     let failed_count = executed.iter().filter(|e| e.is_error).count();
     let all_failed = !executed.is_empty() && failed_count == executed.len();
@@ -316,6 +317,17 @@ fn render_batch(
         + separator.len() * sections.len().saturating_sub(1);
     if body.len() < sections_len {
         clipped.fill(true);
+    } else if let Some(ranges) = spill_ranges
+        && sections.len() > 1
+    {
+        // Track the final sections, not header-like text in filenames or matches.
+        // The two newlines between sections leave one blank row off each range.
+        let mut start = 1;
+        for section in &sections {
+            let end = start + section.lines().count() - 1;
+            ranges.push((start, end));
+            start = end + 2 + usize::from(section.ends_with('\n'));
+        }
     }
     if reserve_tip
         && !body.contains(INLINE_OUTPUT_MODE_HINT)
@@ -337,30 +349,162 @@ fn render_batch(
     }
 }
 
+#[derive(Default)]
+struct Extras {
+    notes: bool,
+    short: bool,
+}
+
+// Keep typed ranges until every query has finished. Never parse locators from
+// matched source text. read_slices accepts at most 30 selectors and one encoding.
+fn group_definition_reads(sections: &mut [ExecutedQuerySection]) -> Extras {
+    const MAX_SLICES: usize = 30;
+    let mut batches = std::collections::HashMap::<_, (usize, &mut Vec<Value>)>::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut changed = vec![false; sections.len()];
+    let mut extras = Extras::default();
+    let mut signatures = std::collections::HashSet::new();
+    let mut scopes = std::collections::HashSet::new();
+    for (index, section) in sections.iter_mut().enumerate() {
+        let Some(data) = &mut section.content_result else {
+            continue;
+        };
+        for (path, line) in data.result.files.iter_mut().flat_map(|file| {
+            let path = &file.abs_path;
+            file.lines.iter_mut().map(move |line| (path, line))
+        }) {
+            let read = match line.definition.as_deref() {
+                Some(
+                    preview @ (DefinitionPreview::Short(_)
+                    | DefinitionPreview::Requested { body: Some(_), .. }),
+                ) => {
+                    extras.short |= matches!(preview, DefinitionPreview::Short(_));
+                    if let Some(EnclosingTag::Def { signature, .. }) = &mut line.annotation
+                        && let Some(sig) = signature.as_ref()
+                    {
+                        if signatures.len() < 4 && signatures.insert((path, sig.clone())) {
+                            extras.notes = true;
+                        } else {
+                            *signature = None;
+                            changed[index] = true;
+                        }
+                    }
+                    continue;
+                }
+                Some(DefinitionPreview::Scope { line: number, text }) => {
+                    if scopes.len() < 8 && scopes.insert((path, *number, text.clone())) {
+                        extras.notes = true;
+                    } else {
+                        line.definition = None;
+                        changed[index] = true;
+                    }
+                    continue;
+                }
+                Some(DefinitionPreview::Requested { body: None, read }) => read,
+                _ => continue,
+            };
+            let [slice] = read.slices.as_slice() else {
+                continue;
+            };
+            if seen.insert((read.encoding, slice.clone())) {
+                if let Some((owner, batch)) = batches.get_mut(&read.encoding)
+                    && batch.len() < MAX_SLICES
+                {
+                    batch.push(slice.clone());
+                    changed[*owner] = true;
+                } else {
+                    // Anchor the next batch at its first missing definition.
+                    if let Some(DefinitionPreview::Requested { read, .. }) =
+                        line.definition.as_deref_mut()
+                    {
+                        batches.insert(read.encoding, (index, &mut read.slices));
+                    }
+                    continue;
+                }
+            }
+            line.definition = None;
+            changed[index] = true;
+        }
+    }
+    for (section, dirty) in sections.iter_mut().zip(changed) {
+        if dirty {
+            super::format::refresh_definition_text(section);
+        }
+    }
+    extras
+}
+
+fn omit_optional_previews(sections: &mut [ExecutedQuerySection], extras: &mut Extras) {
+    for section in sections {
+        let Some(data) = &mut section.content_result else {
+            continue;
+        };
+        let mut changed = false;
+        for line in data.result.files.iter_mut().flat_map(|f| &mut f.lines) {
+            if extras.notes {
+                if let Some(EnclosingTag::Def { signature, .. }) = &mut line.annotation {
+                    changed |= signature.take().is_some();
+                }
+                if matches!(
+                    line.definition.as_deref(),
+                    Some(DefinitionPreview::Scope { .. })
+                ) {
+                    line.definition = None;
+                    changed = true;
+                }
+            } else if matches!(
+                line.definition.as_deref(),
+                Some(DefinitionPreview::Short(_))
+            ) {
+                line.definition = None;
+                changed = true;
+            }
+        }
+        if changed {
+            super::format::refresh_definition_text(section);
+        }
+    }
+    if extras.notes {
+        extras.notes = false;
+    } else {
+        extras.short = false;
+    }
+}
+
 pub(crate) fn finalize_batch_search_output(
-    final_executed: &[ExecutedQuerySection],
+    final_executed: &mut [ExecutedQuerySection],
     validated_cwd: &Path,
     max_chars: usize,
     inline_max_bytes: usize,
     config: &ToolRuntimeConfig,
 ) -> ToolOutput {
-    let mut inline = render_batch(final_executed, max_chars, inline_max_bytes);
-    if inline.all_failed {
-        return ToolOutput::err(inline.text);
-    }
-    let mut metadata = inline.metadata(final_executed);
-    let wire_overflow = config.spill_enabled
-        && agyrs_core::spill::exceeds_wire_budget(
-            &inline.text,
-            inline_max_bytes.saturating_sub(continuation::overhead(&metadata)),
-        );
-    let cursor_overflow = config.spill_enabled
-        && text_cursor_overflows(&inline.text, &metadata, max_chars, inline_max_bytes);
+    let mut extras = group_definition_reads(final_executed);
+    let (mut inline, mut metadata, wire_overflow, cursor_overflow) = loop {
+        let inline = render_batch(final_executed, max_chars, inline_max_bytes, None);
+        if inline.all_failed {
+            return ToolOutput::err(inline.text);
+        }
+        let metadata = inline.metadata(final_executed);
+        let optional = extras.notes || extras.short;
+        let wire = (optional || config.spill_enabled)
+            && agyrs_core::spill::exceeds_wire_budget(
+                &inline.text,
+                inline_max_bytes.saturating_sub(continuation::overhead(&metadata)),
+            );
+        let cursor = (optional || config.spill_enabled)
+            && text_cursor_overflows(&inline.text, &metadata, max_chars, inline_max_bytes);
+        if !optional || !(inline.clipped.contains(&true) || wire || cursor) {
+            break (inline, metadata, wire, cursor);
+        }
+        // Redo only formatting. Optional previews must never cost a page or a hit.
+        omit_optional_previews(final_executed, &mut extras);
+    };
     if config.spill_enabled && (inline.clipped.contains(&true) || wire_overflow || cursor_overflow)
     {
         let spill_chars = config.spill_max_chars.max(1);
         let spill_bytes = spill_chars.saturating_mul(4).max(inline_max_bytes);
-        let mut full = render_batch(final_executed, spill_chars, spill_bytes);
+        let mut ranges = Vec::new();
+        let mut full = render_batch(final_executed, spill_chars, spill_bytes, Some(&mut ranges));
         let next = full.metadata(final_executed);
         let body_bytes = full.text.len();
         let (extra, hint) = spill_continuations(&mut full.text, next, inline_max_bytes);
@@ -368,7 +512,8 @@ pub(crate) fn finalize_batch_search_output(
             && let Some(spilled) =
                 agyrs_core::spill::spill_large_output("batch_search", validated_cwd, &full.text)
         {
-            let full_body = &full.text[..body_bytes];
+            let full_body = &full.text[..body_bytes.min(spilled.bytes)];
+            ranges.truncate(ranges.partition_point(|&(_, end)| end <= spilled.lines));
             let limit = inline_max_bytes.saturating_sub(continuation::overhead(&extra));
             let mut output = spilled.paged_output(&full.text, limit, |limit| {
                 agyrs_core::spill::pack_spilled_output(
@@ -376,8 +521,9 @@ pub(crate) fn finalize_batch_search_output(
                     limit,
                     &spilled,
                     |chars, bytes| {
-                        render_spilled_preview_with_diff_nav(
+                        render_spilled_preview_with_nav(
                             full_body,
+                            &ranges,
                             hint.as_deref(),
                             chars,
                             bytes,
@@ -413,8 +559,29 @@ fn matched_prefix_lines(full_body: &str, preview: &str) -> usize {
         .count()
 }
 
-fn render_spilled_preview_with_diff_nav(
+fn query_navigation(ranges: &[(usize, usize)], shown: usize, budget: usize) -> String {
+    let mut nav = String::new();
+    for (i, &(start, end)) in ranges.iter().enumerate() {
+        // A visible query header without any of its results still needs a locator.
+        if start < shown || end <= shown || start > end {
+            continue;
+        }
+        let separator = if nav.is_empty() { "\n[spill " } else { ", " };
+        let entry = format!("{separator}Q{} L{start}-{end}", i + 1);
+        if nav.len() + entry.len() + 1 > budget {
+            break;
+        }
+        nav.push_str(&entry);
+    }
+    if !nav.is_empty() {
+        nav.push(']');
+    }
+    nav
+}
+
+fn render_spilled_preview_with_nav(
     full_body: &str,
+    ranges: &[(usize, usize)],
     hint: Option<&str>,
     chars: usize,
     bytes: usize,
@@ -422,12 +589,22 @@ fn render_spilled_preview_with_diff_nav(
     let base = render_spilled_preview(hint, chars, bytes, |c, b| {
         continuation::preview(full_body, c, b)
     });
-    if !full_body.contains("diff --git ") {
+    let has_diff = full_body.contains("diff --git ");
+    if !has_diff && ranges.is_empty() {
         return base;
     }
-    let nav_budget = (bytes / 4).min(512);
+    let navigation = |shown, budget| {
+        let mut nav = query_navigation(ranges, shown, budget);
+        if has_diff
+            && let Some(diff) = format_omitted_diff_nav(full_body, shown, budget - nav.len())
+        {
+            nav.push_str(&diff);
+        }
+        (!nav.is_empty()).then_some(nav)
+    };
+    let nav_budget = (bytes.min(chars) / 4).min(512);
     let initial_seen = matched_prefix_lines(full_body, &base);
-    let Some(initial_nav) = format_omitted_diff_nav(full_body, initial_seen, nav_budget) else {
+    let Some(initial_nav) = navigation(initial_seen, nav_budget) else {
         return base;
     };
     let combined_initial = match hint {
@@ -447,7 +624,7 @@ fn render_spilled_preview_with_diff_nav(
         .len()
         .saturating_sub(hint.map_or(0, str::len))
         .min(nav_budget);
-    let Some(refined_nav) = format_omitted_diff_nav(full_body, final_seen, refined_budget) else {
+    let Some(refined_nav) = navigation(final_seen, refined_budget) else {
         return base;
     };
     let combined_refined = match hint {
@@ -462,6 +639,17 @@ fn render_spilled_preview_with_diff_nav(
 #[cfg(test)]
 mod diff_nav_tests {
     use super::*;
+
+    #[test]
+    fn spill_keeps_a_locator_when_only_the_query_header_fits() {
+        let ranges = [(1, 5), (7, 10), (12, 12)];
+        assert_eq!(
+            query_navigation(&ranges, 7, 100),
+            "\n[spill Q2 L7-10, Q3 L12-12]"
+        );
+        assert_eq!(query_navigation(&ranges, 8, 100), "\n[spill Q3 L12-12]");
+        assert!(query_navigation(&ranges, 12, 100).is_empty());
+    }
     use crate::parse::types::ExecutedQuerySection;
     use agyrs_core::continuation::Coverage;
 
@@ -496,7 +684,7 @@ mod diff_nav_tests {
             spill_max_chars: 65_536,
             ..ToolRuntimeConfig::default()
         };
-        let out = finalize_batch_search_output(&[section], &cwd, 1_400, 1_800, &config);
+        let out = finalize_batch_search_output(&mut [section], &cwd, 1_400, 1_800, &config);
         assert!(!out.is_error);
         assert!(
             out.text.contains("[omitted diff ("),

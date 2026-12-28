@@ -850,7 +850,7 @@ async fn run_prepared_queries(
         return ToolOutput::err("Search cancelled.");
     }
 
-    let final_executed: Vec<ExecutedQuerySection> = executed
+    let mut final_executed: Vec<ExecutedQuerySection> = executed
         .into_iter()
         .enumerate()
         .map(|(idx, opt)| {
@@ -864,7 +864,7 @@ async fn run_prepared_queries(
         .collect();
 
     finalize_batch_search_output(
-        &final_executed,
+        &mut final_executed,
         &validated_cwd,
         max_chars,
         inline_max_bytes,
@@ -956,7 +956,17 @@ pub async fn run_batch_search_with_cancel(
         "",
     );
     if !unknown.is_empty() {
-        return ToolOutput::err(format_unknown_keys_error("batch_search", &unknown));
+        let mut message = format_unknown_keys_error("batch_search", &unknown);
+        // The same option may be top-level on another tool. Point to its
+        // batch placement without replaying the caller's paths or patterns.
+        for key in crate::QUERY_KEYS {
+            if args_obj.contains_key(*key) {
+                message.push_str(&format!(
+                    "\nUse queries[].{key} inside each applicable query."
+                ));
+            }
+        }
+        return ToolOutput::err(message);
     }
     if let Err(msg) = parse_strict_optional_usize(args_obj.get("max_chars"), "max_chars") {
         return ToolOutput::err(msg);
