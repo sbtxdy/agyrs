@@ -127,7 +127,7 @@ agyrs apply --path crates/agyrs-core/src/workspace/mod.rs --target "already-warm
 
 1. 用 `checkpoint` 标记修改前的状态。把完整搜索正文或 `read_slices` 返回的源码 `rev` 填入 `expected_rev`。`view_rev` 只用于比较报告。
 2. 用 `apply_edits` 预览，设置 `dry_run:true`、`show_diff:true` 和 `strict_rev:true`。对支持语法检查的代码，加 `syntax_check:"strict"` 拦截新语法错误。
-3. 确认差异后，带上 `plan_id` 和原修改内容、原选项，去掉 `dry_run` 后应用。若源码已变，重新读取并预览。
+3. 确认差异后，带上 `plan_id` 和原修改内容、原选项，去掉 `dry_run` 后应用。若源码已变，重新读取并预览。对可信的 Node 测试，可用 [preverify 和 candidate_id](docs/configuration.md#preverification) 在写入前对照两个副本。请从工作区根目录操作，暂不支持含 `.git` 指针文件的 Git 关联工作树和子模块。
 4. 分别查看 `write`、`verify` 和 `rollback`。附带的验证在写入后运行。如需在同步验证失败时回滚，请提前设置 `rollback_on_verify_fail:true`。
 5. 用 `changes` 核对改动。需要撤回时，先用 `checkpoint` 预览回滚，再带上返回的 `plan_rev` 确认。指定标签只撤回标记后的事务，`last` 只撤回最近一次事务。
 

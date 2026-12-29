@@ -12,13 +12,13 @@ In Codex, find tools by `agyrs` + name. When native `apply_patch` is required, g
 
 ## `apply_edits` — Atomic edits
 
-- Anchor disjoint `target` + `replacement` or `hunks[]` on one snapshot. No chaining or line-only edits. `insert` and `end_target` use whole lines. Scope literals with `symbol` or group in `symbol_edits[]`.
-- For JSON, JSONC or TOML use `config_path` (JSON Pointer to an existing value) and a literal `replacement`. Group keys in `hunks[]`.
-- `create` with `overwrite:true` blocks truncation placeholders if a file of 60+ lines loses at least half. Use `hunks` for partial edits. Reserve `allow_truncation:true` for intentional overwrites.
-- Pass the 12-hex source `rev` as `expected_rev`. Unique stale hunks can rebase unless `strict_rev:true`. `syntax_check:"strict"` blocks new errors. Check callers on `[api-impact: ...]`.
-- Preview 3+ files, renames, deletes and structural edits with `dry_run:true`, `show_diff:true`. Keep related writes atomic (`best_effort:false`).
-- Replay `plan_id`, edits and options without `dry_run`. `edits_cached:true` permits omitting `edits` for 5 min on the same server, workspace and session. Resend on miss. Re-preview on drift. `auto_mark:true` requests `first-write`. Check inventory gaps.
-- AST infers language from path. Require `expected_rev` and strict syntax. Default all hits (1,000/file). `ast.expected_matches` checks totals before `ast.match_id` selects one. `$X` keeps source, `$$` emits `$`. No overlaps, best effort or live LSP preview.
+- Use disjoint `target` + `replacement` or `hunks[]` on one snapshot. No chains or line-only edits. `insert`/`end_target` use whole lines. Scope with `symbol` or `symbol_edits[]`.
+- JSON(C)/TOML `config_path` points to an existing value (JSON Pointer). Literal `replacement`. Batch via `hunks[]`.
+- `create` + `overwrite:true` blocks placeholders shrinking 60+ lines by ≥50%. Use `hunks` for partial edits. `allow_truncation:true` only for intentional overwrites.
+- Pass 12-hex source `rev` as `expected_rev`. Unique hunks rebase unless `strict_rev:true`. `syntax_check:"strict"` blocks new errors. Check callers on `[api-impact: ...]`.
+- Preview 3+ files, renames, deletes and structural edits with `dry_run:true`, `show_diff:true`. Group related writes (`best_effort:false`).
+- Replay `plan_id`, edits and options without `dry_run`. Omit `edits` if `edits_cached:true` (5 min, same server/cwd/session). Resend on miss. Re-preview on drift. `auto_mark:true` requests `first-write`. Check inventory gaps.
+- AST uses path language, `expected_rev` and strict syntax. Default all hits (1,000/file). `ast.expected_matches` counts before `ast.match_id` selects one. `$X` keeps source, `$$` emits `$`. No overlaps, best effort or live LSP preview.
 
 ### Effect Receipt Recovery
 
@@ -62,12 +62,13 @@ Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. Use `current_i
 
 ## Inline checks
 
-- Prefer deterministic `verify` under 15s. Check `verify_cwd` and `verify_timeout_ms`. Bind custom checks in preview. Only add an authorized allowlisted check like `git diff --check` if none was bound. `rollback_on_verify_fail:true` needs synchronous checks. Before retrying check `write`, `verify`, `rollback`.
+- Prefer deterministic `verify` under 15s. Check `verify_cwd`, `verify_timeout_ms`. Bind custom checks in preview. If unbound, only add authorized allowlisted checks like `git diff --check`. `rollback_on_verify_fail:true` needs sync checks. Inspect `write`, `verify`, `rollback` before retry.
 
 ## Atomic edit checks
 
-- `format: true` supports AST rewrites, needs execution permission and preserves BOM/encoding/EOL before locks. Syntax checks cover final bytes. Add `dry_run:true` and `preview_format:true` for preview. Drop both on `plan_id` commit.
-- `tests: "zero"` means no tests ran. Check builds separately. `verify_record:true` saves synchronous results.
+- Trusted Node tests use atomic `dry_run` + `preverify:{test:"t.mjs",inputs:["t.mjs"]}`. List dependencies (24 paths incl. targets). Omit `verify`. Review both runs. Commit `candidate_id` alone (5 min, same server/cwd/session).
+- `format: true` supports AST, needs execution access and preserves BOM/encoding/EOL before locks. Syntax checks final bytes. Preview with `dry_run:true` + `preview_format:true`. Drop both on `plan_id` commit.
+- `tests: "zero"` means none ran. Check builds separately. `verify_record:true` saves sync results.
 
 ## Windows runtimes
 

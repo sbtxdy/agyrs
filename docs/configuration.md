@@ -23,6 +23,38 @@ To try static analysis only, run `$env:AGYRS_LSP_DISABLE = "1"` in a new PowerSh
 | `AGYRS_OUTPUT_DEDUP` | In Codex adaptive mode, successful code results with metadata put the text in `structuredContent.text`. `0` also sends text in `content` when both fit. | Codex 自适应模式默认将带元数据的成功正文放在 `structuredContent.text`。`0` 允许预算充足时另附普通正文。 |
 | `AGYRS_READ_EXPAND` | Codex adaptive `read_slices` targets 24 KiB and can fit a complete result up to 32 KiB. `0` disables expansion. | Codex 自适应读取软上限为 24 KiB，完整结果可扩到 32 KiB。`0` 关闭扩展。 |
 
+## Preverification
+
+For a trusted, self-contained `node:test` check, add the following fields to an atomic MCP `apply_edits` request with `edits`. Use a resident server with write and execution access, an external private data directory and a Node version supporting the permission model and in-process tests (tested with Node 26).
+
+对可信、可独立运行的 `node:test` 检查，在含有 `edits` 的原子 MCP `apply_edits` 请求里加入以下字段。常驻服务需要写入和执行权限，私有数据目录应位于工作区外。Node 需要支持权限模型和进程内测试，本次使用 Node 26 验证。
+
+```json
+{
+  "dry_run": true,
+  "show_diff": true,
+  "preverify": { "test": "check.mjs", "inputs": ["check.mjs", "settings.json"], "timeout_ms": 10000 }
+}
+```
+
+Set `cwd` to the declared workspace root. In a Git checkout, use the repository root. Linked worktrees and submodules with a `.git` pointer file are unsupported. Use trusted external tools on `PATH`. Only absolute local drive directories are searched. Executables must be outside the project and have a single hard link. Tool paths cannot contain reparse points. The one supported alias is a singly linked `rustfmt.exe` symbolic link to `rustup.exe` in the same directory, using that literal relative target.
+请将 `cwd` 设为已声明的工作区根目录，Git 项目请使用仓库根目录。含 `.git` 指针文件的关联工作树和子模块暂不支持。请将可信的外部工具放在 `PATH` 中，程序只搜索带本地盘符的绝对目录。工具必须在项目外，可执行文件只能有一个硬链接，路径中不得含重解析点。唯一支持的别名是 `rustfmt.exe` 以相对路径 `rustup.exe` 指向同目录的符号链接，链接入口和目标都只能有一个硬链接。
+
+List the unchanged test and its local dependencies using exact workspace-relative paths with forward slashes. Edit targets and rename destinations are included automatically. Use up to 24 ordinary, visible, non-ignored files, each at most 8 MiB. The two versions, resident request and evidence must fit 16 MiB. Avoid links, alternate streams and credential files. The timeout is per run (1–150 seconds, default 60), subject to the overall MCP deadline. Omit `verify`, `best_effort` and `plan_id`. Formatting requires both `format:true` and `preview_format:true`. Use Go or include the adjacent `rustfmt.toml` with an explicit edition for Rust.
+用正斜线和磁盘上的准确拼写列出测试文件和本地依赖，路径相对工作区。测试文件必须保持不变。编辑目标和重命名目的地会自动计入。合计最多 24 个普通文件，单文件最多 8 MiB，前后两份内容、缓存请求和证据合计最多 16 MiB。请避开隐藏或忽略路径、链接、备用数据流和凭据文件。每次测试超时为 1–150 秒，默认 60 秒，整个请求还受 MCP 总时限约束。省略 `verify`、`best_effort` 和 `plan_id`。需要格式化时同时传 `format:true` 和 `preview_format:true`，仅支持 Go 和 Rust。Rust 需在输入中列出源文件同目录下明确指定 edition 的 `rustfmt.toml`。
+
+Review the diff and both test summaries. The server runs the original and proposed bytes in separate private directories. Only a passing candidate with matching test coverage receives a single-use `candidate_id`. An existing failure can be fixed. Empty, skipped-only or incomplete runs cannot authorize a write. The evidence covers only the listed inputs and the trusted test.
+服务在两份独立私有目录中分别测试原始内容和候选内容。核对差异和两组测试摘要。允许修复已有失败，只有测试集合一致且候选通过才返回一次性 `candidate_id`。零执行、全部跳过或报告不完整都不能授权写入。结论只覆盖声明的文件和本次可信测试。
+
+Windows removes staged input files when their last handle closes. An abrupt server exit can leave empty private directories. A cleanup error during a run prevents authorization.
+Windows 在最后一个句柄关闭时移除暂存输入文件。服务异常退出可能留下空的私有目录。正常运行时若清理失败，不会签发提交凭据。
+
+To commit, send only `candidate_id` with the same `cwd` and `session_id` to the same server within five minutes. The server checks the inputs and commits the tested bytes without formatting or testing again. Repeat the preview if anything changed or the cache entry expired. Use `checkpoint` for undo.
+在五分钟内向同一服务提交，只传 `candidate_id` 和相同的 `cwd`、`session_id`。服务复核输入后直接写入已测试的字节，不会重复格式化或运行测试。输入变化或缓存失效时重新预览。如需撤销，使用 `checkpoint`。
+
+Inspect `preverify.baseline` and `preverify.candidate` for test evidence. Top-level `verify_status` describes post-write verification only. A refused commit reports `expired` for an unavailable ticket, `blocked` for a lock timeout, or `stale` for changed inputs, workspace or Node. If you see `recovery_required`, inspect disk state before retrying.
+两次测试证据位于 `preverify.baseline` 和 `preverify.candidate`，顶层 `verify_status` 只反映写入后验证。提交未通过时，`expired` 表示没有可用候选，`blocked` 包括等待锁超时，`stale` 表示输入、工作区或 Node 发生变化。若返回 `recovery_required`，请先核对磁盘状态再操作。
+
 ## Host-managed values / 宿主管理项
 
 These values are fixed in the Codex template. Values are **Codex / Antigravity** for new unified installs.

@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- MCP `apply_edits` can run a trusted Node test on private copies before writing. Compare both results and use the single-use `candidate_id` to commit the tested bytes if all declared inputs still match.
 - Plugin sync now rolls back managed files if an update or local check fails. Antigravity and the Codex marketplace commit separately. If recovery encounters a later edit or a locked file, the installer reports the backup for manual recovery.
 
 ### Changed

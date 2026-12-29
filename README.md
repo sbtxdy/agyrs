@@ -127,7 +127,7 @@ For a real change over MCP, stay in the same session and pass the absolute works
 
 1. Use `checkpoint` to mark a baseline before editing. Use the source `rev` from a complete search body or `read_slices` as `expected_rev`. Reserve `view_rev` for comparing reports.
 2. Preview `apply_edits` with `dry_run:true`, `show_diff:true` and `strict_rev:true`. For supported code, use `syntax_check:"strict"` to block new syntax errors.
-3. Review the diff. To apply it, send `plan_id` with the same edits and options, omitting `dry_run`. If the source changed, read it again and preview a fresh plan.
+3. Review the diff. To apply it, send `plan_id` with the same edits and options, omitting `dry_run`. If the source changed, read it again and preview a fresh plan. For a trusted Node test, use [preverify and candidate_id](docs/configuration.md#preverification) to check both copies before writing. Use a workspace root with ordinary files. Linked Git worktrees and submodules with a `.git` file are unsupported.
 4. Inspect `write`, `verify` and `rollback` separately. Inline verification runs after writing. For synchronous checks, set `rollback_on_verify_fail:true` to request rollback on failure.
 5. Use `changes` to review the result. To undo, preview `checkpoint` rollback and confirm with the returned `plan_rev`. A label undoes transactions after that mark. `last` undoes the most recent transaction.
 
