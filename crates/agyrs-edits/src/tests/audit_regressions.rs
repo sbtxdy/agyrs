@@ -1786,8 +1786,11 @@ fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservati
     .enumerate()
     {
         let p_path = no_bak_w_dir.join(format!("f_{idx}.txt"));
-        if snap.existed() {
-            fs::write(&p_path, b"seed\n").expect("seed");
+        // The first swap now verifies the actual entry as well as any retries.
+        // Seed the link itself so this exercises rollback of a real symlink.
+        if let Some(target) = snap.symlink_target() {
+            crate::commit::fs_ops::create_file_symlink(target, &p_path)
+                .expect("seed symlink for write rollback");
         }
         let mut plan =
             PlannedWrite::new_write(p_path.clone(), format!("f_{idx}.txt"), !snap.existed());
@@ -1827,8 +1830,9 @@ fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservati
         let s_path = no_bak_rw_dir.join(format!("src_{idx}.txt"));
         let d_path = no_bak_rw_dir.join(format!("dst_{idx}.txt"));
         fs::write(&s_path, b"src_bytes\n").expect("seed s_path");
-        if dest_snap.existed() {
-            fs::write(&d_path, b"seed_dst\n").expect("seed d_path");
+        if let Some(target) = dest_snap.symlink_target() {
+            crate::commit::fs_ops::create_file_symlink(target, &d_path)
+                .expect("seed symlink for rename rollback");
         }
         let mut plan = PlannedWrite::new_move_rename(
             s_path.clone(),

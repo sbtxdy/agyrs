@@ -325,12 +325,12 @@ pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     rename_with_retry_checked(from, to, true, None, |_| Ok(()))
 }
 
-pub(super) fn rename_with_retry_checked(
+pub(super) fn rename_with_retry_checked<G>(
     from: &Path,
     to: &Path,
     replace_existing: bool,
     cancel: Option<&CancellationToken>,
-    check: impl Fn(bool) -> io::Result<()>,
+    check: impl Fn(bool) -> io::Result<G>,
 ) -> io::Result<()> {
     let from_io = to_windows_io_path(from);
     let to_io = to_windows_io_path(to);
@@ -342,11 +342,24 @@ pub(super) fn rename_with_retry_checked(
             let retrying = std::mem::replace(&mut attempted, true);
             #[cfg(test)]
             super::file_lock::tests::before_swap(from_io.as_ref(), retrying)?;
-            check(retrying)?;
-            if retrying {
-                check_cancelled(cancel)?;
-            }
-            win32::rename_file_posix(from_io.as_ref(), to_io.as_ref(), replace_existing)
+            let validate = || -> io::Result<G> {
+                let pin = check(retrying)?;
+                if retrying {
+                    check_cancelled(cancel)?;
+                }
+                Ok(pin)
+            };
+            let mut pin = Some(validate()?);
+            win32::rename_file_posix_checked(&from_io, &to_io, replace_existing, || {
+                if replace_existing {
+                    // Another editor can rename over the pinned entry during
+                    // the first attempt. Check the current entry before giving
+                    // up both destination handles for MoveFileExW.
+                    let _current = validate()?;
+                    drop(pin.take());
+                }
+                Ok(())
+            })
         },
         |err| should_abort_readonly_rename_err(err, to_io.as_ref()),
     )

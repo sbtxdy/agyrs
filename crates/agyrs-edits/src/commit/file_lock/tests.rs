@@ -462,6 +462,49 @@ async fn failed_batch_keeps_all_slots_until_reverse_rollback_finishes() {
 }
 
 #[tokio::test]
+async fn first_swap_detects_an_external_save_or_missing_target_after_staging() {
+    for removed in [false, true] {
+        let dir = TestDir::new("first-swap-cas");
+        let path = dir.path().join("target.txt");
+        fs::write(&path, "seed").unwrap();
+        let (pause, ready, release) = pause_swap("ours");
+        let mut edit =
+            Box::pin(PAUSE.scope(pause, apply(dir.path(), [edit("target.txt", "ours")])));
+        tokio::select! {
+            out = &mut edit => panic!("expected a paused first swap: {}", out.text),
+            entered = timeout(WATCHDOG, ready) => entered.expect("reach publication").expect("first swap"),
+        }
+
+        if removed {
+            fs::remove_file(&path).unwrap();
+        } else {
+            let saved = dir.path().join("peer.tmp");
+            fs::write(&saved, "peer").unwrap();
+            agyrs_win32::win32::replace_file_posix(&saved, &path).unwrap();
+        }
+        release.send(()).unwrap();
+        let out = timeout(WATCHDOG, edit)
+            .await
+            .expect("reject changed target");
+        assert!(
+            out.is_error && out.text.contains("target.txt changed on disk"),
+            "{}",
+            out.text
+        );
+        assert_eq!(out.structured_content.unwrap()["effects"], "none");
+        if removed {
+            assert!(!path.exists());
+        } else {
+            assert_eq!(fs::read(&path).unwrap(), b"peer");
+        }
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            usize::from(!removed)
+        );
+    }
+}
+
+#[tokio::test]
 async fn sharing_retry_rechecks_replace_delete_and_both_rename_endpoints() {
     use agyrs_core::workspace::FileFingerprint;
     use std::io::Write;

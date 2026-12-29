@@ -175,6 +175,51 @@ fn require_unchanged(unchanged: io::Result<bool>, label: &str) -> io::Result<()>
     }
 }
 
+// The batch CAS runs before staging and can precede a later swap by many
+// milliseconds. Recheck on the first attempt as well as every sharing retry.
+// Deny in-place writes while comparing, but allow the atomic rename itself.
+fn pin_for_swap(
+    path: &Path,
+    snapshot: &DiskSnapshot,
+    label: &str,
+    cancel: Option<&CancellationToken>,
+) -> io::Result<Option<fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ_DELETE: u32 = 1 | 4;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    check_cancelled(cancel)?;
+    let pin = if matches!(snapshot, DiskSnapshot::RegularFile { .. }) {
+        Some(
+            fs::File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ_DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(to_windows_io_path(path))
+                .map_err(|err| match err.kind() {
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+                        io::Error::other(format_cas_conflict(label))
+                    }
+                    _ => err,
+                })?,
+        )
+    } else {
+        None
+    };
+    check_commit_snapshot(path, snapshot, label, cancel)?;
+    if let Some(file) = &pin {
+        // A writer can publish a different entry with an atomic rename while
+        // the handle still refers to the original file.
+        let stamp = FileChangeStamp::capture(file);
+        if stamp != FileChangeStamp::default()
+            && !FileChangeStamp::probe_regular_file(to_windows_io_path(path).as_ref())
+                .is_some_and(|(_, current)| current == stamp)
+        {
+            return Err(io::Error::other(format_cas_conflict(label)));
+        }
+    }
+    Ok(pin)
+}
+
 pub(super) fn vacate_snapshot(
     path: &Path,
     backup: &Path,
@@ -189,10 +234,8 @@ pub(super) fn vacate_snapshot(
                 format!("Backup already exists: {}", backup.display()),
             ));
         }
-        if retrying {
-            check_commit_snapshot(path, snapshot, label, cancel)?;
-        }
-        Ok(())
+        // The retry loop has already admitted the first atomic operation.
+        pin_for_swap(path, snapshot, label, cancel.filter(|_| retrying))
     });
     match result {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -210,12 +253,10 @@ pub(super) fn replace_snapshot(
     cancel: Option<&CancellationToken>,
 ) -> io::Result<()> {
     rename_with_retry_checked(staged, target, snapshot.existed(), cancel, |retrying| {
-        // The locked batch CAS covers the initial occupied target. A vacated path
-        // must be empty even on the first attempt, including during recovery.
-        if retrying || !snapshot.existed() {
-            check_commit_snapshot(target, snapshot, label, cancel)?;
-        }
-        Ok(())
+        // Preserve the handoff boundary for an admitted replacement. Creation
+        // and retries keep their cancellation check immediately before swap.
+        let check_cancel = cancel.filter(|_| retrying || !snapshot.existed());
+        pin_for_swap(target, snapshot, label, check_cancel)
     })
     .map_err(|err| {
         if !snapshot.existed() && err.kind() == io::ErrorKind::AlreadyExists {
@@ -628,6 +669,23 @@ mod tests {
     use super::plan_boundary_check_flags;
     use crate::types::{DiskSnapshot, MoveDestination, PlannedWrite};
     use std::path::PathBuf;
+
+    #[test]
+    fn missing_staged_source_is_not_a_changed_target() {
+        let dir = crate::tests::TestDir::new("missing-stage");
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "seed").unwrap();
+        let err = super::replace_snapshot(
+            &dir.path().join("absent-stage"),
+            &target,
+            &DiskSnapshot::regular(b"seed".to_vec(), None),
+            "target.txt",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read(target).unwrap(), b"seed");
+    }
 
     #[test]
     fn rollback_rejects_a_replacement_while_comparing_published_bytes() {
