@@ -93,7 +93,7 @@ impl ToolSpec {
                     .as_object_mut()
                     .expect("edit tool schema properties")
                     .retain(|name, _| {
-                        !matches!(name.as_str(), "format" | "preview_format")
+                        !matches!(name.as_str(), "format" | "preview_format" | "candidate_id")
                             && !name.contains("verify")
                     });
             } else if !can_handoff {
@@ -949,6 +949,33 @@ mod api_impact_tests {
 mod tests {
     use super::*;
     use agyrs_core::paths::normalize_lexical;
+
+    #[tokio::test]
+    async fn ipc_cannot_claim_a_resident_mcp_edit() {
+        let server = crate::protocol::CodeTools::new(register_default_tools(None, None), true);
+        for args in [
+            json!({
+                "dry_run":true,
+                "edits":[{"path":"unused.txt","create":"unused"}],
+                "preverify":{"test":"check.mjs","inputs":["check.mjs"]}
+            }),
+            json!({"candidate_id":"a".repeat(64)}),
+        ] {
+            let output = server
+                .call_ipc(
+                    "apply_edits",
+                    args.as_object().unwrap().clone(),
+                    Some(std::env::current_dir().unwrap()),
+                    ToolCallOverrides {
+                        mcp_response: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("apply_edits registered");
+            assert!(output.is_error && output.text.contains("MCP"), "{output:?}");
+        }
+    }
 
     #[tokio::test]
     async fn registered_sessions_own_source_coverage_and_ambiguous_reads_stay_unattributed() {

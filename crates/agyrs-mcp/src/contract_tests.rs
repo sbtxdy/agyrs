@@ -25,7 +25,7 @@ fn registered_schema_by_name(name: &str) -> Value {
     tool.definition["inputSchema"].clone()
 }
 
-// The CLI and validator cover the union of fields across host capabilities.
+// Include resident-only options and fields requiring a handoff-capable host.
 fn full_edit_schema(name: &str) -> Value {
     let spec = TOOL_SPECS.iter().find(|spec| spec.name == name).unwrap();
     let mut schema = spec.build_definition_for(DEFAULT_INLINE_MAX_BYTES, true);
@@ -191,6 +191,11 @@ fn mcp_schema_bounds_match_domain_ssot_constants() {
     assert_eq!(edits["properties"]["verify"]["type"], "string");
     assert_eq!(edits["properties"]["verify_cwd"]["type"], "string");
     assert_eq!(edits["properties"]["strict_rev"]["type"], "boolean");
+    let pre = &edits["properties"]["preverify"]["properties"];
+    assert_eq!(pre["inputs"]["minItems"], 1);
+    assert_eq!(pre["inputs"]["maxItems"], agyrs_edits::MAX_PREVERIFY_FILES);
+    assert_eq!(pre["timeout_ms"]["minimum"], MIN_VERIFY_TIMEOUT_MS);
+    assert_eq!(pre["timeout_ms"]["maximum"], MAX_VERIFY_TIMEOUT_MS);
     assert_eq!(
         edits["properties"]["verify_timeout_ms"]["minimum"],
         MIN_VERIFY_TIMEOUT_MS
@@ -352,6 +357,11 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("edits", "--json-stdin"),
             ("dry_run", "--dry-run"),
             ("plan_id", "--plan-id"),
+            (
+                "preverify",
+                "Only resident MCP apply_edits accepts preverify",
+            ),
+            ("candidate_id", "preverify and candidate_id"),
             ("preview_format", "--preview-format"),
             ("auto_mark", "--auto-mark"),
             ("best_effort", "--best-effort"),
@@ -948,7 +958,13 @@ fn mcp_tools_expose_complete_annotations_and_read_only_filter() {
             assert!(properties.remove(key).is_some(), "{name}.{key}");
         }
         if name == "apply_edits" {
-            for key in ["format", "preview_format", "verify_record"] {
+            for key in [
+                "format",
+                "preview_format",
+                "verify_record",
+                "preverify",
+                "candidate_id",
+            ] {
                 assert!(properties.remove(key).is_some(), "{name}.{key}");
             }
         }
@@ -1195,11 +1211,24 @@ fn apply_edits_schema_keys_match_validator_whitelists_exactly() {
     }
 
     let root_schema_keys = collect_props(apply_schema);
-    let root_whitelist: BTreeSet<&str> = agyrs_edits::TOP_LEVEL_KEYS.iter().copied().collect();
+    let root_whitelist: BTreeSet<&str> = agyrs_edits::TOP_LEVEL_KEYS
+        .iter()
+        .chain(agyrs_edits::RESIDENT_EDIT_KEYS)
+        .copied()
+        .collect();
     assert_eq!(
         root_schema_keys, root_whitelist,
-        "apply_edits top-level schema properties drifted from TOP_LEVEL_KEYS"
+        "apply_edits top-level properties drifted from the direct and resident validators"
     );
+    let pre = &apply_schema["properties"]["preverify"];
+    assert_eq!(
+        collect_props(pre),
+        agyrs_edits::PREVERIFY_KEYS.iter().copied().collect()
+    );
+    assert_eq!(pre["required"], serde_json::json!(["test", "inputs"]));
+    assert_eq!(pre["properties"]["test"]["type"], "string");
+    assert_eq!(pre["properties"]["inputs"]["items"]["type"], "string");
+    assert_eq!(apply_schema["properties"]["candidate_id"]["type"], "string");
 
     let edit_schema_keys = collect_props(&apply_schema["properties"]["edits"]["items"]);
     let edit_whitelist: BTreeSet<&str> = agyrs_edits::EDIT_ENTRY_KEYS.iter().copied().collect();

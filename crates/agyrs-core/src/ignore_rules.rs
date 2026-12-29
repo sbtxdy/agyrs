@@ -23,6 +23,19 @@ pub struct RootIgnore {
     matcher: Option<Gitignore>,
 }
 
+fn read_rule_file(file: File) -> std::io::Result<Vec<u8>> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_IGNORE_FILE_BYTES {
+        return Err(std::io::Error::other("Invalid or oversized ignore file"));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_IGNORE_FILE_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_IGNORE_FILE_BYTES {
+        return Err(std::io::Error::other("Ignore file exceeded its byte limit"));
+    }
+    Ok(raw)
+}
+
 impl RootIgnore {
     pub fn directory_overrides(root: &Path) -> Self {
         Self::from_filenames(root, [".ignore", ANTIGRAVITY_IGNORE_FILENAME])
@@ -65,21 +78,9 @@ impl RootIgnore {
             let Ok(file) = File::open(to_windows_io_path(&file_path).as_ref()) else {
                 continue;
             };
-            if !file
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() <= MAX_IGNORE_FILE_BYTES)
-            {
+            let Ok(raw) = read_rule_file(file) else {
                 continue;
-            }
-            let mut raw = Vec::new();
-            if file
-                .take(MAX_IGNORE_FILE_BYTES + 1)
-                .read_to_end(&mut raw)
-                .is_err()
-                || raw.len() as u64 > MAX_IGNORE_FILE_BYTES
-            {
-                continue;
-            }
+            };
             let text = String::from_utf8_lossy(&raw);
             let clean = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
             for line in clean.lines() {
@@ -97,6 +98,34 @@ impl RootIgnore {
             root: root.to_path_buf(),
             matcher,
         }
+    }
+
+    /// Read already-open rules in precedence order. A copy for execution must
+    /// fail closed if even one rule cannot be read or compiled.
+    pub fn from_pinned_files(
+        root: &Path,
+        files: impl IntoIterator<Item = File>,
+    ) -> std::io::Result<Self> {
+        let mut builder = GitignoreBuilder::new(root);
+        let mut added = false;
+        for file in files {
+            let bytes = read_rule_file(file)?;
+            let text = std::str::from_utf8(&bytes).map_err(std::io::Error::other)?;
+            for line in text.trim_start_matches('\u{FEFF}').lines() {
+                builder
+                    .add_line(None, line)
+                    .map_err(std::io::Error::other)?;
+                added = true;
+            }
+        }
+        let matcher = added
+            .then(|| builder.build())
+            .transpose()
+            .map_err(std::io::Error::other)?;
+        Ok(Self {
+            root: root.to_owned(),
+            matcher,
+        })
     }
 
     /// Returns true if any rules were loaded.

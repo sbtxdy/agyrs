@@ -643,6 +643,7 @@ fn commit_parallel_writes<'a>(
 fn commit_planned_writes_inner<F>(
     plans: &[PlannedWrite],
     mut before_step: F,
+    after_writes: impl FnOnce() -> io::Result<()>,
     parallel_writes: bool,
     conflicts: &LockConflicts,
     cancel: Option<&CancellationToken>,
@@ -867,7 +868,8 @@ where
             }
         }
 
-        Ok(())
+        // Check the published images while rollback backups still exist.
+        after_writes()
     })();
 
     if let Err(err) = exec_result {
@@ -915,7 +917,16 @@ pub(crate) fn commit_planned_writes_cancellable(
     conflicts: &LockConflicts,
     cancel: Option<&CancellationToken>,
 ) -> Result<CommitReceipt, CommitWriteError> {
-    commit_planned_writes_inner(plans, |_| Ok(()), true, conflicts, cancel)
+    commit_planned_writes_checked(plans, conflicts, cancel, || Ok(()))
+}
+
+pub(crate) fn commit_planned_writes_checked(
+    plans: &[PlannedWrite],
+    conflicts: &LockConflicts,
+    cancel: Option<&CancellationToken>,
+    after_writes: impl FnOnce() -> io::Result<()>,
+) -> Result<CommitReceipt, CommitWriteError> {
+    commit_planned_writes_inner(plans, |_| Ok(()), after_writes, true, conflicts, cancel)
 }
 
 pub(crate) fn rollback_committed_receipt(
@@ -935,7 +946,7 @@ where
     F: FnMut(&Path) -> io::Result<()>,
 {
     let conflicts = LockConflicts::default();
-    commit_planned_writes_inner(plans, before_step, false, &conflicts, None)
+    commit_planned_writes_inner(plans, before_step, || Ok(()), false, &conflicts, None)
 }
 
 #[cfg(test)]

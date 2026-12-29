@@ -5,7 +5,7 @@ use agyrs_core::limits::{
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS,
     MIN_VERIFY_MAX_CHARS, MIN_VERIFY_TIMEOUT_MS, compute_max_verify_chars_upper,
 };
-use agyrs_edits::MAX_EDITS_PER_CALL;
+use agyrs_edits::{MAX_EDITS_PER_CALL, MAX_PREVERIFY_FILES};
 use serde_json::{Map, Value, json};
 
 pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
@@ -40,19 +40,19 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
             }
         }),
     );
-    edit_item_props.insert("create".into(), s_str("New contents."));
+    edit_item_props.insert("create".into(), json!({"type":"string"}));
     edit_item_props.insert("overwrite".into(), json!({"type":"boolean"}));
     edit_item_props.insert("allow_truncation".into(), json!({"type":"boolean"}));
     edit_item_props.insert("expected_rev".into(), s_str("12-hex source rev."));
     edit_item_props.insert(
         "config_path".into(),
-        s_str("JSON Pointer to existing JSON(C)/TOML value. Literal replacement."),
+        s_str("JSON Pointer for JSON(C)/TOML. Literal replacement."),
     );
     edit_item_props.insert(
         "ast".into(),
         json!({
             "type":"object", "additionalProperties":false,
-            "description":"Requires expected_rev. Strict checks. Language by path. Omit match_id for all.",
+            "description":"Needs expected_rev. Language by path. Omit match_id for all.",
             "properties":{
                 "language":{"type":"string"},
                 "pattern":{"type":"string"},
@@ -88,7 +88,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
         "name": "apply_edits",
         "title": "Apply atomic edits",
         "description": format!(
-            "Atomic CAS. Use edits with path, expected_rev, target, replacement or cached plan_id. One snapshot. symbol scopes target. end_target=whole-line range, insert=before|after (whole-line). {inline_max_bytes}B max."
+            "Atomic CAS. One snapshot. path, expected_rev, target, replacement. symbol scopes target. end_target=whole-line range, insert=before|after (whole-line). {inline_max_bytes}B."
         ),
         "annotations": tool_annotations_with_open_world(false, true),
         "inputSchema": {
@@ -108,17 +108,28 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                     }
                 },
                 "dry_run": {"type":"boolean"},
-                "plan_id": s_str("Commit with dry_run options. Omit edits only if cached (5 min)."),
-                "preview_format": s_bool("Requires dry_run + format."),
+                "plan_id": s_str("Reuse dry_run options. Omit cached edits (5 min)."),
+                "preverify": {
+                    "type":"object", "additionalProperties":false,
+                    "description":"dry_run. Trusted Node .mjs in two copies. Include test in inputs.",
+                    "properties":{
+                        "test":{"type":"string"},
+                        "inputs":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":MAX_PREVERIFY_FILES},
+                        "timeout_ms":{"type":"integer","minimum":MIN_VERIFY_TIMEOUT_MS,"maximum":MAX_VERIFY_TIMEOUT_MS}
+                    },
+                    "required":["test","inputs"]
+                },
+                "candidate_id": s_str("Commit once in 5 min with cwd/session_id only."),
+                "preview_format": s_bool("Needs dry_run + format."),
                 "auto_mark": s_bool("Mark first-write."),
-                "best_effort": s_bool("Allow partial writes. No ast/plan_id."),
+                "best_effort": s_bool("Partial writes. No ast/plan_id."),
                 "show_diff": {"type":"boolean"},
-                "format": s_bool("Format before commit. Needs execution permission."),
+                "format": s_bool("Format before commit."),
                 "syntax_check": s_enum(&["off", "warn", "strict"], "Default warn."),
                 "rollback_on_verify_fail": {"type":"boolean"},
                 "strict_rev": s_bool("Reject stale revs/range shifts."),
-                "verify": s_str("Post-commit command. Needs execution permission."),
-                "verify_record": s_bool("Record sync verify fingerprints."),
+                "verify": s_str("Post-commit command."),
+                "verify_record": s_bool("Record sync verify."),
                 "verify_cwd": {"type":"string"},
                 "verify_shell": {"type":"string", "enum":["bash", "pwsh", "python"]},
                 "verify_foreground_wait_ms": s_int(1, Some(MAX_VERIFY_TIMEOUT_MS as usize), "job_wait handoff excludes rollback_on_verify_fail and verify_record."),

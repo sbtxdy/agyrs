@@ -202,15 +202,26 @@ fn replacement_slots_deduplicate_aliases_and_fall_back_for_uncertain_batches() {
     let mut alias = write.clone();
     alias.write_target_path = PathBuf::from(r"C:\WORK\FILE.txt.");
     assert_eq!(
-        replacement_slots(&[write.clone(), alias]),
+        replacement_slots(&[write.clone(), alias], &[]),
         Some(vec![slot_for_entry(&path)])
     );
 
+    let dependency = path.with_file_name("test.mjs");
+    let mut expected = vec![slot_for_entry(&path), slot_for_entry(&dependency)];
+    expected.sort_unstable();
+    expected.dedup();
+    assert_eq!(
+        replacement_slots(
+            std::slice::from_ref(&write),
+            &[dependency.clone(), dependency]
+        ),
+        Some(expected)
+    );
     let mut preview = write.clone();
     preview.is_no_op = true;
     preview.bound_preview = true;
     assert_eq!(
-        replacement_slots(&[preview]),
+        replacement_slots(&[preview], &[]),
         Some(vec![slot_for_entry(&path)])
     );
     for uncertain in [
@@ -220,7 +231,7 @@ fn replacement_slots_deduplicate_aliases_and_fall_back_for_uncertain_batches() {
     ] {
         let mut other = write.clone();
         other.write_target_path = PathBuf::from(uncertain);
-        assert_eq!(replacement_slots(&[write.clone(), other]), None);
+        assert_eq!(replacement_slots(&[write.clone(), other], &[]), None);
     }
     let rename = PlannedWrite::new_case_rename(
         path.clone(),
@@ -234,7 +245,7 @@ fn replacement_slots_deduplicate_aliases_and_fall_back_for_uncertain_batches() {
         create,
         PlannedWrite::new_delete(path, "file.txt".into()),
     ] {
-        assert_eq!(replacement_slots(&[write.clone(), other]), None);
+        assert_eq!(replacement_slots(&[write.clone(), other], &[]), None);
     }
 }
 

@@ -922,8 +922,13 @@ test('default profile exposes 15 model tools, 5 eager, and 2 guides; --profile c
     const full = listed.find(tool => tool.name === name).inputSchema.properties
     const code = codeTools.find(tool => tool.name === name).inputSchema.properties
     assert.equal(full.verify.type, 'string')
-    if (name === 'apply_edits') assert.equal(full.format.type, 'boolean')
-    assert.deepEqual(Object.keys(code), Object.keys(full).filter(key => !['format', 'preview_format'].includes(key) && !key.includes('verify')), name)
+    if (name === 'apply_edits') {
+      assert.equal(full.format.type, 'boolean')
+      assert.equal(full.preverify.type, 'object')
+      assert.equal(full.candidate_id.type, 'string')
+    }
+    const execFields = ['format', 'preview_format', 'candidate_id']
+    assert.deepEqual(Object.keys(code), Object.keys(full).filter(key => !execFields.includes(key) && !key.includes('verify')), name)
   }
   assert.deepEqual(
     (await codeClient.listPrompts()).prompts.map(p => p.name),

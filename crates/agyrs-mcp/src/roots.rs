@@ -153,10 +153,11 @@ pub(crate) fn extract_abs_targets_for_tool(
                     }
                 }
             } else {
-                let base = args
-                    .get("plan_id")
-                    .and_then(Value::as_str)
-                    .and_then(agyrs_edits::cached_preview_base)?;
+                let base = if let Some(id) = args.get("candidate_id") {
+                    agyrs_edits::cached_candidate_base(id.as_str()?)?
+                } else {
+                    agyrs_edits::cached_preview_base(args.get("plan_id")?.as_str()?)?
+                };
                 out.push(base);
             }
             if args.get("dry_run").and_then(Value::as_bool) != Some(true)

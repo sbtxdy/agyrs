@@ -15,6 +15,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+mod preverify;
+pub(crate) use preverify::prepare_preverified_format;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FORMATTER_TIMEOUT: Duration = Duration::from_secs(10);
 const FORMATTER_IO_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
@@ -812,6 +815,30 @@ fn format_single_plan(
         return false;
     };
 
+    let Some(input) = format_input(plan) else {
+        return false;
+    };
+    let (outcome, label) = execute_formatter(&spec, effective_root, &input.text, cancel);
+    let result = match outcome {
+        RunFormatterResult::Formatted(bytes) => {
+            formatted_text(&bytes, label).and_then(|body| apply_formatted(plan, input, label, body))
+        }
+        RunFormatterResult::Skipped(reason) => Err(reason),
+    };
+    result.unwrap_or_else(|reason| {
+        plan.match_notes.push(format!("format: skipped ({reason})"));
+        false
+    })
+}
+
+struct FormatInput {
+    text: String,
+    encoding: DetectedEncoding,
+    has_bom: bool,
+    eol: &'static str,
+}
+
+fn format_input(plan: &PlannedWrite) -> Option<FormatInput> {
     let orig_decoded = plan.source.bytes().and_then(|orig| {
         decode_text_buffer_with_gb_fallback(orig, &plan.rel_path, RequestedEncoding::Auto, true)
             .ok()
@@ -819,11 +846,8 @@ fn format_single_plan(
     let hint = orig_decoded.as_ref().map_or(RequestedEncoding::Auto, |d| {
         requested_encoding_hint(d.encoding)
     });
-    let Ok(new_decoded) =
-        decode_text_buffer_with_gb_fallback(&plan.new_bytes, &plan.rel_path, hint, true)
-    else {
-        return false;
-    };
+    let new_decoded =
+        decode_text_buffer_with_gb_fallback(&plan.new_bytes, &plan.rel_path, hint, true).ok()?;
 
     let (target_encoding, target_has_bom) = match orig_decoded.as_ref() {
         Some(orig) => (orig.encoding, orig.has_bom),
@@ -839,58 +863,53 @@ fn format_single_plan(
     let utf8_input = if new_decoded.raw_content.as_bytes().contains(&b'\r') {
         new_decoded.raw_content.replace("\r\n", "\n")
     } else {
-        new_decoded.raw_content.clone()
+        new_decoded.raw_content
     };
+    Some(FormatInput {
+        text: utf8_input,
+        encoding: target_encoding,
+        has_bom: target_has_bom,
+        eol: target_eol,
+    })
+}
 
-    let (outcome, tool_label) = execute_formatter(&spec, effective_root, &utf8_input, cancel);
-    let stdout_bytes = match outcome {
-        RunFormatterResult::Formatted(bytes) => bytes,
-        RunFormatterResult::Skipped(reason) => {
-            plan.match_notes.push(format!("format: skipped ({reason})"));
-            return false;
-        }
-    };
+fn formatted_text<'a>(bytes: &'a [u8], label: &str) -> Result<&'a str, String> {
+    let raw =
+        std::str::from_utf8(bytes).map_err(|_| format!("{label} emitted non-UTF-8 output"))?;
+    Ok(raw.strip_prefix('\u{FEFF}').unwrap_or(raw))
+}
 
-    let Ok(formatted_raw) = String::from_utf8(stdout_bytes) else {
-        plan.match_notes.push(format!(
-            "format: skipped ({tool_label} emitted non-UTF-8 output)"
-        ));
-        return false;
-    };
-    let formatted_body = formatted_raw
-        .strip_prefix('\u{FEFF}')
-        .unwrap_or(&formatted_raw);
+fn apply_formatted(
+    plan: &mut PlannedWrite,
+    input: FormatInput,
+    tool_label: &str,
+    formatted_body: &str,
+) -> Result<bool, String> {
     let formatted_norm = if formatted_body.as_bytes().contains(&b'\r') {
         formatted_body.replace("\r\n", "\n")
     } else {
         formatted_body.to_string()
     };
-    let formatted_with_eol = if target_eol == "\r\n" {
-        formatted_norm.replace('\n', "\r\n")
+    let crlf;
+    let formatted_with_eol = if input.eol == "\r\n" {
+        crlf = formatted_norm.replace('\n', "\r\n");
+        &crlf
     } else {
-        formatted_norm.clone()
+        &formatted_norm
     };
-
-    let encoded = match encode_text_buffer_strict(
-        &formatted_with_eol,
-        target_encoding,
-        target_has_bom,
+    let encoded = encode_text_buffer_strict(
+        formatted_with_eol,
+        input.encoding,
+        input.has_bom,
         &plan.rel_path,
-    ) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            plan.match_notes
-                .push(format!("format: skipped (re-encode failed: {err})"));
-            return false;
-        }
-    };
+    )
+    .map_err(|err| format!("re-encode failed: {err}"))?;
 
     // UTF-16, BOM and CRLF can expand stdout past the rollback read limit.
     if encoded.len() as u64 > MAX_EDIT_FILE_BYTES {
-        plan.match_notes.push(format!(
-            "format: skipped ({tool_label} output exceeds size limit after re-encoding)"
+        return Err(format!(
+            "{tool_label} output exceeds size limit after re-encoding"
         ));
-        return false;
     }
     let changed = plan.new_bytes != encoded;
     plan.new_bytes = encoded;
@@ -904,7 +923,7 @@ fn format_single_plan(
         plan.is_no_op = true;
     }
     plan.match_notes.push(format!("formatted: {tool_label}"));
-    changed
+    Ok(changed)
 }
 
 /// Runs best-effort pre-commit formatting on planned non-delete text writes outside any file locks.

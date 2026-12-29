@@ -8,7 +8,7 @@ use crate::commit::cas::{
 use crate::commit::file_lock::{
     LockAcquireError, acquire_commit, acquire_for_plans_cancellable, dispatch_commit,
 };
-use crate::commit::transaction::{CommitReceipt, commit_planned_writes_cancellable};
+use crate::commit::transaction::{CommitReceipt, commit_planned_writes_checked};
 use crate::parse::validation::prepare_request_batch;
 use crate::plan::planner::plan_batch_entries_indexed;
 use crate::plan::sig_impact::{collect_exported_sig_deltas, prefetch_cached_old_symbols};
@@ -179,15 +179,29 @@ pub(super) async fn run_transaction(
     if services.cancel.is_some_and(CancellationToken::is_cancelled) {
         return cancelled_before_commit_output(verify_status, max_bytes);
     }
-    let (plans, mut errors) = plan_batch_entries_indexed(
-        &batch.all_entries,
-        plan::planner::HunkOptions {
-            strict_rev: batch.strict_rev,
-            analyzer: ast_analyzer.as_deref(),
-            cancel: services.cancel,
+    // Candidate commits only re-authorize the saved plan. No second edit
+    // search, formatter invocation, or test run is allowed on this path.
+    let bound = match &mut progress.preverify {
+        Some(state) => match state.begin(&batch, auto_mark, services) {
+            Ok(bound) => bound,
+            Err(err) => return format_abort_result(&[err], false, max_bytes),
         },
-        conflicts,
-    );
+        None => None,
+    };
+    let (plans, mut errors, guard) = if let Some((plans, guard)) = bound {
+        (plans, Vec::new(), Some(guard))
+    } else {
+        let (plans, errors) = plan_batch_entries_indexed(
+            &batch.all_entries,
+            plan::planner::HunkOptions {
+                strict_rev: batch.strict_rev,
+                analyzer: ast_analyzer.as_deref(),
+                cancel: services.cancel,
+            },
+            conflicts,
+        );
+        (plans, errors, None)
+    };
     if !errors.is_empty()
         && let Some(engine) = workspace_engine
     {
@@ -266,7 +280,32 @@ pub(super) async fn run_transaction(
     };
 
     let skipped_format = batch.format && batch.dry_run && !preview_format;
-    if batch.format && !skipped_format {
+    if let Some(state) = &mut progress.preverify {
+        if batch.dry_run {
+            let (baseline, formatted) = match state
+                .prepare(&batch, &mut active_plans, services.cancel)
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(err) => return format_abort_result(&[err], false, max_bytes),
+            };
+            if formatted {
+                (active_plans, syntax_warnings) = match check_syntax(active_plans) {
+                    Ok(checked) => checked,
+                    Err(output) => return output,
+                };
+            }
+            if let Err(err) = state
+                .verify(&batch, &active_plans, baseline, services.cancel)
+                .await
+            {
+                return format_abort_result(&[err], false, max_bytes);
+            }
+            if let Err(err) = state.remember(&batch, &active_plans, auto_mark, max_bytes) {
+                return format_abort_result(&[err], false, max_bytes);
+            }
+        }
+    } else if batch.format && !skipped_format {
         if services.cancel.is_some_and(CancellationToken::is_cancelled) {
             return cancelled_before_commit_output(verify_status, max_bytes);
         }
@@ -321,7 +360,9 @@ pub(super) async fn run_transaction(
         }
     }
 
-    if (batch.dry_run && !batch.best_effort && !skipped_format) || expected_plan.is_some() {
+    if progress.preverify.is_none()
+        && ((batch.dry_run && !batch.best_effort && !skipped_format) || expected_plan.is_some())
+    {
         let id = match plan::binding::plan_id(
             &batch,
             auto_mark,
@@ -377,7 +418,10 @@ pub(super) async fn run_transaction(
         } else {
             None
         };
-        let acquire = acquire_commit(&active_plans, auto_mark);
+        let dependencies = guard
+            .as_ref()
+            .map_or(&[][..], |g| g.dependencies.as_slice());
+        let acquire = acquire_commit(&active_plans, dependencies, auto_mark);
         let reservation = if let Some(cancel) = services.cancel {
             tokio::select! {
                 biased;
@@ -399,16 +443,37 @@ pub(super) async fn run_transaction(
             let Some(_guard) = reservation.enter(&cancel_bg) else {
                 return Err(cancelled_before_commit_output(verify_status, max_bytes));
             };
-            let _file_locks = match acquire_for_plans_cancellable(&active_plans, Some(&cancel_bg)) {
+            if let Some(guard) = &guard {
+                guard
+                    .require_fresh()
+                    .map_err(|err| format_abort_result(&[err], false, max_bytes))?;
+            }
+            let dependencies = guard
+                .as_ref()
+                .map_or(&[][..], |g| g.dependencies.as_slice());
+            let _file_locks = match acquire_for_plans_cancellable(
+                &active_plans,
+                dependencies,
+                Some(&cancel_bg),
+            ) {
                 Ok(locks) => locks,
                 Err(LockAcquireError::Cancelled) => {
                     return Err(cancelled_before_commit_output(verify_status, max_bytes));
                 }
                 Err(LockAcquireError::Failed(lock_err)) => {
-                    return Err(format_abort_result(&[lock_err], best_effort, max_bytes));
+                    let reason = guard
+                        .as_ref()
+                        .and_then(|g| g.require_fresh().err())
+                        .unwrap_or(lock_err);
+                    return Err(format_abort_result(&[reason], best_effort, max_bytes));
                 }
             };
 
+            let _pins = guard
+                .as_ref()
+                .map(|g| g.pin(&cancel_bg))
+                .transpose()
+                .map_err(|err| format_abort_result(&[err], false, max_bytes))?;
             let mut check = verify_plans_unchanged_on_disk_cancellable(
                 active_plans,
                 &conflicts_bg,
@@ -420,13 +485,19 @@ pub(super) async fn run_transaction(
             if cancel_bg.is_cancelled() {
                 return Err(cancelled_before_commit_output(verify_status, max_bytes));
             }
+            let record_drift = |_: &ToolOutput| {
+                if let Some(guard) = &guard {
+                    guard.record_drift(&cancel_bg, false);
+                }
+            };
             let active_plans = apply_lock_check(
                 check,
                 best_effort,
                 max_bytes,
                 &mut errors,
                 &mut syntax_warnings,
-            )?;
+            )
+            .inspect_err(record_drift)?;
 
             let boundary_policy = LockBoundaryPolicy {
                 writable_roots: (!allow_outside_cwd).then_some(&writable_roots),
@@ -438,14 +509,26 @@ pub(super) async fn run_transaction(
                 max_bytes,
                 &mut errors,
                 &mut syntax_warnings,
-            )?;
+            )
+            .inspect_err(record_drift)?;
 
             if cancel_bg.is_cancelled() {
                 return Err(cancelled_before_commit_output(verify_status, max_bytes));
             }
 
-            let committed =
-                commit_planned_writes_cancellable(&active_plans, &conflicts_bg, Some(&cancel_bg));
+            let committed = commit_planned_writes_checked(
+                &active_plans,
+                &conflicts_bg,
+                Some(&cancel_bg),
+                || {
+                    if let Some(guard) = &guard {
+                        guard
+                            .check(true, &cancel_bg)
+                            .map_err(std::io::Error::other)?;
+                    }
+                    Ok(())
+                },
+            );
             // The snapshot predates the write. Publish its anchor before recording this
             // transaction, only if the commit succeeded or rollback left uncertain effects.
             let mark_note = mark
@@ -460,6 +543,9 @@ pub(super) async fn run_transaction(
             let mut receipt = committed.map_err(|commit_err| {
                 // A clean rollback can still follow an external CAS change or a
                 // parallel swap. Invalidate both sides after releasing the locks.
+                if let Some(guard) = &guard {
+                    guard.record_drift(&cancel_bg, !commit_err.rollback_failures.is_empty());
+                }
                 if commit_err.rollback_failures.is_empty()
                     && let Some(notice) = &mut stale
                 {

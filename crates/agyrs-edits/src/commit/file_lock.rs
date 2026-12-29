@@ -47,26 +47,35 @@ pub(crate) enum CommitGuard {
     },
 }
 
-fn replacement_slots(plans: &[PlannedWrite]) -> Option<Vec<usize>> {
-    let mut slots = Vec::with_capacity(plans.len());
+fn shared_slot(path: &Path) -> Option<usize> {
+    let spelling = path.to_str()?;
+    if !path.is_absolute()
+        || is_windows_unc_path(spelling)
+        || spelling.contains('~')
+        // Staging and recovery siblings belong to another transaction's lock set.
+        || path.file_name()?.to_str()?.to_ascii_lowercase().contains(".agy-")
+    {
+        return None;
+    }
+    Some(slot_for_entry(path))
+}
+
+fn replacement_slots(plans: &[PlannedWrite], dependencies: &[PathBuf]) -> Option<Vec<usize>> {
+    let mut slots = Vec::with_capacity(plans.len() + dependencies.len());
     for plan in plans.iter().filter(|plan| plan.needs_snapshot_check()) {
         // Text edits follow links to the canonical write target. Atomic replacement
         // changes the file ID, so serialize by directory entry across replacements.
-        let path = &plan.write_target_path;
-        let spelling = path.to_str()?;
         if !matches!(plan.op, PlanOp::Write { created: false })
             || !matches!(plan.source, DiskSnapshot::RegularFile { .. })
             || plan.replace_symlink_entry
             || plan.restore_link.is_some()
-            || !path.is_absolute()
-            || is_windows_unc_path(spelling)
-            || spelling.contains('~')
-            // Staging and recovery siblings belong to another transaction's lock set.
-            || path.file_name()?.to_str()?.to_ascii_lowercase().contains(".agy-")
         {
             return None;
         }
-        slots.push(slot_for_entry(path));
+        slots.push(shared_slot(&plan.write_target_path)?);
+    }
+    for path in dependencies {
+        slots.push(shared_slot(path)?);
     }
     slots.sort_unstable();
     slots.dedup();
@@ -75,8 +84,12 @@ fn replacement_slots(plans: &[PlannedWrite]) -> Option<Vec<usize>> {
 
 /// Reserve distinct slots in ascending order before dispatch. Exclusive operations
 /// never wait for slots, and no queued blocking task owns the gate.
-pub(crate) async fn acquire_commit(plans: &[PlannedWrite], auto_mark: bool) -> CommitReservation {
-    if !auto_mark && let Some(slots) = replacement_slots(plans) {
+pub(crate) async fn acquire_commit(
+    plans: &[PlannedWrite],
+    dependencies: &[PathBuf],
+    auto_mark: bool,
+) -> CommitReservation {
+    if !auto_mark && let Some(slots) = replacement_slots(plans, dependencies) {
         let mut held = Vec::with_capacity(slots.len());
         for slot in slots {
             held.push(COMMIT_SLOTS[slot].lock().await);
@@ -214,10 +227,15 @@ pub(crate) fn collect_plan_lock_paths(plans: &[PlannedWrite]) -> Vec<PathBuf> {
 
 pub(crate) fn acquire_for_plans_cancellable(
     plans: &[PlannedWrite],
+    dependencies: &[PathBuf],
     cancel: Option<&CancellationToken>,
 ) -> Result<FileLockGuard, LockAcquireError> {
     let owned = collect_plan_lock_paths(plans);
-    let refs: Vec<&Path> = owned.iter().map(PathBuf::as_path).collect();
+    let refs: Vec<&Path> = owned
+        .iter()
+        .chain(dependencies)
+        .map(PathBuf::as_path)
+        .collect();
     acquire_for_paths_with_timeout_cancellable(&refs, DEFAULT_LOCK_TIMEOUT, cancel)
 }
 

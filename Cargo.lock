@@ -84,6 +84,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml_edit",
+ "uuid",
 ]
 
 [[package]]

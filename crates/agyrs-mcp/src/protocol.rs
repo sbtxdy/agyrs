@@ -519,8 +519,10 @@ impl CodeTools {
         name: &str,
         args: Map<String, Value>,
         cwd: Option<PathBuf>,
-        overrides: ToolCallOverrides,
+        mut overrides: ToolCallOverrides,
     ) -> Result<ToolOutput, IpcDispatchRejection> {
+        // Only a direct MCP call may issue or consume a resident edit candidate.
+        overrides.mcp_response = false;
         let Some(tool) = self.find_ipc_tool(name) else {
             return Err(IpcDispatchRejection::ToolNotEnabled);
         };

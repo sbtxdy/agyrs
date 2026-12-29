@@ -20,7 +20,11 @@ pub use journal::{
 mod lock_diagnostics;
 mod parse;
 mod plan;
+mod preverify;
 mod preview_cache;
+pub use preverify::{
+    MAX_PREVERIFY_FILES, PREVERIFY_KEYS, RESIDENT_EDIT_KEYS, cached_candidate_base,
+};
 pub use preview_cache::cached_base as cached_preview_base;
 mod render;
 mod services;
@@ -101,6 +105,35 @@ pub async fn run_apply_edits_with_services_and_mutation(
     services
         .entered_at
         .get_or_insert_with(std::time::Instant::now);
+    // Route by field presence before parsing ordinary edits. Even null or
+    // malformed candidate requests must never fall through to a direct write.
+    if RESIDENT_EDIT_KEYS
+        .iter()
+        .any(|key| args.get(*key).is_some())
+    {
+        let (request, state) = match preverify::open(args, base_cwd, config, services) {
+            Ok(parsed) => parsed,
+            Err(out) => {
+                return (
+                    without_edits(clamp_output_to_bytes(out, config.inline_max_bytes), false),
+                    MutationSet::default(),
+                );
+            }
+        };
+        return run_apply_edits_request_inner(
+            request,
+            base_cwd,
+            config,
+            ast_analyzer,
+            false,
+            services,
+            TransactionProgress {
+                preverify: Some(state),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
     let verify_present = args.get("verify").is_some_and(|value| !value.is_null())
         || args.get("verify_cwd").is_some_and(|value| !value.is_null());
     let format_requested = args.get("format").and_then(Value::as_bool) == Some(true);
@@ -148,7 +181,10 @@ pub async fn run_apply_edits_with_services_and_mutation(
         ast_analyzer,
         is_outside_cwd_write_allowed(),
         services,
-        preview_edits,
+        TransactionProgress {
+            preview_edits,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -215,7 +251,7 @@ pub async fn run_apply_edits_request_with_services_and_mutation(
         ast_analyzer,
         is_outside_cwd_write_allowed(),
         services,
-        None,
+        TransactionProgress::default(),
     )
     .await
 }
@@ -265,7 +301,7 @@ pub(crate) async fn run_apply_edits_with_outside_cwd(
         None,
         allow_outside_cwd,
         EditServices::default(),
-        None,
+        TransactionProgress::default(),
     )
     .await
     .0
@@ -273,6 +309,7 @@ pub(crate) async fn run_apply_edits_with_outside_cwd(
 
 #[derive(Default)]
 struct TransactionProgress {
+    preverify: Option<Box<preverify::State>>,
     conflicts: lock_diagnostics::LockConflicts,
     plan_id: Option<String>,
     preview_edits: Option<Value>,
@@ -291,7 +328,7 @@ async fn run_apply_edits_request_inner(
     ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
     allow_outside_cwd: bool,
     services: EditServices<'_>,
-    preview_edits: Option<Value>,
+    mut progress: TransactionProgress,
 ) -> (ToolOutput, MutationSet) {
     if let Some(out) = check_execution_permission(
         services.command_execution_allowed,
@@ -335,10 +372,6 @@ async fn run_apply_edits_request_inner(
     }
     let dry_run = request.dry_run;
     let committing_preview = request.plan_id.is_some();
-    let mut progress = TransactionProgress {
-        preview_edits,
-        ..Default::default()
-    };
     let out = transaction_runner::run_transaction(
         request,
         base_cwd,
@@ -386,6 +419,11 @@ async fn run_apply_edits_request_inner(
         .conflicts
         .annotate(out, services.lock_diagnostics, config.inline_max_bytes)
         .await;
+    let out = if let Some(state) = progress.preverify {
+        state.finish(out, dry_run, services, config.inline_max_bytes)
+    } else {
+        out
+    };
     let out = render::format::fit_edit_receipt(out, config.inline_max_bytes);
     let out = if let Some((result, clipped)) = progress.verify_log {
         with_log_reference(out, result, clipped, config.inline_max_bytes)

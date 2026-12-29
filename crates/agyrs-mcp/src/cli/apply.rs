@@ -615,6 +615,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apply_cli_rejects_resident_edit_fields_before_ipc_or_local_fallback() {
+        let args = vec_s(&["--json-stdin"]);
+        for &key in agyrs_edits::RESIDENT_EDIT_KEYS {
+            let mut input = json!({"edits":[{"path":"a.txt","create":"new"}]});
+            input[key] = Value::Null;
+            let PrepareApplyOutcome::Immediate(out) =
+                prepare_apply_cli(&args, Some(&input.to_string()), true)
+                    .await
+                    .expect("parsed JSON")
+            else {
+                panic!("{key} was dropped from a direct write");
+            };
+            assert_ne!(out.exit_code, 0);
+            assert!(out.stderr.contains(key), "{}", out.stderr);
+        }
+    }
+
+    #[tokio::test]
     async fn apply_cli_short_inputs_keep_json_and_literal_semantics() {
         let base =
             std::env::temp_dir().join(format!("agyrs-apply-cli-short-{}", std::process::id()));
