@@ -1,6 +1,7 @@
-//! Start a pipe-backed language server under a private job before it can spawn helpers.
+//! Start a fixed command or pipe-backed language server under a private kill-on-close job.
 use super::handle::{OwnedHandle, last_error_code, last_os_error, win32_error};
 use super::job::{CommandJob, ServerJob};
+use super::spawn::{SpawnSpec, SpawnedProcess};
 use std::io;
 use std::mem::size_of;
 use tokio::process::{Child, Command};
@@ -14,13 +15,38 @@ use windows_sys::Win32::System::Threading::{
     THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-/// Spawn with Tokio's original pipe and argument handling. Dropping the returned
-/// job terminates the entire tree, even if the original child has already exited.
-pub fn spawn_in_job(command: &mut Command) -> io::Result<(Child, CommandJob)> {
+fn private_job() -> io::Result<CommandJob> {
     // Even if the launcher dies between spawn and assignment, Windows reaps the
     // suspended child via the outer job inherited at creation.
     ServerJob::ensure_attached().map_err(io::Error::other)?;
-    let job = CommandJob::kill_on_close()?;
+    CommandJob::kill_on_close()
+}
+
+impl SpawnSpec {
+    /// Run a fixed native command with explicit paths and environment. The
+    /// last job handle kills the whole tree, including on cancellation. Keep
+    /// the outer job for the suspended fallback's pre-assignment window.
+    pub fn spawn_managed(&self) -> io::Result<SpawnedProcess> {
+        if !self.use_job
+            || self.env.is_empty()
+            || !self.executable.is_absolute()
+            || !self.cwd.is_absolute()
+            || self.executable.to_str().is_none()
+            || self.cwd.to_str().is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "managed launch requires a job, explicit environment and absolute Unicode paths",
+            ));
+        }
+        self.spawn_bound(private_job()?)
+    }
+}
+
+/// Spawn with Tokio's original pipe and argument handling. Dropping the returned
+/// job terminates the entire tree, even if the original child has already exited.
+pub fn spawn_in_job(command: &mut Command) -> io::Result<(Child, CommandJob)> {
+    let job = private_job()?;
     let mut child = command
         .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
         .kill_on_drop(true)

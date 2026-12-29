@@ -135,6 +135,69 @@ fn spawn_process_captures_stdout_stderr_and_stdin() {
     assert!(echoed.contains("piped-line"), "echoed was: {echoed:?}");
 }
 
+#[test]
+fn managed_launch_requires_explicit_environment_and_reaps_the_tree_on_drop() {
+    use crate::win32::{is_same_process_alive, process_creation_time_100ns};
+    use std::time::{Duration, Instant};
+
+    let root = std::env::var("SystemRoot").unwrap();
+    let mut spec = SpawnSpec {
+        executable: PathBuf::from(&root).join("System32").join("cmd.exe"),
+        args: vec![
+            "/d".into(),
+            "/c".into(),
+            "findstr.exe".into(),
+            "needle".into(),
+        ],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: true,
+        merge_stderr: false,
+        use_job: true,
+    };
+    assert_eq!(
+        spec.spawn_managed().unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    spec.env.push(("SystemRoot".into(), root));
+    spec.use_job = false;
+    assert_eq!(
+        spec.spawn_managed().unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    spec.use_job = true;
+    let mut child = spec.spawn_managed().expect("managed cmd");
+    let job = child.job.take().expect("kill-on-close job");
+    assert_eq!(job.contains_pid(child.pid), Some(true));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let descendant = loop {
+        if let Some(pid) = job
+            .job_pids()
+            .unwrap()
+            .into_iter()
+            .find(|pid| *pid != child.pid)
+            && let Some(created) = process_creation_time_100ns(pid)
+        {
+            break (pid, created);
+        }
+        assert!(Instant::now() < deadline, "findstr did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(is_same_process_alive(descendant.0, descendant.1));
+    // Leave stdin open. Only closing the job can release both processes.
+    drop(job);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.process_handle.try_wait_process().unwrap().is_none()
+        || is_same_process_alive(descendant.0, descendant.1)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "managed process outlived its job"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn spawn_waiting_findstr(private_console: bool) -> SpawnedProcess {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let spec = SpawnSpec {

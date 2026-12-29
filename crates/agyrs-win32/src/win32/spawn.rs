@@ -337,7 +337,11 @@ impl SpawnSpec {
     /// Request a private hidden console only when the caller can send `CTRL_BREAK_EVENT`.
     /// Job membership and redirected standard handles are independent of console allocation.
     pub fn spawn(&self, private_console: bool) -> io::Result<SpawnedProcess> {
-        spawn_process_inner(self, private_console, CmdLineMode::Win32Args)
+        spawn_process_inner(self, private_console, CmdLineMode::Win32Args, None)
+    }
+
+    pub(super) fn spawn_bound(&self, job: CommandJob) -> io::Result<SpawnedProcess> {
+        spawn_process_inner(self, false, CmdLineMode::Win32Args, Some(job))
     }
 
     /// Launch a verbatim cmd.exe command with the same console policy as [`Self::spawn`].
@@ -347,7 +351,12 @@ impl SpawnSpec {
         private_console: bool,
     ) -> io::Result<SpawnedProcess> {
         ensure_no_interior_nul(command, "command")?;
-        spawn_process_inner(self, private_console, CmdLineMode::CmdCommand(command))
+        spawn_process_inner(
+            self,
+            private_console,
+            CmdLineMode::CmdCommand(command),
+            None,
+        )
     }
 
     /// Launch a quoted batch shim with the same console policy as [`Self::spawn`].
@@ -361,6 +370,7 @@ impl SpawnSpec {
             self,
             private_console,
             CmdLineMode::PrebuiltCmdLine(&cmdline),
+            None,
         )
     }
 }
@@ -393,6 +403,7 @@ fn spawn_process_inner(
     spec: &SpawnSpec,
     private_console: bool,
     mode: CmdLineMode<'_>,
+    mut job: Option<CommandJob>,
 ) -> io::Result<SpawnedProcess> {
     ensure_os_str_no_interior_nul(spec.executable.as_os_str(), "executable")?;
     ensure_os_str_no_interior_nul(spec.cwd.as_os_str(), "cwd")?;
@@ -473,7 +484,9 @@ fn spawn_process_inner(
         (Some(read_end), Some(write_end))
     };
 
-    let mut job = spec.use_job.then(CommandJob::create).transpose()?;
+    if spec.use_job && job.is_none() {
+        job = Some(CommandJob::create()?);
+    }
 
     // Hold SPAWN_INHERIT_LOCK while child stdio handles are inheritable through CreateProcessW
     // and drop all child-side handles before unlocking so concurrent spawns never leak pipes.

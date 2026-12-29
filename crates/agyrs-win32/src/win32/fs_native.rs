@@ -111,6 +111,79 @@ pub fn mark_file_for_deletion(file: &std::fs::File) -> io::Result<()> {
     Ok(())
 }
 
+/// Pin the default stream of a single-link disk file, excluding writes and
+/// deletion for the lifetime of the handle. The caller pins ancestor directories.
+pub fn pin_plain_file(path: &Path) -> io::Result<std::fs::File> {
+    let file = std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    check_plain_file(&file)?;
+    Ok(file)
+}
+
+/// Require one regular, unencrypted file with only its default data stream.
+/// Callers open the file with FILE_FLAG_OPEN_REPARSE_POINT to reject links.
+pub fn check_plain_file(file: &std::fs::File) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_ENCRYPTED, FILE_TYPE_DISK, FileStreamInfo, GetFileType,
+    };
+
+    let handle = file.as_raw_handle();
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns this live handle for the duration of the query.
+    if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+        return Err(io::Error::other("Expected a regular disk file"));
+    }
+    // SAFETY: the handle is live and info is a writable buffer of the required type.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(last_os_error());
+    }
+    if info.nNumberOfLinks != 1
+        || info.dwFileAttributes
+            & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_ENCRYPTED)
+            != 0
+    {
+        return Err(io::Error::other(
+            "Expected an unencrypted regular file without hard links or reparse points",
+        ));
+    }
+
+    // FILE_STREAM_INFO with room for just the unnamed stream. Any extra
+    // stream or inability to enumerate streams makes a byte-only copy unsafe.
+    #[derive(Default)]
+    #[repr(C)]
+    struct SingleStream {
+        next: u32,
+        name_bytes: u32,
+        size: i64,
+        allocation: i64,
+        name: [u16; 7],
+    }
+    let mut stream = SingleStream::default();
+    // SAFETY: the live handle is borrowed, and this aligned, writable buffer
+    // has the FILE_STREAM_INFO layout and the exact advertised byte count.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileStreamInfo,
+            (&raw mut stream).cast(),
+            size_of::<SingleStream>() as u32,
+        )
+    };
+    if ok == 0
+        || stream.next != 0
+        || stream.name_bytes != std::mem::size_of_val(&stream.name) as u32
+        || !stream.name.into_iter().eq("::$DATA".encode_utf16())
+    {
+        return Err(io::Error::other(
+            "File has alternate data streams or its streams could not be checked",
+        ));
+    }
+    Ok(())
+}
+
 /// Bind cached bytes to the open file's volume, identity and metadata change time.
 pub fn file_change_stamp(file: &std::fs::File) -> Option<[u64; 3]> {
     let handle = file.as_raw_handle();
@@ -460,14 +533,27 @@ pub fn replace_file_posix(src: &Path, dst: &Path) -> io::Result<()> {
 
 /// With replacement disabled the OS checks destination absence as part of the rename.
 pub fn rename_file_posix(src: &Path, dst: &Path, replace_existing: bool) -> io::Result<()> {
+    rename_file_posix_checked(src, dst, replace_existing, || Ok(()))
+}
+
+/// Run the caller's last check only if this filesystem requires MoveFileExW.
+/// A destination reader can stay open through FileRenameInfoEx but must close
+/// before the legacy replacement, even when it grants FILE_SHARE_DELETE.
+pub fn rename_file_posix_checked(
+    src: &Path,
+    dst: &Path,
+    replace_existing: bool,
+    before_move: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     if dst.as_os_str().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "destination path must not be empty",
         ));
     }
-    let src_wide = to_win32_path_wide_null(src)?;
-    let dst_wide_null = to_full_path_wide_null(dst)?;
+    let names = RenamePaths::new(src, dst)?;
+    let src_wide = &names.src;
+    let dst_wide_null = &names.dst;
     let dst_units_no_nul = dst_wide_null.len().saturating_sub(1);
     if dst_units_no_nul == 0 {
         return Err(io::Error::new(
@@ -532,6 +618,7 @@ pub fn rename_file_posix(src: &Path, dst: &Path, replace_existing: bool) -> io::
         };
         // SAFETY: Ownership transfers exclusively to `OwnedHandle`.
         let handle = unsafe { OwnedHandle::from_raw(raw) }.ok_or_else(last_os_error)?;
+
         // SAFETY: `handle` has `DELETE` access and `buf` holds a valid `FILE_RENAME_INFO` of `total_bytes_u32`.
         let ok = unsafe {
             SetFileInformationByHandle(
@@ -547,13 +634,39 @@ pub fn rename_file_posix(src: &Path, dst: &Path, replace_existing: bool) -> io::
         last_error_code()
     };
 
-    if should_fallback_to_move_file_ex(rename_err) {
-        // SAFETY: Both `src_wide` and `dst_wide_null` are NUL-terminated UTF-16 paths and the
-        // `DELETE` handle on `src` was closed above.
+    names.fallback(rename_err, replace_existing, before_move)
+}
+
+// Both APIs use exactly the same prepared paths, even if the process cwd changes.
+struct RenamePaths {
+    src: Vec<u16>,
+    dst: Vec<u16>,
+}
+
+impl RenamePaths {
+    fn new(src: &Path, dst: &Path) -> io::Result<Self> {
+        Ok(Self {
+            src: to_win32_path_wide_null(src)?,
+            dst: to_full_path_wide_null(dst)?,
+        })
+    }
+
+    fn fallback(
+        &self,
+        rename_err: u32,
+        replace_existing: bool,
+        before_move: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !should_fallback_to_move_file_ex(rename_err) {
+            return Err(win32_error(rename_err));
+        }
+        before_move()?;
+        // SAFETY: RenamePaths retains both NUL-terminated UTF-16 paths. The
+        // primary attempt released its DELETE handle before this call.
         let ok = unsafe {
             MoveFileExW(
-                src_wide.as_ptr(),
-                dst_wide_null.as_ptr(),
+                self.src.as_ptr(),
+                self.dst.as_ptr(),
                 if replace_existing {
                     MOVEFILE_REPLACE_EXISTING
                 } else {
@@ -561,13 +674,11 @@ pub fn rename_file_posix(src: &Path, dst: &Path, replace_existing: bool) -> io::
                 },
             )
         };
-        if ok != 0 {
-            return Ok(());
+        if ok == 0 {
+            return Err(last_os_error());
         }
-        return Err(last_os_error());
+        Ok(())
     }
-
-    Err(win32_error(rename_err))
 }
 
 #[cfg(test)]
@@ -582,6 +693,48 @@ mod tests {
         assert!(should_fallback_to_move_file_ex(ERROR_INVALID_FLAGS));
         assert!(!should_fallback_to_move_file_ex(ERROR_SHARING_VIOLATION));
         assert!(!should_fallback_to_move_file_ex(ERROR_ACCESS_DENIED));
+    }
+
+    #[test]
+    fn legacy_replacement_honors_the_final_check_and_releases_the_destination() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("agyrs-legacy-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let src = dir.join("staged");
+        let dst = dir.join("target");
+        fs::write(&src, b"ours").unwrap();
+        fs::write(&dst, b"seed").unwrap();
+        let mut pin = Some(
+            File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&dst)
+                .unwrap(),
+        );
+
+        // Force only the reported error, then use the real legacy Windows API.
+        let names = RenamePaths::new(&src, &dst).unwrap();
+        let refused = names
+            .fallback(ERROR_INVALID_PARAMETER, true, || {
+                Err(io::Error::other("drift"))
+            })
+            .expect_err("failed recheck must prevent the legacy call");
+        assert_eq!(refused.to_string(), "drift");
+        assert_eq!(fs::read(&src).unwrap(), b"ours");
+        assert_eq!(fs::read(&dst).unwrap(), b"seed");
+
+        names
+            .fallback(ERROR_INVALID_PARAMETER, true, || {
+                drop(pin.take().expect("still pinned at legacy handoff"));
+                Ok(())
+            })
+            .expect("release before MoveFileExW");
+        assert!(pin.is_none() && !src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"ours");
+        fs::remove_file(dst).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

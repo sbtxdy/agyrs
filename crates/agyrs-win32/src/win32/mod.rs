@@ -39,9 +39,9 @@ pub use file_locks::{
     query_file_locks, query_path_locks,
 };
 pub use fs_native::{
-    FileSnapshot, WinFileIdentity, create_new_for_publish, file_change_stamp,
-    file_identity_and_links, file_snapshot, long_path_name, mark_file_for_deletion,
-    rename_file_posix, replace_file_posix, windows_case_key,
+    FileSnapshot, WinFileIdentity, check_plain_file, create_new_for_publish, file_change_stamp,
+    file_identity_and_links, file_snapshot, long_path_name, mark_file_for_deletion, pin_plain_file,
+    rename_file_posix, rename_file_posix_checked, replace_file_posix, windows_case_key,
 };
 pub use handle::OwnedHandle;
 pub use iocp_pipe::OverlappedPipe;

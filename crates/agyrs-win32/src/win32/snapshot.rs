@@ -22,8 +22,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
 };
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 
@@ -182,6 +182,19 @@ impl SnapshotDirectory {
     /// Set TokenUser as owner at creation. Elevated tokens can otherwise default
     /// to Administrators even when inheriting the correct directory DACL.
     pub fn create_staged_file(&self, path: &Path) -> io::Result<File> {
+        self.create_private_file(path, FILE_FLAG_OPEN_REPARSE_POINT)
+    }
+
+    /// Keep copied inputs readable until the last handle closes. Windows also
+    /// releases them if the server exits without running Rust destructors.
+    pub fn create_scratch_file(&self, path: &Path) -> io::Result<File> {
+        self.create_private_file(
+            path,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE,
+        )
+    }
+
+    fn create_private_file(&self, path: &Path, flags: u32) -> io::Result<File> {
         let path = to_win32_path_wide_null(path)?;
         let descriptor = private_descriptor(&self.sid, false)?;
         let attrs = descriptor.attributes();
@@ -193,7 +206,7 @@ impl SnapshotDirectory {
                 FILE_SHARE_READ,
                 &attrs,
                 CREATE_NEW,
-                FILE_FLAG_OPEN_REPARSE_POINT,
+                flags,
                 ptr::null_mut(),
             )
         };
