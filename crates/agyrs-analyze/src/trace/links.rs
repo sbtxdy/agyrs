@@ -99,7 +99,9 @@ impl LinkCache {
 struct Snapshot {
     root: PathBuf,
     inputs: SnapshotInputs,
-    callers: Vec<ResolvedCalls>,
+    callers: Box<[CallEnds]>,
+    edges: Box<[Edge]>,
+    issues: Box<[&'static str]>,
     bytes: usize,
 }
 
@@ -137,13 +139,35 @@ struct FileInputs {
     syntax: Arc<[CallFunction]>,
 }
 
-struct ResolvedCalls {
-    outgoing: Box<[Edge]>,
-    incoming: Box<[Edge]>,
-    issues: Box<[&'static str]>,
+// Each slot appends its outgoing then incoming edges in traversal order.
+// The previous slot's ends are this slot's starts, including for empty lists.
+#[derive(Clone, Copy, Default)]
+struct CallEnds {
+    outgoing: usize,
+    incoming: usize,
+    issues: usize,
+}
+
+struct ResolvedCalls<'a> {
+    outgoing: &'a [Edge],
+    incoming: &'a [Edge],
+    issues: &'a [&'static str],
 }
 
 impl Snapshot {
+    fn calls(&self, caller: usize) -> ResolvedCalls<'_> {
+        let start = caller
+            .checked_sub(1)
+            .map(|prev| self.callers[prev])
+            .unwrap_or_default();
+        let end = self.callers[caller];
+        ResolvedCalls {
+            outgoing: &self.edges[start.incoming..end.outgoing],
+            incoming: &self.edges[end.outgoing..end.incoming],
+            issues: &self.issues[start.issues..end.issues],
+        }
+    }
+
     /// The candidate set includes ambiguous, shadowed and previously unresolved
     /// names. A declaration change can affect callers even without an old edge.
     fn reusable(
@@ -256,13 +280,17 @@ impl Snapshot {
         exact: Option<ExactKey>,
     ) -> Option<Self> {
         let root = &graph.sources.first()?.root;
+        let mut edge_count = 0;
+        let mut issue_count = 0;
+        for function in &graph.functions {
+            edge_count += function.outgoing.len() + function.incoming.len();
+            issue_count += function.issues.len();
+        }
         let mut bytes = size_of::<Self>()
             + root.as_os_str().len()
-            + graph.functions.len() * size_of::<ResolvedCalls>();
-        for function in &graph.functions {
-            bytes += (function.outgoing.len() + function.incoming.len()) * size_of::<Edge>()
-                + function.issues.len() * size_of::<&str>();
-        }
+            + graph.functions.len() * size_of::<CallEnds>()
+            + edge_count * size_of::<Edge>()
+            + issue_count * size_of::<&str>();
         if bytes > MAX_LINK_BYTES {
             return None;
         }
@@ -287,19 +315,29 @@ impl Snapshot {
         } else {
             SnapshotInputs::Incremental(Self::retain_files(graph, syntax, false, &mut bytes)?)
         };
+        let mut edges = Vec::with_capacity(edge_count);
+        let mut issues = Vec::with_capacity(issue_count);
         let callers = graph
             .functions
             .iter()
-            .map(|function| ResolvedCalls {
-                outgoing: function.outgoing.as_slice().into(),
-                incoming: function.incoming.as_slice().into(),
-                issues: function.issues.iter().copied().collect(),
+            .map(|function| {
+                edges.extend_from_slice(&function.outgoing);
+                let outgoing = edges.len();
+                edges.extend_from_slice(&function.incoming);
+                issues.extend(function.issues.iter().copied());
+                CallEnds {
+                    outgoing,
+                    incoming: edges.len(),
+                    issues: issues.len(),
+                }
             })
             .collect();
         Some(Self {
             root: root.clone(),
             inputs,
             callers,
+            edges: edges.into_boxed_slice(),
+            issues: issues.into_boxed_slice(),
             bytes,
         })
     }
@@ -323,9 +361,10 @@ impl Graph {
         if !saved.matches(key) || snapshot.callers.len() != self.functions.len() {
             return false;
         }
-        for (node, calls) in self.functions.iter_mut().zip(&snapshot.callers) {
-            node.incoming.extend_from_slice(&calls.incoming);
-            node.outgoing.extend_from_slice(&calls.outgoing);
+        for (index, node) in self.functions.iter_mut().enumerate() {
+            let calls = snapshot.calls(index);
+            node.incoming = calls.incoming.to_vec();
+            node.outgoing = calls.outgoing.to_vec();
             node.issues.extend(calls.issues.iter().copied());
             self.reverse_issues.extend(
                 calls
@@ -428,8 +467,8 @@ impl Graph {
             if let (Some(saved), Some(plan)) = (&previous, &reuse)
                 && plan.mask[caller]
             {
-                let hit = &saved.callers[caller];
-                function.outgoing.extend_from_slice(&hit.outgoing);
+                let hit = saved.calls(caller);
+                function.outgoing = hit.outgoing.to_vec();
                 function.issues.extend(hit.issues.iter().copied());
             } else {
                 let calls = &syntax[function.file][positions[caller]].calls;
@@ -452,9 +491,7 @@ impl Graph {
                     .filter(|issue| *issue != UNRESOLVED),
             );
             if all_reusable && let Some(saved) = &previous {
-                self.functions[caller]
-                    .incoming
-                    .extend_from_slice(&saved.callers[caller].incoming);
+                self.functions[caller].incoming = saved.calls(caller).incoming.to_vec();
                 continue;
             }
             for index in 0..function.outgoing.len() {

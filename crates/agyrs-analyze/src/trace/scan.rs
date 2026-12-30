@@ -69,6 +69,15 @@ pub struct Scan<'a> {
     cancelled: &'a dyn Fn() -> bool,
 }
 
+// Collect only the location of each accepted declaration while the final
+// file order and the number of function slots are still being determined.
+struct FunctionSlot {
+    file: usize,
+    position: usize,
+    utf16_column0: usize,
+    has_calls: bool,
+}
+
 struct Context {
     root: PathBuf,
     cache: Option<TraceCache>,
@@ -569,6 +578,7 @@ impl<'a> Scan<'a> {
         let mut partial_syntax = false;
         let mut exhausted = false;
         let mut admitted = Vec::new();
+        let mut slots = Vec::new();
         let started = Instant::now();
         let mut offset = 0;
         while offset < scan.inputs.files.len() {
@@ -663,7 +673,7 @@ impl<'a> Scan<'a> {
                     break;
                 }
                 if promotions.is_empty() {
-                    scan.push(offset + i, bound);
+                    scan.push(offset + i, bound, &mut slots);
                 } else {
                     admitted.push((offset + i, bound));
                 }
@@ -696,7 +706,26 @@ impl<'a> Scan<'a> {
         }
         for (slot, (input, bound)) in admitted.into_iter().enumerate() {
             check()?;
-            scan.push(if restore_order { slot } else { input }, bound);
+            scan.push(if restore_order { slot } else { input }, bound, &mut slots);
+        }
+        // Function holds the public edge vectors and declaration. Size that
+        // much larger array once, after filtering and before resolving links.
+        scan.graph.functions.reserve_exact(slots.len());
+        scan.positions.reserve_exact(slots.len());
+        for (index, slot) in slots.into_iter().enumerate() {
+            if index.is_multiple_of(256) {
+                check()?;
+            }
+            scan.positions.push(slot.position);
+            scan.graph.functions.push(Function {
+                file: slot.file,
+                has_calls: slot.has_calls,
+                definition: declaration(&scan.syntax[slot.file][slot.position]),
+                utf16_column0: slot.utf16_column0,
+                incoming: Vec::new(),
+                outgoing: Vec::new(),
+                issues: BTreeSet::new(),
+            });
         }
         scan.graph.timings.parse_ms = started.elapsed().as_millis() as u64;
         // The same ordered prefix with identical versions and resolver produces
@@ -715,7 +744,7 @@ impl<'a> Scan<'a> {
         Ok(scan)
     }
 
-    fn push(&mut self, index: usize, bound: BoundFile) {
+    fn push(&mut self, index: usize, bound: BoundFile, slots: &mut Vec<FunctionSlot>) {
         let input = &self.inputs.files[index];
         let cx = &mut self.inputs.contexts[input.root];
         let has_functions = !bound.parsed.functions.is_empty();
@@ -767,15 +796,11 @@ impl<'a> Scan<'a> {
                 self.graph.partial = true;
                 continue;
             };
-            self.positions.push(position);
-            self.graph.functions.push(Function {
+            slots.push(FunctionSlot {
                 file,
-                has_calls: parsed.call_count(position) > 0,
-                definition: declaration(definition),
+                position,
                 utf16_column0,
-                incoming: Vec::new(),
-                outgoing: Vec::new(),
-                issues: BTreeSet::new(),
+                has_calls: parsed.call_count(position) > 0,
             });
         }
         self.syntax.push(Arc::clone(&parsed.functions));
