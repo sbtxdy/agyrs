@@ -1,20 +1,28 @@
 //! Collect declaration slots in deterministic order. A caller chooses which
 //! links to materialize after it has resolved the starting selector.
+mod input;
+#[cfg(test)]
+mod pressure_tests;
+
+use input::Loaded;
+
 use super::links::ExactKey;
 use super::{
     Bindings, CallFunction, Function, Graph, MAX_BYTES, MAX_ENTRIES, MAX_FILE_BYTES, MAX_FILES,
     Source, TraceCache, family, is_trace_config, resolve_for_root,
 };
-use crate::dep_graph::call_cache::{BoundFile, FULL_TEXT_BUDGET, Version, declaration};
+use crate::dep_graph::call_cache::{
+    BoundFile, FULL_TEXT_BUDGET, ScanScope, WorkingSet, declaration,
+};
 use crate::dep_graph::resolve::ImportResolver;
 use crate::dep_graph::resolve::js_ts::TsProject;
 use agyrs_core::AstAnalyzer;
 use agyrs_core::ignore_rules::build_repo_walk_builder;
 use agyrs_core::lang::{FileLang, is_test_path};
 use agyrs_core::paths::{
-    canonicalize_best_effort, find_git_root, join_posix, rel_posix_under, to_windows_io_path,
+    canonicalize_best_effort, find_git_root, rel_posix_under, to_windows_io_path,
 };
-use agyrs_core::workspace::{FileChangeStamp, WorkspaceEngine, read_stamped_text_auto_gb};
+use agyrs_core::workspace::WorkspaceEngine;
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -56,6 +64,7 @@ pub struct Scan<'a> {
     start_input: Option<usize>,
     cache_links: bool,
     exact: Option<ExactKey>,
+    measurement: Option<(ScanScope, WorkingSet)>,
     deadline: Instant,
     cancelled: &'a dyn Fn() -> bool,
 }
@@ -218,6 +227,36 @@ struct Inputs<'a> {
 }
 
 impl Inputs<'_> {
+    fn retention(&self, single_root: bool) -> (bool, Option<ScanScope>) {
+        if !single_root {
+            return (false, None);
+        }
+        if self.indexed_bytes > FULL_TEXT_BUDGET {
+            return (true, None);
+        }
+        let cx = &self.contexts[0];
+        let (Some(cache), Some(abi)) = (&cx.cache, self.analyzer.call_graph_abi()) else {
+            return (false, None);
+        };
+        // Walks without catalog versions and project-dependent TS bindings
+        // cannot rely on exact replay. Leave their existing policy alone.
+        if self.indexed_bytes == 0
+            || !self.missing_grammars.is_empty()
+            || cx.resolver.has_scoped_ts_paths()
+                && self.family.is_none_or(|f| f == FileLang::TypeScript)
+        {
+            return (false, None);
+        }
+        let scope = cache.graph.calls.lock().begin_scan(
+            &cx.resolver,
+            self.family,
+            self.exclude_tests,
+            abi,
+            self.indexed_bytes,
+        );
+        (scope.compact, Some(scope))
+    }
+
     fn load_calls(
         &self,
         source: &mut Source,
@@ -232,6 +271,7 @@ impl Inputs<'_> {
         let bound = input
             .read(cx, false)
             .and_then(|data| input.parse(cx, self.analyzer, data, compact, None))
+            .map(|(bound, _)| bound)
             .filter(|bound| {
                 bound.revision == source.revision && bound.parsed.functions.len() == syntax.len()
             })
@@ -346,145 +386,6 @@ fn check_budget(deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<(), S
         return Err("[partial] Trace timed out; narrow cwd.".to_owned());
     }
     Ok(())
-}
-
-enum Loaded {
-    Ready(BoundFile, Version),
-    Text {
-        source: Arc<str>,
-        indexed: bool,
-        version: Option<Version>,
-    },
-}
-
-impl Loaded {
-    fn bytes(&self) -> usize {
-        match self {
-            Self::Ready(file, _) => file.parsed.source_bytes,
-            Self::Text { source, .. } => source.len(),
-        }
-    }
-
-    fn version(&self) -> Option<Version> {
-        match self {
-            Self::Ready(_, version) => Some(*version),
-            Self::Text { version, .. } => *version,
-        }
-    }
-}
-
-impl Input {
-    fn key<'a>(&'a self, cx: &Context) -> std::borrow::Cow<'a, str> {
-        match cx.cache.as_ref() {
-            Some(cache) if !cache.prefix.is_empty() => {
-                join_posix(&cache.prefix, &self.relative).into()
-            }
-            _ => self.relative.as_str().into(),
-        }
-    }
-
-    fn read(&self, cx: &Context, declarations_only: bool) -> Option<Loaded> {
-        let cache = cx.cache.as_ref();
-        let key = self.key(cx);
-        let (fp, stamp) = FileChangeStamp::probe_regular_file(&self.path)?;
-        if fp.len > MAX_FILE_BYTES {
-            return None;
-        }
-        // A disk walk can still have an indexed version. Without it, compare
-        // the text identity or revision instead of trusting a shared sentinel.
-        let generation = self.catalog_version.or_else(|| {
-            let state = cache?.repo.read_state();
-            Some(state.files.get(*state.path_to_idx.get(&*key)?)?.version)
-        });
-        let version = generation.map(|id| (fp, stamp, id));
-        if let Some(cache) = cache
-            && let Some(version) = version
-        {
-            if let Some(hit) =
-                cache
-                    .graph
-                    .calls
-                    .lock()
-                    .get_bound(&key, version, &cx.resolver, declarations_only)
-            {
-                return Some(Loaded::Ready(hit, version));
-            }
-            if let Some(source) = cache.verified_text(&self.path, &key, version) {
-                return Some(Loaded::Text {
-                    source,
-                    indexed: true,
-                    version: Some(version),
-                });
-            }
-        }
-        // A directory in the catalog could have been replaced by a junction.
-        if canonicalize_best_effort(&self.path) != self.path {
-            return None;
-        }
-        let (source, fp, stamp) = read_stamped_text_auto_gb(&self.path, MAX_FILE_BYTES)?;
-        Some(Loaded::Text {
-            source: source.into(),
-            indexed: false,
-            version: generation.map(|id| (fp, stamp, id)),
-        })
-    }
-
-    fn parse(
-        &self,
-        cx: &Context,
-        analyzer: &dyn AstAnalyzer,
-        loaded: Loaded,
-        declarations_only: bool,
-        pending: Option<&super::PendingCalls>,
-    ) -> Option<BoundFile> {
-        let (source, indexed, version) = match loaded {
-            Loaded::Ready(file, _) => return Some(file),
-            Loaded::Text {
-                source,
-                indexed,
-                version,
-            } => (source, indexed, version),
-        };
-        let key = self.key(cx);
-        let cache = cx.cache.as_ref();
-        let indexed = indexed.then_some(&source);
-        let (revision, parsed) =
-            super::parse_file(analyzer, cache, &self.path, &key, &source, indexed, pending)?;
-        let lines: Vec<_> = source.lines().collect();
-        let mut bindings =
-            Bindings::collect(&self.relative, &lines, &parsed.imports, Some(&cx.resolver));
-        if self.family == FileLang::Rust {
-            bindings.bind_inline_aliases(&parsed.imports, &parsed.functions);
-        }
-        bindings.bind_namespace_members(&parsed.functions);
-        let file = BoundFile {
-            revision,
-            ts_source: cx
-                .resolver
-                .needs_ts_project(&self.relative, &parsed.imports)
-                .then(|| Arc::clone(&source)),
-            parsed,
-            bindings: Arc::new(bindings),
-        };
-        if let Some(cache) = cache {
-            let compact = declarations_only
-                && file.ts_source.is_none()
-                && version.is_some_and(|(_, stamp, _)| stamp != FileChangeStamp::default());
-            // This request retains its parse. Forward traces visit a subset of
-            // these calls, and large reverse traces can replay linked edges.
-            let (cached, indexed) = if compact {
-                (file.declarations(), None)
-            } else {
-                (file.clone(), indexed)
-            };
-            cache
-                .graph
-                .calls
-                .lock()
-                .insert(&key, indexed, version, &cx.resolver, cached);
-        }
-        Some(file)
-    }
 }
 
 pub(super) fn columns(functions: &[CallFunction], lines: &[&str]) -> Box<[Option<usize>]> {
@@ -626,7 +527,7 @@ impl<'a> Scan<'a> {
                 }
             }
         }
-        let compact_root = single_root && inputs.indexed_bytes > FULL_TEXT_BUDGET;
+        let (compact_root, scope) = inputs.retention(single_root);
         let exact = compact_root.then(|| ExactKey {
             resolver: Arc::downgrade(&inputs.contexts[0].resolver),
             files: Vec::with_capacity(inputs.files.len()),
@@ -649,6 +550,7 @@ impl<'a> Scan<'a> {
                 .then_some(0),
             inputs,
             cache_links: false,
+            measurement: scope.map(|scope| (scope, WorkingSet::default())),
             exact,
             deadline,
             cancelled,
@@ -692,14 +594,13 @@ impl<'a> Scan<'a> {
                     break;
                 }
                 bytes += item.bytes();
-                if let Some(key) = &mut scan.exact {
-                    if let Some(version) =
-                        item.version().filter(|v| v.1 != FileChangeStamp::default())
-                    {
+                if let Some(version) = item.reliable_version() {
+                    if let Some(key) = &mut scan.exact {
                         key.files.push((files[index].relative.clone(), version));
-                    } else {
-                        scan.exact = None;
                     }
+                } else {
+                    scan.exact = None;
+                    scan.measurement = None;
                 }
             }
             check()?;
@@ -723,10 +624,15 @@ impl<'a> Scan<'a> {
             };
             for (i, result) in parsed.into_iter().enumerate() {
                 check()?;
-                let Some(bound) = result else {
+                let Some((bound, charge)) = result else {
                     scan.graph.partial = true;
                     continue;
                 };
+                if let Some((scope, working_set)) = &mut scan.measurement
+                    && !scope.compact
+                {
+                    working_set.add(charge);
+                }
                 scan.no_call_data = false;
                 let input = &scan.inputs.files[offset + i];
                 let cx = &mut scan.inputs.contexts[input.root];
@@ -785,6 +691,11 @@ impl<'a> Scan<'a> {
         scan.cache_links = scan.inputs.contexts.len() == 1
             && !scan.graph.partial
             && (scan.exact.is_some() || !options.exclude_tests && !exhausted);
+        // A syntax gap is reported separately. Only a complete traversal can
+        // establish the cost of all files in this query.
+        if scan.graph.partial || exhausted {
+            scan.measurement = None;
+        }
         scan.no_call_data &= !exhausted;
         scan.graph.partial |= partial_syntax || exhausted;
         Ok(scan)
@@ -945,10 +856,14 @@ impl<'a> Scan<'a> {
                 &check,
             )?;
         }
+        let mut bindings_complete = true;
         for source in &mut self.graph.sources {
             check()?;
             let root = self.inputs.files[source.input].root;
             if !source.expand_bindings(&self.inputs.contexts[root]) {
+                // Without reusable links, deferring calls would force another
+                // parse on every query, even if a prior scan could replay.
+                bindings_complete = false;
                 self.graph.partial = true;
                 self.cache_links = false;
             }
@@ -967,6 +882,10 @@ impl<'a> Scan<'a> {
             let restored = cache
                 .zip(self.exact.as_ref())
                 .is_some_and(|(cache, key)| self.graph.restore_exact(cache, key));
+            #[cfg(test)]
+            if restored && let Some(cache) = cache {
+                cache.stats.lock().restored += 1;
+            }
             if !restored {
                 let compact = self.exact.is_some();
                 self.graph.link(
@@ -979,6 +898,15 @@ impl<'a> Scan<'a> {
                 )?;
             }
             check()?;
+            if let Some((scope, working_set)) = self.measurement
+                && let Some(cache) = &self.inputs.contexts[0].cache
+            {
+                cache
+                    .graph
+                    .calls
+                    .lock()
+                    .finish_scan(scope, working_set, bindings_complete);
+            }
         }
         self.graph.timings.link_ms = start.elapsed().as_millis() as u64;
         Ok(self.graph)

@@ -1,5 +1,6 @@
 use super::bindings::Bindings;
 use super::resolve::ImportResolver;
+use agyrs_core::lang::FileLang;
 use agyrs_core::workspace::{FileChangeStamp, FileFingerprint};
 use agyrs_core::{CallFunction, CallSite, ImportedModule};
 use std::collections::HashMap;
@@ -114,6 +115,50 @@ impl BoundFile {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ScanStats {
+    pub full_bytes: usize,
+    pub bound_hits: usize,
+    pub version_misses: usize,
+    pub resolver_misses: usize,
+    pub rejected: usize,
+    pub evicted: usize,
+    pub parses: usize,
+    pub restored: usize,
+}
+
+/// Account once per input, including hits. Evicting stale entries from a
+/// different query is not evidence that this working set cannot fit.
+#[derive(Default)]
+pub(crate) struct WorkingSet {
+    bytes: usize,
+    rejected: bool,
+}
+
+impl WorkingSet {
+    pub(crate) fn add(&mut self, charge: Self) {
+        self.bytes = self.bytes.saturating_add(charge.bytes);
+        self.rejected |= charge.rejected;
+    }
+
+    pub(crate) fn under_pressure(&self) -> bool {
+        // Another simultaneous scan may have performed the actual evictions.
+        // The sum of distinct entries still proves that the set cannot fit.
+        self.rejected || self.bytes > MAX_BYTES
+    }
+}
+
+/// A retention hint only. Never authorizes a syntax or edge cache hit.
+pub(crate) struct ScanScope {
+    resolver: Weak<ImportResolver>,
+    selection: (Option<FileLang>, bool),
+    abi: &'static str,
+    indexed_bytes: u64,
+    started: u64,
+    pub compact: bool,
+}
+
 struct Entry {
     indexed: Option<Weak<str>>,
     version: Option<Version>,
@@ -130,25 +175,96 @@ pub(crate) struct CallCache {
     entries: HashMap<String, Entry>,
     bytes: usize,
     clock: u64,
+    // One hint per language selection and test filter, never per request/path.
+    pressure: HashMap<(Option<FileLang>, bool), ScanScope>,
 }
 
 impl CallCache {
+    pub(crate) fn begin_scan(
+        &mut self,
+        resolver: &Arc<ImportResolver>,
+        family: Option<FileLang>,
+        exclude_tests: bool,
+        abi: &'static str,
+        indexed_bytes: u64,
+    ) -> ScanScope {
+        let selection = (family, exclude_tests);
+        let resolver = Arc::downgrade(resolver);
+        // A resolver rebuild or a drop of more than a quarter warrants a
+        // fresh full measurement. Keep the reference size across small edits.
+        let prior = self.pressure.get(&selection).filter(|old| {
+            old.compact
+                && old.resolver.ptr_eq(&resolver)
+                && old.abi == abi
+                && indexed_bytes * 4 >= old.indexed_bytes * 3
+        });
+        self.clock += 1;
+        ScanScope {
+            resolver,
+            selection,
+            abi,
+            indexed_bytes: prior.map_or(indexed_bytes, |old| old.indexed_bytes),
+            started: self.clock,
+            compact: prior.is_some(),
+        }
+    }
+
+    pub(crate) fn finish_scan(
+        &mut self,
+        mut scope: ScanScope,
+        set: WorkingSet,
+        bindings_complete: bool,
+    ) {
+        // Keep the last completed decision even when it was full. Otherwise a
+        // slow query could reinstate pressure after a newer scan cleared it.
+        if self
+            .pressure
+            .get(&scope.selection)
+            .is_some_and(|newer| newer.started > scope.started)
+        {
+            return;
+        }
+        scope.compact = bindings_complete && (scope.compact || set.under_pressure());
+        self.pressure.insert(scope.selection, scope);
+    }
+
     pub(crate) fn get_bound(
         &mut self,
         path: &str,
         version: Version,
         resolver: &Arc<ImportResolver>,
         declarations_only: bool,
-    ) -> Option<BoundFile> {
+        #[cfg(test)] stats: &parking_lot::Mutex<ScanStats>,
+    ) -> Option<(BoundFile, WorkingSet)> {
         if version.1 == FileChangeStamp::default() {
             return None;
         }
         let entry = self.hit(path, |entry| {
+            #[cfg(test)]
+            if entry.version != Some(version) {
+                stats.lock().version_misses += 1;
+            } else if !entry.resolver.ptr_eq(&Arc::downgrade(resolver)) {
+                stats.lock().resolver_misses += 1;
+            }
             entry.version == Some(version)
                 && entry.resolver.ptr_eq(&Arc::downgrade(resolver))
                 && (declarations_only || entry.file.parsed.deferred_calls.is_none())
         })?;
-        Some(entry.file.clone())
+        #[cfg(test)]
+        {
+            let mut stats = stats.lock();
+            stats.bound_hits += 1;
+            if entry.file.parsed.deferred_calls.is_none() {
+                stats.full_bytes += entry.weight;
+            }
+        }
+        Some((
+            entry.file.clone(),
+            WorkingSet {
+                bytes: entry.weight,
+                ..Default::default()
+            },
+        ))
     }
 
     fn hit(&mut self, path: &str, matches: impl FnOnce(&Entry) -> bool) -> Option<&Entry> {
@@ -187,7 +303,8 @@ impl CallCache {
         version: Option<Version>,
         resolver: &Arc<ImportResolver>,
         file: BoundFile,
-    ) {
+        #[cfg(test)] stats: &parking_lot::Mutex<ScanStats>,
+    ) -> WorkingSet {
         let weight = file.parsed.weight()
             + file.bindings.link_weight()
             + file.ts_source.as_ref().map_or(0, |source| source.len())
@@ -195,7 +312,18 @@ impl CallCache {
             + path.len()
             + file.revision.len();
         if weight > MAX_BYTES / 4 {
-            return;
+            #[cfg(test)]
+            {
+                let mut stats = stats.lock();
+                stats.rejected += 1;
+                if file.parsed.deferred_calls.is_none() {
+                    stats.full_bytes += weight;
+                }
+            }
+            return WorkingSet {
+                bytes: weight,
+                rejected: true,
+            };
         }
         // Weak<str> keeps the allocation alive even after the catalog drops its
         // last strong reference. Charge it to this LRU or cache only the syntax.
@@ -206,6 +334,10 @@ impl CallCache {
             + indexed
                 .filter(|_| file.ts_source.is_none())
                 .map_or(0, |text| text.len());
+        #[cfg(test)]
+        if file.parsed.deferred_calls.is_none() {
+            stats.lock().full_bytes += weight;
+        }
         if let Some(old) = self.entries.remove(path) {
             self.bytes -= old.weight;
         }
@@ -226,7 +358,13 @@ impl CallCache {
                     break;
                 }
             }
+            #[cfg(test)]
+            let before = self.entries.len();
             self.entries.retain(|_, entry| entry.last_used > cutoff);
+            #[cfg(test)]
+            {
+                stats.lock().evicted += before - self.entries.len();
+            }
         }
         self.clock += 1;
         self.bytes += weight;
@@ -241,5 +379,26 @@ impl CallCache {
                 last_used: self.clock,
             },
         );
+        WorkingSet {
+            bytes: weight,
+            rejected: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn working_set_can_overflow_when_another_scan_performs_the_evictions() {
+        let mut scan = WorkingSet::default();
+        for _ in 0..5 {
+            scan.add(WorkingSet {
+                bytes: MAX_BYTES / 4,
+                ..Default::default()
+            });
+        }
+        assert!(scan.under_pressure());
     }
 }

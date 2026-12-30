@@ -357,6 +357,8 @@ fn resolve_for_root(
 }
 
 struct TraceCache {
+    #[cfg(test)]
+    stats: Arc<parking_lot::Mutex<crate::dep_graph::call_cache::ScanStats>>,
     disk: Option<disk::Session>,
     repo: Arc<RepoHandle>,
     graph: Arc<CachedRepoDepGraph>,
@@ -369,6 +371,8 @@ impl TraceCache {
         let prefix = rel_posix_under(repo.root(), root)?;
         let graph = repo.dep_graph_extension(CachedRepoDepGraph::new);
         Some(Self {
+            #[cfg(test)]
+            stats: Arc::default(),
             disk: None,
             repo,
             graph,
@@ -440,6 +444,10 @@ fn parse_file(
     let (functions, partial, imports) = match saved {
         Some(record) => record,
         None => {
+            #[cfg(test)]
+            if let Some(cache) = cache {
+                cache.stats.lock().parses += 1;
+            }
             let (graph, imports) = analyzer.extract_calls_and_imports(path, source)?;
             (graph.functions, graph.partial, imports)
         }
