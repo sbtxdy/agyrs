@@ -4,6 +4,10 @@
 //! `batch_search`, `dep_graph`, `diff_impact`, `refs`, and `pack`
 //! without violating L0 Tree-sitter isolation: callers pass `&dyn AstAnalyzer` on cache misses.
 
+mod source;
+use source::BundleInput;
+pub use source::SourceSnapshot;
+
 use super::{FileChangeStamp, read_stamped_text_auto_gb};
 use crate::encoding::normalize_crlf_cow;
 use crate::rev::content_rev;
@@ -322,11 +326,16 @@ impl FileAstCache {
         cache_key: PathBuf,
         token: u64,
         mut version: AstVersion,
+        expected_stamp: Option<FileChangeStamp>,
         update: impl FnOnce(&mut AstCacheEntry),
     ) {
         // Keep I/O and parsing out of the shard lock. Recheck invalidation and any
         // competing publication while holding the same lock as the mutation.
         if !version.verify(&cache_key) {
+            return;
+        }
+        // Re-reading the same LF text must not rebind a known file identity.
+        if expected_stamp.is_some_and(|stamp| version.stamp != stamp) {
             return;
         }
         {
@@ -409,11 +418,10 @@ impl FileAstCache {
     ) -> CachedAstBundle {
         self.compute_bundle(
             abs_path,
-            normalized_source,
+            BundleInput::Lexical(normalized_source),
             analyzer,
             want,
             (read.0, fingerprint, read.1),
-            false,
         )
     }
 
@@ -428,29 +436,27 @@ impl FileAstCache {
     ) -> CachedAstBundle {
         self.compute_bundle(
             abs_path,
-            normalized_source,
+            BundleInput::Canonical(normalized_source),
             analyzer,
             want,
             (self.read_token(), fingerprint, FileChangeStamp::default()),
-            true,
         )
     }
 
     fn compute_bundle(
         &self,
         abs_path: &Path,
-        normalized_source: &str,
+        input: BundleInput<'_>,
         analyzer: &dyn AstAnalyzer,
         want: AstBundleRequest,
         (token, fingerprint, stamp): (u64, FileFingerprint, FileChangeStamp),
-        canonical: bool,
     ) -> CachedAstBundle {
-        let source_rev = content_rev(normalized_source);
+        let source_rev = content_rev(input.normalized());
         let lookup =
             |key: &Path| self.lookup_bundle_by_key(key, fingerprint, Some(&source_rev), want);
         let mut cache_key = lexical_ast_cache_key(abs_path);
         let (mut cached, mut missing, hit) = lookup(&cache_key);
-        if !canonical && !hit {
+        if !hit && matches!(input, BundleInput::Lexical(_)) {
             let canonical_key = normalize_ast_cache_key(abs_path);
             if canonical_key != cache_key {
                 cache_key = canonical_key;
@@ -462,8 +468,12 @@ impl FileAstCache {
         }
 
         // Parse outside the lock. Merge only missing slices of the same source version.
-        let computed =
-            analyzer.analyze_shared_bundle(abs_path, normalized_source, missing, fingerprint.len);
+        let computed = match input {
+            BundleInput::Snapshot(source) => analyzer.analyze_source_imports(source),
+            BundleInput::Lexical(text) | BundleInput::Canonical(text) => {
+                analyzer.analyze_shared_bundle(abs_path, text, missing, fingerprint.len)
+            }
+        };
         if missing.symbols {
             cached.symbols = computed.symbols;
         }
@@ -479,7 +489,7 @@ impl FileAstCache {
             source_rev,
             stamp,
         };
-        self.publish(cache_key, token, version, |entry| {
+        self.publish(cache_key, token, version, input.expected_stamp(), |entry| {
             if missing.symbols {
                 entry.symbols = cached.symbols.clone();
             }
@@ -578,7 +588,7 @@ impl FileAstCache {
                 source_rev,
                 stamp,
             };
-            self.publish(key, token, version, |entry| {
+            self.publish(key, token, version, None, |entry| {
                 entry.symbols = Some(symbols);
                 entry.search_index = Some(Arc::clone(&index));
             });
@@ -768,7 +778,7 @@ impl FileAstCache {
             source_rev: content_rev(&normalize_crlf_cow(&source_text)),
             stamp,
         };
-        self.publish(cache_key, token, version, |entry| {
+        self.publish(cache_key, token, version, None, |entry| {
             entry.source_text = Some(source_text);
             entry.symbols = Some(symbols);
         });
@@ -791,7 +801,7 @@ impl FileAstCache {
             stamp,
         };
         let encoded = Arc::from(bytes);
-        self.publish(lexical_ast_cache_key(path), token, version, |entry| {
+        self.publish(lexical_ast_cache_key(path), token, version, None, |entry| {
             entry.source_text = Some(source_text);
             if entry.symbols.is_none() {
                 entry.encoded_symbols = Some(encoded);
@@ -1452,6 +1462,211 @@ mod tests {
             source
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn source_imports_use_the_original_token_and_only_publish_normalized_results() {
+        struct InvalidateDuringParse<'a>(&'a FileAstCache);
+
+        impl AstAnalyzer for InvalidateDuringParse<'_> {
+            fn is_supported_path(&self, _: &Path) -> bool {
+                true
+            }
+
+            fn extract_symbols(&self, _: &Path, _: &[&str]) -> Vec<OutlineSymbol> {
+                unreachable!()
+            }
+
+            fn extract_imports(&self, path: &Path, text: &str) -> Vec<ImportedModule> {
+                assert_eq!(text, "mod one;\n");
+                self.0.invalidate_path(path);
+                Vec::new()
+            }
+        }
+
+        let dir = fixture_dir("snapshot-token");
+        let path = dir.join("same.rs");
+        fs::write(&path, "mod one;\r\n").unwrap();
+        let cache = FileAstCache::new(1024 * 1024);
+        let analyzer = CountingAnalyzer::new();
+        let first = cache.read_source_canonical(&path, 1024).unwrap();
+        let (fp, _) = first.version();
+        assert_eq!(first.raw(), "mod one;\r\n");
+        assert!(std::ptr::eq(first.normalized(), first.normalized()));
+        // No competing entry and no file change. Only a pre-read token
+        // prevents this invalidated miss from being published.
+        cache.invalidate_path(&dir.join("SAME.RS"));
+        assert_eq!(first.imports(&analyzer)[0].specifier, "mod_9");
+        assert_eq!(cache.approx_bytes(), 0);
+        let next = cache.read_source_canonical(&path, 1024).unwrap();
+        assert!(next.imports(&InvalidateDuringParse(&cache)).is_empty());
+        assert_eq!(cache.approx_bytes(), 0);
+
+        let fresh = cache.read_source_canonical(&path, 1024).unwrap();
+        let current = fresh.imports(&analyzer);
+        let hit = cache.get_or_compute_bundle_canonical(
+            &path,
+            fp,
+            fresh.normalized(),
+            &analyzer,
+            AstBundleRequest::IMPORTS,
+        );
+        assert!(Arc::ptr_eq(&current, &hit.imports.unwrap()));
+        assert_eq!(analyzer.import_calls.load(Ordering::SeqCst), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn source_imports_reject_ambiguous_index_reads_and_replaced_files() {
+        use crate::workspace::{IndexedDecodeKind, IndexedFile};
+
+        let dir = fixture_dir("snapshot-replaced");
+        let path = dir.join("same.rs");
+        let raw = "mod old;\r\n\n";
+        fs::write(&path, raw).unwrap();
+        let mtime = path.metadata().unwrap().modified().unwrap();
+        let cache = FileAstCache::new(1024 * 1024);
+        let token = cache.read_token();
+        let disk = cache.read_source_canonical(&path, 1024).unwrap();
+        let (fingerprint, stamp) = disk.version();
+        let mut file = IndexedFile {
+            id: 0,
+            rel_posix: "same.rs".into(),
+            abs_path: path.clone(),
+            fingerprint,
+            stamp,
+            stamp_stable_at_read: false,
+            version: 1,
+            decode_kind: IndexedDecodeKind::Utf8,
+            text: Some(Arc::from(raw)),
+        };
+        let live = (fingerprint, stamp);
+        assert!(cache.indexed_source(&file, token, live).is_none());
+        file.stamp_stable_at_read = true;
+        file.stamp = FileChangeStamp::default();
+        assert!(
+            cache
+                .indexed_source(&file, token, (fingerprint, file.stamp))
+                .is_none()
+        );
+        file.stamp = stamp;
+        let indexed = cache.indexed_source(&file, token, live).unwrap();
+        assert!(std::ptr::eq(indexed.raw(), file.text.as_deref().unwrap()));
+
+        // Distinct file identity with the same size and restored mtime.
+        fs::rename(&path, dir.join("previous.rs")).unwrap();
+        // A reread must also reject a replacement with the same LF revision.
+        for replacement in ["mod new;\r\n\n", "mod old;\n\r\n"] {
+            fs::write(&path, replacement).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+            let now = FileChangeStamp::probe_regular_file(&path).unwrap();
+            assert_eq!(now.0, fingerprint);
+            assert_ne!(now.1, stamp);
+            assert!(cache.indexed_source(&file, token, now).is_none());
+            for old in [&disk, &indexed] {
+                assert_eq!(old.imports(&CountingAnalyzer::new()).len(), 1);
+                assert!(
+                    cache
+                        .get_cached_bundle(&path, fingerprint, AstBundleRequest::IMPORTS)
+                        .is_none()
+                );
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn source_read_rejects_redirected_catalog_paths_and_preserves_long_path_keys() {
+        use crate::paths::to_windows_io_path;
+
+        let dir = fixture_dir("snapshot-keys");
+        let long = dir
+            .join("nested".repeat(25))
+            .join("deep".repeat(25))
+            .join("file.rs");
+        let io_path = to_windows_io_path(&long);
+        assert_ne!(*io_path, long);
+        fs::create_dir_all(io_path.parent().unwrap()).unwrap();
+        fs::write(&io_path, "mod one;\r\n").unwrap();
+        let cache = FileAstCache::new(1024 * 1024);
+        let source = cache.read_source_canonical(&io_path, 1024).unwrap();
+        let imports = source.imports(&CountingAnalyzer::new());
+        let hit = cache
+            .get_cached_bundle_canonical(&long, source.version().0, AstBundleRequest::IMPORTS)
+            .unwrap();
+        assert!(Arc::ptr_eq(&imports, &hit.imports.unwrap()));
+        cache.invalidate_canonical_path(&long);
+        assert_eq!(cache.approx_bytes(), 0);
+
+        // Replace just the intermediate directory, leaving the leaf a regular file.
+        let tracked = dir.join("tracked");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&tracked).unwrap();
+        let path = tracked.join("same.rs");
+        fs::write(&path, "mod old;\r\n").unwrap();
+        let previous = cache.read_source_canonical(&path, 1024).unwrap();
+        fs::rename(&tracked, &outside).unwrap();
+        fs::write(outside.join("same.rs"), "mod new;\r\n").unwrap();
+        let result = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&tracked)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(FileChangeStamp::probe_regular_file(&path).is_some());
+        previous.imports(&CountingAnalyzer::new());
+        assert_eq!(cache.approx_bytes(), 0);
+        let redirected = cache.read_source_canonical(&path, 1024).is_some();
+        fs::remove_dir(&tracked).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(!redirected, "a junction replaced the catalog directory");
+    }
+
+    #[test]
+    fn source_index_restarts_a_read_after_an_earlier_invalidation_in_the_same_shard() {
+        use crate::workspace::{IndexedDecodeKind, IndexedFile};
+
+        let dir = fixture_dir("snapshot-shard");
+        let path = dir.join("clean.rs");
+        fs::write(&path, "mod one;\r\n").unwrap();
+        let cache = FileAstCache::new(1024 * 1024);
+        let token = cache.read_token();
+        let (raw, fingerprint, stamp) = read_stamped_text_auto_gb(&path, 1024).unwrap();
+        let file = IndexedFile {
+            id: 0,
+            rel_posix: "clean.rs".into(),
+            abs_path: path.clone(),
+            fingerprint,
+            stamp,
+            stamp_stable_at_read: true,
+            version: 1,
+            decode_kind: IndexedDecodeKind::Utf8,
+            text: Some(Arc::from(raw)),
+        };
+        let shard = shard_index_for_key(&lexical_ast_cache_key(&path));
+        let dirty = (0..1024)
+            .map(|i| dir.join(format!("dirty{i}.rs")))
+            .find(|other| shard_index_for_key(&lexical_ast_cache_key(other)) == shard)
+            .unwrap();
+        cache.invalidate_path(&dirty);
+        let live = FileChangeStamp::probe_regular_file(&path).unwrap();
+        let source = cache
+            .indexed_source(&file, token, live)
+            .or_else(|| cache.read_source_canonical(&path, 1024))
+            .unwrap();
+        let imports = source.imports(&CountingAnalyzer::new());
+        let hit = cache.get_cached_bundle_canonical(&path, fingerprint, AstBundleRequest::IMPORTS);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(Arc::ptr_eq(
+            &imports,
+            &hit.expect("fresh imports").imports.unwrap()
+        ));
     }
 
     #[test]

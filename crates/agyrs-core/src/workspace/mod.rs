@@ -15,12 +15,12 @@ mod trigram_hash;
 mod watcher_idle;
 
 pub use ast_cache::{
-    CachedAstBundle, CachedOutlineEntry, FileAstCache, FileFingerprint, SymbolSearchIndex,
-    SymbolSearchRow,
+    CachedAstBundle, CachedOutlineEntry, FileAstCache, FileFingerprint, SourceSnapshot,
+    SymbolSearchIndex, SymbolSearchRow,
 };
 pub use catalog::{
     collect_walk_errors, read_snapshot_file, read_stamped_text, read_stamped_text_auto_gb,
-    read_stamped_text_checked, walk_snapshot,
+    read_stamped_text_canonical, read_stamped_text_checked, walk_snapshot,
 };
 pub use change_stamp::FileChangeStamp;
 pub use content_scope::SearchContentScope;

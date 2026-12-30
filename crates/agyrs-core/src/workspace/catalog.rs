@@ -98,7 +98,7 @@ pub fn read_stamped_text_checked(
     path: &Path,
     limit: u64,
 ) -> Result<Option<(String, FileFingerprint, FileChangeStamp)>, TextEncodingError> {
-    read_stamped_text_inner(path, limit, false)
+    Ok(read_stamped_text_inner(path, limit, false)?.map(StampedSource::into_parts))
 }
 
 /// Read an auto-decoded configuration and its version from the same handle.
@@ -116,18 +116,57 @@ pub fn read_stamped_text_auto_gb(
     path: &Path,
     limit: u64,
 ) -> Option<(String, FileFingerprint, FileChangeStamp)> {
-    read_stamped_text_inner(path, limit, true).ok().flatten()
+    read_stamped_text_inner(path, limit, true)
+        .ok()?
+        .map(StampedSource::into_parts)
+}
+
+pub(super) struct StampedSource {
+    pub(super) raw: String,
+    pub(super) fingerprint: FileFingerprint,
+    pub(super) stamp: FileChangeStamp,
+    pub(super) plain_utf8: bool,
+    bytes_read: u64,
+}
+
+impl StampedSource {
+    fn into_parts(self) -> (String, FileFingerprint, FileChangeStamp) {
+        (self.raw, self.fingerprint, self.stamp)
+    }
+}
+
+/// Read an indexed source path for analysis, retaining its original line endings.
+pub fn read_stamped_text_canonical(
+    path: &Path,
+    limit: u64,
+) -> Option<(String, FileFingerprint, FileChangeStamp)> {
+    read_stamped_source(path, limit).map(StampedSource::into_parts)
+}
+
+pub(super) fn read_stamped_source(path: &Path, limit: u64) -> Option<StampedSource> {
+    use super::repo::abs_lookup_key;
+    // A parent directory may have become a junction since cataloguing.
+    let resolved = std::fs::canonicalize(to_windows_io_path(path)).ok()?;
+    let canonical = crate::paths::strip_windows_verbatim_if_short(resolved);
+    if canonical != path && abs_lookup_key(&canonical) != abs_lookup_key(path) {
+        return None;
+    }
+    // The fingerprint is from before the read. Reject concurrent truncation
+    // or growth using the on-disk byte count, before decoding changes length.
+    let source = read_stamped_text_inner(path, limit, true).ok()??;
+    (source.bytes_read == source.fingerprint.len).then_some(source)
 }
 
 fn read_stamped_text_inner(
     path: &Path,
     limit: u64,
     auto_gb_fallback: bool,
-) -> Result<Option<(String, FileFingerprint, FileChangeStamp)>, TextEncodingError> {
+) -> Result<Option<StampedSource>, TextEncodingError> {
     let (BoundedBytesRead::Ok(bytes, meta), stamp) = read_stamped_bytes(path, limit)? else {
         return Ok(None);
     };
-    let (decoded, _) = match decode_text_vec_core(
+    let bytes_read = bytes.len() as u64;
+    let (decoded, fallback) = match decode_text_vec_core(
         bytes,
         &path.to_string_lossy(),
         RequestedEncoding::Auto,
@@ -138,11 +177,13 @@ fn read_stamped_text_inner(
         Err(err @ TextEncodingError::Io { .. }) => return Err(err),
         Err(TextEncodingError::BinaryFile(_) | TextEncodingError::Encoding(_)) => return Ok(None),
     };
-    Ok(Some((
-        decoded.raw_content,
-        FileFingerprint::from_metadata(&meta),
+    Ok(Some(StampedSource {
+        raw: decoded.raw_content,
+        fingerprint: FileFingerprint::from_metadata(&meta),
         stamp,
-    )))
+        plain_utf8: !fallback && decoded.encoding == DetectedEncoding::Utf8 && !decoded.has_bom,
+        bytes_read,
+    }))
 }
 
 pub(super) struct LoadedFileContent {

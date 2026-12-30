@@ -212,6 +212,15 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
         bundle::analyze_bundle(path, source, req, None)
     }
 
+    fn analyze_crlf_imports_with_calls(
+        &self,
+        path: &Path,
+        raw: &str,
+        reserve: &dyn Fn() -> bool,
+    ) -> Option<(AstBundle, Option<agyrs_core::CallGraphFile>)> {
+        bundle::rust_crlf_imports_with_calls(path, raw, reserve)
+    }
+
     fn analyze_bundle_with_calls(
         &self,
         path: &Path,

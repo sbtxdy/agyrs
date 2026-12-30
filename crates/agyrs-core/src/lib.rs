@@ -250,6 +250,14 @@ pub struct AstBundleRequest {
     pub imports: bool,
 }
 
+impl AstBundleRequest {
+    pub const IMPORTS: Self = Self {
+        symbols: false,
+        noise_spans: false,
+        imports: true,
+    };
+}
+
 /// Combined AST extraction output produced from a single Tree-sitter parse pass.
 #[derive(Debug, Clone, Default)]
 pub struct AstBundle {
@@ -607,6 +615,32 @@ pub trait AstAnalyzer: Send + Sync {
     ) -> workspace::CachedAstBundle {
         self.analyze_cached_bundle(path, source, req, file_bytes)
             .into_shared(req)
+    }
+
+    /// An imports-only cache miss on one decoded version. Providers that
+    /// know only the original bundle API keep their normalized input.
+    fn analyze_source_imports(
+        &self,
+        source: &workspace::SourceSnapshot<'_>,
+    ) -> workspace::CachedAstBundle {
+        self.analyze_shared_bundle(
+            source.path(),
+            source.normalized(),
+            AstBundleRequest::IMPORTS,
+            source.version().0.len,
+        )
+    }
+
+    /// Opt in only if the raw parse gives the exact normalized imports.
+    /// Return None before reserving when this cannot be proved. Calls, if
+    /// reserved, must match extract_calls_and_imports on the raw input.
+    fn analyze_crlf_imports_with_calls(
+        &self,
+        _path: &Path,
+        _raw: &str,
+        _reserve: &dyn Fn() -> bool,
+    ) -> Option<(AstBundle, Option<CallGraphFile>)> {
+        None
     }
 
     /// Return the normal bundle. Only produce calls after reserving once, and

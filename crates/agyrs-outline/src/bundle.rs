@@ -16,6 +16,47 @@ use crate::ts::walk::{
     MAX_AST_ANALYSIS_BYTES, build_line_index, strip_utf8_bom, tree_sitter_language,
 };
 
+/// Parse Rust on the exact bytes used by trace. Only imports cross to the LF
+/// cache: their positions are line numbers, paths discard whitespace and
+/// identifiers cannot span a break. A literal #[path] can retain CRLF. Reject
+/// those results, ambiguous CR sequences and syntax recovery before reserving.
+/// Symbols, noise spans and other grammars keep their original input.
+pub(crate) fn rust_crlf_imports_with_calls(
+    path: &Path,
+    raw: &str,
+    reserve: &dyn Fn() -> bool,
+) -> Option<(AstBundle, Option<agyrs_core::CallGraphFile>)> {
+    if detect_file_lang(path) != Some(FileLang::Rust)
+        || raw.len() > MAX_AST_ANALYSIS_BYTES
+        || raw.starts_with('\u{feff}')
+        || raw
+            .match_indices('\r')
+            .any(|(i, _)| raw.as_bytes().get(i + 1) != Some(&b'\n'))
+    {
+        return None;
+    }
+    if !imports::source_may_have_imports(FileLang::Rust, raw) {
+        return Some((AstBundle::default(), None));
+    }
+    let tree = parse_tree_for_lang(FileLang::Rust, raw)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let imports = imports::collect_imports_from_root(FileLang::Rust, root, raw.as_bytes());
+    if imports.iter().any(|item| item.specifier.contains('\r')) {
+        return None;
+    }
+    let calls = reserve().then(|| crate::trace::extract_from_root(FileLang::Rust, raw, root));
+    Some((
+        AstBundle {
+            imports,
+            ..Default::default()
+        },
+        calls,
+    ))
+}
+
 type CallRequest<'a> = (
     &'a dyn Fn() -> bool,
     &'a mut Option<agyrs_core::CallGraphFile>,
