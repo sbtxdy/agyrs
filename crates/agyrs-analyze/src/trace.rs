@@ -22,7 +22,8 @@ use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rev::content_rev;
 use agyrs_core::workspace::{FileChangeStamp, FileFingerprint, RepoHandle, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, CallDispatch, CallFunction, CallSite};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,28 +34,51 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 150_000;
 pub(crate) const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
+// Assigned after endpoint promotions settle. The ordered input includes
+// forwarding modules without functions, unlike the public Source index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    root: usize,
+    input: usize,
+}
+
 #[derive(Debug)]
 pub struct Source {
-    input: usize,
+    id: FileId,
     deferred: bool,
     pub path: PathBuf,
     pub root: PathBuf,
     pub display: String,
     pub revision: String,
-    relative: String,
+    // The first root displays its relative path. Scan only exposes an
+    // immutable graph until all internal path lookups are finished.
+    relative: Option<Box<str>>,
     bindings: Arc<Bindings>,
     forwarders: BTreeSet<(PathBuf, String)>,
     pub family: FileLang,
 }
 
 impl Source {
-    fn lookup_key(&self, name: &str) -> (FileLang, String) {
-        let name = if self.family == FileLang::PowerShell {
-            powershell_command_name(name).to_lowercase()
+    fn relative(&self) -> &str {
+        self.relative.as_deref().unwrap_or(&self.display)
+    }
+
+    fn same_root(&self, other: &Self) -> bool {
+        self.id.root == other.id.root || self.root == other.root
+    }
+
+    fn same_file(&self, other: &Self) -> bool {
+        // Different slots can share an I/O path, even within a single root
+        // after Windows long-path conversion. Only equality is conclusive.
+        self.id == other.id || self.path == other.path
+    }
+
+    fn lookup_name<'a>(&self, name: &'a str) -> Cow<'a, str> {
+        if self.family == FileLang::PowerShell {
+            Cow::Owned(powershell_command_name(name).to_lowercase())
         } else {
-            name.to_owned()
-        };
-        (self.family, name)
+            Cow::Borrowed(name)
+        }
     }
 
     fn evidence(
@@ -73,7 +97,7 @@ impl Source {
         };
         let location = (site.line, site.byte_column0);
         if let Some(scope) = &candidate.local_scope {
-            return if file.path == self.path && qualifier.is_none() && scope.contains(&location) {
+            return if self.same_file(file) && qualifier.is_none() && scope.contains(&location) {
                 Resolution::Local
             } else {
                 Resolution::Unrelated
@@ -81,7 +105,7 @@ impl Source {
         }
         let module = qualifier.and_then(|path| path.rsplit("::").next());
         if let Some(scope) = &candidate.module_scope {
-            let same_file = file.path == self.path;
+            let same_file = self.same_file(file);
             if same_file
                 && matches!(qualifier, None | Some("self"))
                 && scope.contains(&location)
@@ -109,18 +133,18 @@ impl Source {
                 Resolution::Unknown
             };
         }
-        if file.root != self.root {
+        if !self.same_root(file) {
             return Resolution::Unknown;
         }
         self.bindings
-            .resolve(&self.relative, &file.relative, &site.name, qualifier)
+            .resolve(self.relative(), file.relative(), &site.name, qualifier)
     }
 
     fn type_evidence(&self, local: &str, file: &Source) -> Resolution {
-        if self.root != file.root {
+        if !self.same_root(file) {
             return Resolution::Unrelated;
         }
-        match self.bindings.binds_file(local, &file.relative) {
+        match self.bindings.binds_file(local, file.relative()) {
             Some(false)
                 if self.family == FileLang::Rust
                     && self.bindings.same_type_origin(
@@ -132,7 +156,7 @@ impl Source {
                 Resolution::Bound
             }
             Some(false) => Resolution::Unrelated,
-            _ if self.path == file.path => Resolution::SameModule,
+            _ if self.same_file(file) => Resolution::SameModule,
             _ => Resolution::Bound,
         }
     }
@@ -144,7 +168,7 @@ impl Source {
         file: &Source,
         candidate: &CallFunction,
     ) -> Resolution {
-        if self.root != file.root
+        if !self.same_root(file)
             || candidate.local_scope.is_some()
             || candidate.module_scope.is_some()
         {
@@ -164,7 +188,7 @@ impl Source {
             if let Some(receiver) = site.receiver.as_deref() {
                 return if self
                     .bindings
-                    .namespace_member(receiver, &site.name, &file.relative)
+                    .namespace_member(receiver, &site.name, file.relative())
                 {
                     Resolution::Bound
                 } else {
@@ -183,15 +207,15 @@ impl Source {
             if caller.module_scope.is_some() {
                 return Resolution::Unrelated;
             }
-            if local == owner && self.path == file.path {
+            if local == owner && self.same_file(file) {
                 return Resolution::SameModule;
             }
             // Rust impls may import the type from either file or a common module.
             if self.family == FileLang::Rust
                 && receiver == "self"
                 && self.bindings.original(local) == file.bindings.original(owner)
-                && (self.bindings.binds_file(local, &file.relative) == Some(true)
-                    || file.bindings.binds_file(owner, &self.relative) == Some(true)
+                && (self.bindings.binds_file(local, file.relative()) == Some(true)
+                    || file.bindings.binds_file(owner, self.relative()) == Some(true)
                     || self.bindings.same_type_origin(local, &file.bindings, owner))
             {
                 return Resolution::Bound;
@@ -200,7 +224,7 @@ impl Source {
         }
         // Only a syntactically bound namespace or type can qualify a member.
         // An arbitrary variable with a matching method name is insufficient.
-        let imported = self.bindings.binds_file(receiver, &file.relative);
+        let imported = self.bindings.binds_file(receiver, file.relative());
         if owner == Some(self.bindings.original(receiver))
             && (imported.is_some() || receiver.starts_with(char::is_uppercase))
         {
@@ -208,7 +232,7 @@ impl Source {
         } else if owner.is_none()
             && self
                 .bindings
-                .namespace_member(receiver, &site.name, &file.relative)
+                .namespace_member(receiver, &site.name, file.relative())
         {
             Resolution::Bound
         } else {
@@ -517,16 +541,13 @@ impl Graph {
         .finish(None)
     }
 
-    fn resolve_calls(
-        &mut self,
-        caller: usize,
-        calls: &[CallSite],
-        names: &HashMap<(FileLang, String), Vec<usize>>,
-    ) {
+    fn resolve_calls(&mut self, caller: usize, calls: &[CallSite], names: &links::Names) {
         #[cfg(test)]
         links::RELINKED.set(links::RELINKED.get() + 1);
         let source = &self.sources[self.functions[caller].file];
         let family = source.family;
+        // Every caller has a declaration in its file's language index.
+        let names = &names[&family];
         let mut seen = BTreeSet::new();
         for site in calls {
             let issue = match site.dispatch {
@@ -552,13 +573,13 @@ impl Graph {
                     .call_name(&site.name, site.qualifier.as_deref())
             };
             let candidates = names
-                .get(&source.lookup_key(name))
+                .get(source.lookup_name(name).as_ref())
                 .map_or(&[][..], Vec::as_slice);
             let mut best = Resolution::Unrelated;
             let mut target = None;
             let mut ambiguous = false;
             let constructors = (site.dispatch == CallDispatch::Constructor)
-                .then(|| names.get(&source.lookup_key(&format!("new {name}"))))
+                .then(|| names.get(source.lookup_name(&format!("new {name}")).as_ref()))
                 .flatten()
                 .map_or(&[][..], Vec::as_slice);
             for &index in candidates.iter().chain(constructors).take(256) {
@@ -626,7 +647,7 @@ mod tests {
         let outgoing = &graph.functions[index].outgoing;
         assert_eq!(outgoing.len(), 1, "{caller}: {graph:?}");
         let target = &graph.functions[outgoing[0].target];
-        assert_eq!(graph.sources[target.file].relative, path, "{caller}");
+        assert_eq!(graph.sources[target.file].relative(), path, "{caller}");
         assert_eq!(target.definition.line, line, "{caller}");
         assert!(
             target.incoming.iter().any(|edge| edge.target == index),
@@ -657,6 +678,56 @@ mod tests {
             assert_eq!(actual.utf16_column0, expected.utf16_column0);
         }
         graph
+    }
+
+    #[test]
+    fn file_ids_preserve_paths_across_overlapping_and_repeated_roots() {
+        let ws = TempDirGuard::new("trace-root-ids");
+        ws.write("same.rs", "fn top() {}");
+        ws.write("sub/same.rs", "fn nested() {}");
+        let root = canonicalize_best_effort(ws.path());
+        let roots = [root.clone(), root.join("sub"), root];
+        let graph = Graph::scan(
+            &roots,
+            &TreeSitterAstAnalyzer,
+            Instant::now() + Duration::from_secs(5),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(graph.sources.len(), 5);
+        for source in &graph.sources {
+            let relative = rel_posix_under(&source.root, &source.path).unwrap();
+            assert_eq!(source.relative(), relative);
+            if source.id.root == 0 {
+                assert_eq!(source.display, relative);
+            } else {
+                assert_eq!(source.display, source.path.display().to_string());
+            }
+            for other in &graph.sources {
+                assert_eq!(source.same_file(other), source.path == other.path);
+                assert_eq!(source.same_root(other), source.root == other.root);
+            }
+        }
+    }
+
+    #[test]
+    fn cached_links_keep_same_named_targets_separate_across_languages() {
+        let ws = TempDirGuard::new("trace-language-slots");
+        ws.write(
+            "a.rs",
+            "fn rust_entry() { shared(); shared(); missing(); }\nfn gap() {}",
+        );
+        ws.write("b.ts", "function ts_entry() { shared(); }");
+        ws.write("c.rs", "fn shared() {}");
+        ws.write("d.ts", "function shared() {}");
+        let engine = WorkspaceEngine::new_default();
+        checked_scan(&ws, &engine, 2);
+        let warm = checked_scan(&ws, &engine, 0);
+        assert_edge(&warm, "rust_entry", "c.rs", 1);
+        assert_edge(&warm, "ts_entry", "d.ts", 1);
+        assert!(warm.functions[0].issues.contains(links::UNRESOLVED));
+        assert!(warm.functions[1].issues.is_empty());
+        assert!(warm.functions[1].outgoing.is_empty());
     }
 
     #[test]
@@ -1848,7 +1919,7 @@ fn bare_alias() { renamed(); }
                     .unwrap();
                 assert_eq!(caller.outgoing.len(), 1, "{graph:?}");
                 let file = &graph.sources[graph.functions[caller.outgoing[0].target].file];
-                assert_eq!(file.relative, format!("src/{name}.rs"));
+                assert_eq!(file.relative(), format!("src/{name}.rs"));
             }
             let unchanged = cache
                 .calls

@@ -22,6 +22,32 @@ fn run(ws: &TempDirGuard, engine: &WorkspaceEngine) -> (Graph, ScanStats) {
 }
 
 #[test]
+fn same_root_io_path_aliases_keep_module_calls_ambiguous() {
+    let ws = TempDirGuard::new("trace-path-alias");
+    for file in ["a.rs", "b.rs"] {
+        ws.write(
+            file,
+            "mod inner { fn helper() {} fn local() { helper(); } }",
+        );
+    }
+    let mut scan = Scan::prepare(
+        &[ws.path().to_owned()],
+        &TreeSitterAstAnalyzer,
+        None,
+        ScanOptions::default(),
+        Instant::now() + Duration::from_secs(5),
+        &|| false,
+    )
+    .unwrap();
+    // Model a Windows long-path conversion collision without requiring
+    // unpaired UTF-16 surrogates on the test filesystem.
+    scan.graph.sources[1].path = scan.graph.sources[0].path.clone();
+    let graph = scan.finish(None).unwrap();
+    assert!(graph.reverse_issues.contains("ambiguous calls skipped"));
+    assert!(graph.functions.iter().all(|f| f.outgoing.is_empty()));
+}
+
+#[test]
 fn small_sources_with_dense_calls_stop_thrashing() {
     let ws = TempDirGuard::new("call-pressure");
     let calls = "missing_target();".repeat(9_300);
@@ -51,7 +77,8 @@ fn same_graph(actual: &Graph, expected: &Graph) {
     assert_eq!(actual.reverse_issues, expected.reverse_issues);
     assert_eq!(actual.sources.len(), expected.sources.len());
     for (a, b) in actual.sources.iter().zip(&expected.sources) {
-        assert_eq!(a.input, b.input);
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.relative(), b.relative());
         assert_eq!(a.path, b.path);
         assert_eq!(a.root, b.root);
         assert_eq!(a.display, b.display);
@@ -384,7 +411,7 @@ fn project_dependent_traces_keep_their_fallback_under_pressure() {
         assert_eq!(worker.outgoing.len(), 1);
         let target = &graph.functions[worker.outgoing[0].target];
         assert_eq!(
-            graph.sources[target.file].relative,
+            graph.sources[target.file].relative(),
             format!("{project}/item.ts")
         );
     }
@@ -471,7 +498,7 @@ fn filters_keep_separate_measurements_and_promotions_restore_the_same_order() {
         let first = prepare(&root, &a, None, all, exclude);
         assert!(first.exact.is_none());
         let graph = first.finish(None).unwrap();
-        assert!(!graph.sources.iter().any(|s| s.relative == omitted));
+        assert!(!graph.sources.iter().any(|s| s.relative() == omitted));
         let second = prepare(&root, &z, None, all, exclude);
         assert!(second.exact.is_some());
         same_graph(&second.finish(None).unwrap(), &graph);

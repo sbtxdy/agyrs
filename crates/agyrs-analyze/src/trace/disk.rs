@@ -94,7 +94,7 @@ impl Session {
         }
         // A changed manifest or reexport can retarget unchanged calls.
         for ((path, bindings), source) in snapshot.sources.iter().zip(&graph.sources) {
-            if path != &source.relative || bindings != source.bindings.as_ref() {
+            if path != source.relative() || bindings != source.bindings.as_ref() {
                 return false;
             }
         }
@@ -150,7 +150,7 @@ impl Session {
             sources: graph
                 .sources
                 .iter()
-                .map(|s| (&s.relative, &*s.bindings))
+                .map(|s| (s.relative(), &*s.bindings))
                 .collect::<Vec<_>>(),
             links: graph
                 .functions

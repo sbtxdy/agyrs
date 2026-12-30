@@ -14,7 +14,9 @@ use std::sync::{Arc, Weak};
 
 pub(super) const UNRESOLVED: &str = "unresolved or external calls";
 const MAX_LINK_BYTES: usize = 12 * 1024 * 1024;
-type Names = HashMap<(FileLang, String), Vec<usize>>;
+// Choose the language once per caller so ordinary call sites can borrow
+// their lookup strings instead of constructing owned composite keys.
+pub(super) type Names = HashMap<FileLang, HashMap<String, Vec<usize>>>;
 
 #[derive(Default)]
 pub(super) struct LinkCache {
@@ -172,7 +174,7 @@ impl Snapshot {
         let mut same_syntax = versions.is_none();
         for ((saved, source), current) in files.iter().zip(&graph.sources).zip(syntax) {
             let old = &saved.syntax;
-            if saved.relative != source.relative || old.len() != current.len() {
+            if saved.relative != source.relative() || old.len() != current.len() {
                 return None;
             }
             let same_bindings =
@@ -187,7 +189,7 @@ impl Snapshot {
             // Compact snapshots retain declarations only. A version hit proves
             // the calls are unchanged, but a reexport can still change bindings.
             let same_calls = if let Some((before, after)) = versions {
-                before.files.get(source.input) == Some(after.files.get(source.input)?)
+                before.files.get(source.id.input) == Some(after.files.get(source.id.input)?)
             } else {
                 Arc::ptr_eq(old, current)
             };
@@ -234,12 +236,12 @@ impl Snapshot {
                 parsed
             };
             weight +=
-                source.relative.len() + source.bindings.link_weight() + function_bytes(&syntax);
+                source.relative().len() + source.bindings.link_weight() + function_bytes(&syntax);
             if weight > MAX_LINK_BYTES {
                 return None;
             }
             files.push(FileInputs {
-                relative: source.relative.clone(),
+                relative: source.relative().to_owned(),
                 bindings: Arc::clone(&source.bindings),
                 syntax,
             });
@@ -347,15 +349,16 @@ impl Graph {
             }
             let source = &self.sources[function.file];
             let def = &function.definition;
+            let names = names.entry(source.family).or_default();
             names
-                .entry(source.lookup_key(&def.name))
+                .entry(source.lookup_name(&def.name).into_owned())
                 .or_default()
                 .push(index);
             if def.name == "constructor"
                 && let Some(class) = &def.owner
             {
                 names
-                    .entry(source.lookup_key(&format!("new {class}")))
+                    .entry(source.lookup_name(&format!("new {class}")).into_owned())
                     .or_default()
                     .push(index);
             }
@@ -462,6 +465,7 @@ impl Graph {
                 });
             }
         }
+        drop(names);
         check()?;
         if !restored && let Some((session, repo)) = disk {
             session.publish(repo, self, &check);

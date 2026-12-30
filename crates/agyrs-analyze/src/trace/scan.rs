@@ -266,7 +266,7 @@ impl Inputs<'_> {
         if !source.deferred {
             return Ok(());
         }
-        let input = &self.files[source.input];
+        let input = &self.files[source.id.input];
         let cx = &self.contexts[input.root];
         let bound = input
             .read(cx, false)
@@ -741,7 +741,10 @@ impl<'a> Scan<'a> {
         } = bound;
         let file = self.graph.sources.len();
         self.graph.sources.push(Source {
-            input: index,
+            id: super::FileId {
+                root: input.root,
+                input: index,
+            },
             deferred: parsed.deferred_calls.is_some(),
             path: input.path.clone(),
             root: root.clone(),
@@ -751,7 +754,7 @@ impl<'a> Scan<'a> {
                 input.path.display().to_string()
             },
             revision,
-            relative: input.relative.clone(),
+            relative: (input.root != 0).then(|| input.relative.as_str().into()),
             bindings,
             forwarders: BTreeSet::new(),
             family: input.family,
@@ -838,11 +841,11 @@ impl<'a> Scan<'a> {
         let start_input = forward
             .as_ref()
             .and_then(|query| self.graph.functions.get(query.start))
-            .map(|function| self.graph.sources[function.file].input)
+            .map(|function| self.graph.sources[function.file].id.input)
             .or_else(|| {
                 selected_start
                     .and_then(|index| self.graph.functions.get(index))
-                    .map(|function| self.graph.sources[function.file].input)
+                    .map(|function| self.graph.sources[function.file].id.input)
             })
             .or(self.start_input)
             .map(|index| &self.inputs.files[index])
@@ -873,8 +876,7 @@ impl<'a> Scan<'a> {
         let mut bindings_complete = true;
         for source in &mut self.graph.sources {
             check()?;
-            let root = self.inputs.files[source.input].root;
-            if !source.expand_bindings(&self.inputs.contexts[root]) {
+            if !source.expand_bindings(&self.inputs.contexts[source.id.root]) {
                 // Without reusable links, deferring calls would force another
                 // parse on every query, even if a prior scan could replay.
                 bindings_complete = false;
