@@ -1082,6 +1082,50 @@ mod tests {
     }
 
     #[test]
+    fn long_scan_endpoints_have_the_same_priority_with_or_without_io_prefixes() {
+        let ws = TempDirGuard::new("trace-long-endpoints");
+        let dir = format!("{}/{}", "deep".repeat(30), "nested".repeat(20));
+        for (file, name) in [("a", "other"), ("y", "target"), ("z", "start")] {
+            ws.write(&format!("{dir}/{file}.rs"), &format!("fn {name}() {{}}"));
+        }
+        // A read gap keeps the promotion order observable in the final graph.
+        std::fs::File::create(ws.path().join("oversized.rs"))
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        let root = canonicalize_best_effort(ws.path());
+        let start = root.join(format!("{dir}/z.rs"));
+        let target = root.join(format!("{dir}/y.rs"));
+        let io_start = canonicalize_best_effort(&start);
+        let io_target = canonicalize_best_effort(&target);
+        assert_ne!(io_start, start);
+        let engine = WorkspaceEngine::new_default();
+        for (a, b) in [(&io_start, &io_target), (&start, &target)] {
+            let scan = Scan::prepare(
+                std::slice::from_ref(&root),
+                &TreeSitterAstAnalyzer,
+                Some(&engine),
+                ScanOptions {
+                    start_path: Some(a),
+                    target_path: Some(b),
+                    ..Default::default()
+                },
+                Instant::now() + Duration::from_secs(10),
+                &|| false,
+            )
+            .unwrap();
+            let graph = scan.finish(None).unwrap();
+            assert!(graph.partial);
+            let order: Vec<_> = graph
+                .functions
+                .iter()
+                .map(|f| f.definition.name.as_str())
+                .collect();
+            assert_eq!(order, ["start", "target", "other"]);
+        }
+    }
+
+    #[test]
     fn trace_disk_reopens_validates_inputs_and_falls_back() {
         const CHILD: &str = "AGYRS_TEST_TRACE_CHILD";
         if let Ok(expected) = std::env::var(CHILD) {
