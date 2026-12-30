@@ -81,6 +81,19 @@ impl Source {
         }
     }
 
+    fn call_name<'a>(&'a self, site: &'a CallSite) -> Result<&'a str, &'static str> {
+        match site.dispatch {
+            CallDispatch::Macro => Err("macro calls not expanded"),
+            CallDispatch::Dynamic if site.receiver.is_none() => {
+                Err("dynamic dispatch not resolved statically")
+            }
+            _ => Ok(self.bindings.call_name(
+                &site.name,
+                site.receiver.as_deref().or(site.qualifier.as_deref()),
+            )),
+        }
+    }
+
     fn evidence(
         &self,
         caller: &CallFunction,
@@ -550,28 +563,17 @@ impl Graph {
         let names = &names[&family];
         let mut seen = BTreeSet::new();
         for site in calls {
-            let issue = match site.dispatch {
-                CallDispatch::Macro => Some("macro calls not expanded"),
-                CallDispatch::Dynamic if site.receiver.is_none() => {
-                    Some("dynamic dispatch not resolved statically")
+            let name = match source.call_name(site) {
+                Ok(name) => name,
+                Err(issue) => {
+                    self.functions[caller].issues.insert(issue);
+                    continue;
                 }
-                _ => None,
             };
-            if let Some(issue) = issue {
-                self.functions[caller].issues.insert(issue);
-                continue;
-            }
             if matches!(family, FileLang::Java | FileLang::Ruby) {
                 let issue = "implicit receiver may dispatch dynamically";
                 self.functions[caller].issues.insert(issue);
             }
-            let name = if let Some(receiver) = &site.receiver {
-                source.bindings.call_name(&site.name, Some(receiver))
-            } else {
-                source
-                    .bindings
-                    .call_name(&site.name, site.qualifier.as_deref())
-            };
             let candidates = names
                 .get(source.lookup_name(name).as_ref())
                 .map_or(&[][..], Vec::as_slice);

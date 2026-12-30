@@ -2,10 +2,13 @@
 //! A complete single-root scan has one ordered slot per definition. That lets us
 //! reuse both directions, or link just the requested forward frontier.
 
+mod changes;
+
 use super::{Bindings, CallFunction, Edge, FileLang, Graph, Source, TraceCache};
 use crate::dep_graph::call_cache::{Version, declaration, function_bytes};
 use crate::dep_graph::resolve::ImportResolver;
 use crate::dep_graph::{ManifestFingerprints, are_manifest_fingerprints_stale};
+use changes::{Changes, Lookups, Slots};
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -99,6 +102,7 @@ impl LinkCache {
 struct Snapshot {
     root: PathBuf,
     inputs: SnapshotInputs,
+    lookups: Option<Lookups>,
     callers: Box<[CallEnds]>,
     edges: Box<[Edge]>,
     issues: Box<[&'static str]>,
@@ -131,6 +135,7 @@ impl ExactKey {
 struct Reuse {
     mask: Vec<bool>,
     same_syntax: bool,
+    slots: Option<Slots>,
 }
 
 struct FileInputs {
@@ -194,18 +199,19 @@ impl Snapshot {
         if self.root != graph.sources.first()?.root || files.len() != syntax.len() {
             return None;
         }
-        let mut reuse = Vec::with_capacity(self.callers.len());
+        let mut reuse = Vec::with_capacity(graph.functions.len());
+        let mut changes = Changes::default();
         let mut same_syntax = versions.is_none();
         for ((saved, source), current) in files.iter().zip(&graph.sources).zip(syntax) {
             let old = &saved.syntax;
-            if saved.relative != source.relative() || old.len() != current.len() {
+            if saved.relative != source.relative() {
                 return None;
             }
             let same_bindings =
                 Arc::ptr_eq(&saved.bindings, &source.bindings) || saved.bindings == source.bindings;
             if !same_bindings
                 && source.family == FileLang::Rust
-                && current.iter().any(|f| f.owner.is_some())
+                && old.iter().chain(current.iter()).any(|f| f.owner.is_some())
             {
                 // Changing an impl's type import can change edges in other files.
                 return None;
@@ -217,29 +223,40 @@ impl Snapshot {
             } else {
                 Arc::ptr_eq(old, current)
             };
-            if same_calls {
+            if same_calls && old.len() == current.len() {
                 reuse.extend(std::iter::repeat_n(same_bindings, current.len()));
                 continue;
             }
             same_syntax = false;
             #[cfg(test)]
             DEEP_CHECKS.set(DEEP_CHECKS.get() + 1);
+            if versions.is_some() && source.family == FileLang::Rust {
+                changes.compare(old, current);
+                reuse.extend(std::iter::repeat_n(false, current.len()));
+                continue;
+            }
+            if old.len() != current.len() {
+                return None;
+            }
             for (before, after) in old.iter().zip(current.iter()) {
                 // Source::evidence uses the declaration's owner and scopes, not
                 // its display coordinates. Call sites include their own positions.
-                if before.name != after.name
-                    || before.owner != after.owner
-                    || before.local_scope != after.local_scope
-                    || before.module_scope != after.module_scope
-                {
+                if !changes::same_declaration(before, after) {
                     return None;
                 }
                 reuse.push(versions.is_none() && same_bindings && before.calls == after.calls);
             }
         }
+        changes.invalidate(self.lookups.as_ref(), syntax, &mut reuse)?;
+        let slots = if changes.shifted {
+            Some(Slots::build(self, files, syntax, &reuse)?)
+        } else {
+            None
+        };
         Some(Reuse {
             mask: reuse,
             same_syntax,
+            slots,
         })
     }
 
@@ -247,7 +264,7 @@ impl Snapshot {
     // there must not leave an unbounded second owner here.
     fn retain_files(
         graph: &Graph,
-        syntax: Vec<Arc<[CallFunction]>>,
+        syntax: &[Arc<[CallFunction]>],
         compact: bool,
         bytes: &mut usize,
     ) -> Option<Vec<FileInputs>> {
@@ -257,7 +274,7 @@ impl Snapshot {
             let syntax = if compact && !source.deferred {
                 parsed.iter().map(declaration).collect()
             } else {
-                parsed
+                Arc::clone(parsed)
             };
             weight +=
                 source.relative().len() + source.bindings.link_weight() + function_bytes(&syntax);
@@ -278,8 +295,13 @@ impl Snapshot {
         graph: &Graph,
         syntax: Vec<Arc<[CallFunction]>>,
         exact: Option<ExactKey>,
-    ) -> Option<Self> {
-        let root = &graph.sources.first()?.root;
+        previous: Option<&Self>,
+        check: &impl Fn() -> Result<(), String>,
+    ) -> Result<Option<Self>, String> {
+        let Some(first) = graph.sources.first() else {
+            return Ok(None);
+        };
+        let root = &first.root;
         let mut edge_count = 0;
         let mut issue_count = 0;
         for function in &graph.functions {
@@ -292,8 +314,9 @@ impl Snapshot {
             + edge_count * size_of::<Edge>()
             + issue_count * size_of::<&str>();
         if bytes > MAX_LINK_BYTES {
-            return None;
+            return Ok(None);
         }
+        let mut lookups = None;
         let inputs = if let Some(key) = exact {
             bytes += key.files.capacity() * size_of::<(String, Version, String)>()
                 + key
@@ -302,19 +325,26 @@ impl Snapshot {
                     .map(|(path, _, digest)| path.capacity() + digest.capacity())
                     .sum::<usize>();
             if bytes > MAX_LINK_BYTES {
-                return None;
+                return Ok(None);
             }
             // Keep exact replay available even when declarations would exceed
             // the cache budget. Filtered slots do not align with full syntax.
             let retained = if key.exclude_tests {
                 None
             } else {
-                Self::retain_files(graph, syntax, true, &mut bytes)
+                Self::retain_files(graph, &syntax, true, &mut bytes)
             };
+            if retained.is_some() {
+                lookups = Lookups::capture(graph, &syntax, previous, &mut bytes, check)?;
+            }
             SnapshotInputs::Exact(key, retained)
         } else {
-            SnapshotInputs::Incremental(Self::retain_files(graph, syntax, false, &mut bytes)?)
+            let Some(files) = Self::retain_files(graph, &syntax, false, &mut bytes) else {
+                return Ok(None);
+            };
+            SnapshotInputs::Incremental(files)
         };
+        drop(syntax);
         let mut edges = Vec::with_capacity(edge_count);
         let mut issues = Vec::with_capacity(issue_count);
         let callers = graph
@@ -332,14 +362,15 @@ impl Snapshot {
                 }
             })
             .collect();
-        Some(Self {
+        Ok(Some(Self {
             root: root.clone(),
             inputs,
+            lookups,
             callers,
             edges: edges.into_boxed_slice(),
             issues: issues.into_boxed_slice(),
             bytes,
-        })
+        }))
     }
 }
 
@@ -453,6 +484,8 @@ impl Graph {
                     .try_for_each(|(source, calls)| load_calls(source, calls))?;
             }
         }
+        // Scan::push omits files without declarations. A resized source
+        // therefore always contributes at least one invalidated caller slot.
         let all_reusable = reuse
             .as_ref()
             .is_some_and(|plan| plan.mask.iter().all(|&hit| hit));
@@ -467,8 +500,17 @@ impl Graph {
             if let (Some(saved), Some(plan)) = (&previous, &reuse)
                 && plan.mask[caller]
             {
+                let caller = plan
+                    .slots
+                    .as_ref()
+                    .map_or(caller, |slots| slots.callers[caller]);
                 let hit = saved.calls(caller);
                 function.outgoing = hit.outgoing.to_vec();
+                if let Some(slots) = &plan.slots {
+                    for edge in &mut function.outgoing {
+                        edge.target = slots.targets[edge.target];
+                    }
+                }
                 function.issues.extend(hit.issues.iter().copied());
             } else {
                 let calls = &syntax[function.file][positions[caller]].calls;
@@ -510,7 +552,8 @@ impl Graph {
         if let Some(cache) = cache
             && !reuse.is_some_and(|plan| plan.same_syntax && all_reusable)
         {
-            let next = Snapshot::capture(self, syntax, exact).map(Arc::new);
+            let next =
+                Snapshot::capture(self, syntax, exact, previous.as_deref(), &check)?.map(Arc::new);
             check()?;
             let mut state = cache.inner.lock();
             let slot = if is_root {

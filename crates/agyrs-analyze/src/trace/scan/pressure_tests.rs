@@ -120,6 +120,74 @@ fn oversized_file(ws: &TempDirGuard) {
 }
 
 #[test]
+fn compact_rust_edits_recheck_lookup_dependencies_and_shift_both_edge_ends() {
+    use crate::trace::links::RELINKED;
+
+    let ws = TempDirGuard::new("compact-rust-edits");
+    oversized_file(&ws);
+    ws.write("src/api.rs", "pub fn old() {}\npub fn stable() {}");
+    ws.write(
+        "src/lib.rs",
+        "mod api;\nuse crate::api::old as alias;\nfn entry() { alias(); }",
+    );
+    ws.write("src/pending.rs", "fn pending() { missing(); }");
+    ws.write("src/other.rs", "fn other() {}");
+    ws.write(
+        "src/z.rs",
+        "use crate::api::stable;\nfn untouched() { stable(); local(); extra!(); }\nfn local() {}",
+    );
+    ws.write("zz.ts", "function a(){ b() } function b(){}");
+    let engine = WorkspaceEngine::new_default();
+    run(&ws, &engine);
+    let (initial, _) = run(&ws, &engine);
+    assert_eq!(run(&ws, &engine).1.restored, 1);
+    let edges = |g: &Graph, name: &str| {
+        g.functions
+            .iter()
+            .find(|f| f.definition.name == name)
+            .unwrap()
+            .outgoing
+            .len()
+    };
+    assert_eq!(edges(&initial, "entry"), 1);
+    assert_eq!(edges(&initial, "pending"), 0);
+    assert_eq!(edges(&initial, "untouched"), 2);
+    let edit = |file: &str, text: &str, relinked| {
+        ws.write(file, text);
+        engine.invalidate_paths(&[ws.path().join(file)]);
+        RELINKED.set(0);
+        let (graph, stats) = run(&ws, &engine);
+        assert_eq!(RELINKED.get(), relinked);
+        assert_eq!(stats.restored, 0);
+        same_graph(&graph, &cold(&ws));
+        let (warm, stats) = run(&ws, &engine);
+        assert_eq!(stats.restored, 1);
+        same_graph(&warm, &graph);
+        graph
+    };
+    // Refresh this caller's keys and carry over the deferred alias in lib.rs.
+    edit("src/pending.rs", "fn pending() { new_name(); }", 1);
+    let renamed = edit("src/api.rs", "pub fn new_name() {}\npub fn stable() {}", 2);
+    assert_eq!(edges(&renamed, "entry"), 0);
+    assert_eq!(edges(&renamed, "pending"), 1);
+    let ambiguous = edit("src/other.rs", "fn other() {}\nfn new_name() {}", 1);
+    assert!(ambiguous.reverse_issues.contains("ambiguous calls skipped"));
+    let unique = edit("src/other.rs", "fn other() {}", 1);
+    assert_eq!(edges(&unique, "pending"), 1);
+    // A same-named macro never consults the function index.
+    edit(
+        "src/api.rs",
+        "pub fn new_name() {}\nfn extra() {}\npub fn stable() {}",
+        0,
+    );
+    let restored = edit("src/api.rs", "pub fn old() {}\npub fn stable() {}", 2);
+    assert_eq!(edges(&restored, "entry"), 1);
+    assert_eq!(edges(&restored, "pending"), 0);
+    // Removing the last declaration drops a source slot, forcing a rebuild.
+    edit("src/other.rs", "// no declarations", 5);
+}
+
+#[test]
 fn same_tick_rewrite_cannot_reuse_bound_calls_or_replay_old_edges() {
     use crate::dep_graph::call_cache::Observation;
 
