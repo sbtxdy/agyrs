@@ -116,6 +116,13 @@ impl ParsedFile {
 
 pub(crate) type Version = (FileFingerprint, FileChangeStamp, u64);
 
+/// Clock reliability is a property of the read, not part of the file's identity.
+#[derive(Clone, Copy)]
+pub(crate) struct Observation {
+    pub version: Version,
+    pub stable_at_read: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct BoundFile {
     pub revision: String,
@@ -194,7 +201,7 @@ pub(crate) struct ScanScope {
 
 struct Entry {
     indexed: Option<Weak<str>>,
-    version: Option<Version>,
+    version: Option<Observation>,
     resolver: Weak<ImportResolver>,
     file: BoundFile,
     weight: usize,
@@ -261,28 +268,45 @@ impl CallCache {
         self.pressure.insert(scope.selection, scope);
     }
 
+    pub(crate) fn requires_digest(&self, path: &str) -> bool {
+        self.entries
+            .get(path)
+            .and_then(|entry| entry.version)
+            .is_some_and(|old| !old.stable_at_read)
+    }
+
     pub(crate) fn get_bound(
         &mut self,
         path: &str,
-        version: Version,
+        live: Observation,
+        checked_digest: Option<&str>,
         resolver: &Arc<ImportResolver>,
         declarations_only: bool,
         #[cfg(test)] stats: &parking_lot::Mutex<ScanStats>,
     ) -> Option<(BoundFile, WorkingSet)> {
-        if version.1 == FileChangeStamp::default() {
+        if live.version.1 == FileChangeStamp::default() {
             return None;
         }
         let entry = self.hit(path, |entry| {
+            let same_version = entry.version.is_some_and(|old| {
+                old.version == live.version
+                    && match checked_digest {
+                        Some(digest) => entry.file.parsed.digest == digest,
+                        None => old.stable_at_read && live.stable_at_read,
+                    }
+            });
             #[cfg(test)]
-            if entry.version != Some(version) {
+            if !same_version {
                 stats.lock().version_misses += 1;
             } else if !entry.resolver.ptr_eq(&Arc::downgrade(resolver)) {
                 stats.lock().resolver_misses += 1;
             }
-            entry.version == Some(version)
+            same_version
                 && entry.resolver.ptr_eq(&Arc::downgrade(resolver))
                 && (declarations_only || entry.file.parsed.deferred_calls.is_none())
         })?;
+        // After one verified read outside the margin, future hits can use metadata.
+        entry.version = Some(live);
         #[cfg(test)]
         {
             let mut stats = stats.lock();
@@ -300,7 +324,7 @@ impl CallCache {
         ))
     }
 
-    fn hit(&mut self, path: &str, matches: impl FnOnce(&Entry) -> bool) -> Option<&Entry> {
+    fn hit(&mut self, path: &str, matches: impl FnOnce(&Entry) -> bool) -> Option<&mut Entry> {
         let entry = self.entries.get_mut(path).filter(|entry| matches(entry))?;
         self.clock += 1;
         entry.last_used = self.clock;
@@ -333,7 +357,7 @@ impl CallCache {
         &mut self,
         path: &str,
         indexed: Option<&Arc<str>>,
-        version: Option<Version>,
+        version: Option<Observation>,
         resolver: &Arc<ImportResolver>,
         file: BoundFile,
         #[cfg(test)] stats: &parking_lot::Mutex<ScanStats>,

@@ -1,3 +1,5 @@
+mod source;
+
 use super::*;
 use crate::tests::TempDirGuard;
 use agyrs_outline::TreeSitterAstAnalyzer;
@@ -509,7 +511,7 @@ fn impact_hands_off_only_identical_bundle_inputs_once() {
         None,
         &file,
         "",
-        &changed,
+        (&changed, None),
         &changed.lines().collect::<Vec<_>>(),
         Some(pending),
     )
@@ -525,7 +527,7 @@ fn impact_hands_off_only_identical_bundle_inputs_once() {
         None,
         &reused,
         "",
-        source,
+        (source, None),
         &source.lines().collect::<Vec<_>>(),
         Some(pending),
     )

@@ -93,6 +93,81 @@ fn oversized_file(ws: &TempDirGuard) {
 }
 
 #[test]
+fn same_tick_rewrite_cannot_reuse_bound_calls_or_replay_old_edges() {
+    use crate::dep_graph::call_cache::Observation;
+
+    let ws = TempDirGuard::new("call-same-tick");
+    oversized_file(&ws);
+    let original = "fn one() {}\nfn two() {}\nfn entry() { one(); }";
+    let edited = original.replace("one();", "two();");
+    ws.write("main.rs", original);
+    let engine = WorkspaceEngine::new_default();
+    let prepare = || {
+        Scan::prepare(
+            &[ws.path().to_owned()],
+            &TreeSitterAstAnalyzer,
+            Some(&engine),
+            ScanOptions::default(),
+            Instant::now() + Duration::from_secs(30),
+            &|| false,
+        )
+        .unwrap()
+    };
+    let (initial, _) = run(&ws, &engine);
+    let first = prepare();
+    let files = &first.exact.as_ref().unwrap().files;
+    let slot = files
+        .iter()
+        .position(|(name, ..)| name == "main.rs")
+        .unwrap();
+    let (_, version, digest) = &files[slot];
+    let version = *version;
+    assert_eq!(digest, &agyrs_core::rev::sha256_hex(original.as_bytes()));
+    {
+        let cx = &first.inputs.contexts[0];
+        let cache = cx.cache.as_ref().unwrap();
+        let mut calls = cache.graph.calls.lock();
+        let mut hit = |stable_at_read, checked| {
+            calls
+                .get_bound(
+                    "main.rs",
+                    Observation {
+                        version,
+                        stable_at_read,
+                    },
+                    checked,
+                    &cx.resolver,
+                    true,
+                    &cache.stats,
+                )
+                .is_some()
+        };
+        // Age alone cannot upgrade a previous read. Verify the entire digest
+        // even when a candidate shares its displayed 12-character revision.
+        let mut wrong = digest.clone();
+        wrong.replace_range(12..13, if &digest[12..13] == "0" { "1" } else { "0" });
+        assert!(hit(false, Some(digest.as_str())));
+        assert!(!hit(true, None));
+        assert!(!hit(true, Some(wrong.as_str())));
+        assert!(hit(true, Some(digest.as_str())));
+        assert!(hit(true, None));
+    }
+    same_graph(&first.finish(None).unwrap(), &initial);
+
+    ws.write("main.rs", &edited);
+    engine.invalidate_paths(&[ws.path().join("main.rs")]);
+    let mut changed = prepare();
+    let stats = Arc::clone(&changed.inputs.contexts[0].cache.as_ref().unwrap().stats);
+    // Emulate clock and catalog collisions at the exact replay boundary.
+    let key = &mut changed.exact.as_mut().unwrap().files[slot];
+    assert_eq!(key.0, "main.rs");
+    assert_eq!(key.2, agyrs_core::rev::sha256_hex(edited.as_bytes()));
+    key.1 = version;
+    same_graph(&changed.finish(None).unwrap(), &cold(&ws));
+    assert_eq!(stats.lock().restored, 0);
+}
+
+#[test]
 fn rejected_entry_replays_after_edits_and_remeasures_after_shrink() {
     let ws = TempDirGuard::new("call-reject");
     oversized_file(&ws);
@@ -213,11 +288,16 @@ fn exact_replay_and_measurement_require_a_live_stamp_and_catalog_version() {
         len: 0,
         mtime_ns: 1,
     };
-    for version in [None, Some((fp, FileChangeStamp::default(), 1))] {
+    let unstamped = crate::dep_graph::call_cache::Observation {
+        version: (fp, FileChangeStamp::default(), 1),
+        stable_at_read: false,
+    };
+    for version in [None, Some(unstamped)] {
         let input = Loaded::Text {
             source: Arc::from(""),
             indexed: false,
             version,
+            digest: None,
         };
         assert!(input.reliable_version().is_none());
     }

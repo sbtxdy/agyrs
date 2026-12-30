@@ -5,7 +5,7 @@ use agyrs_core::lang::FileLang;
 use agyrs_core::paths::{strip_windows_verbatim, to_windows_io_path};
 use agyrs_core::rev::sha256_hex;
 use agyrs_core::structural::StructuralPattern;
-use agyrs_core::workspace::{CachedAstBundle, RepoHandle, WorkspaceEngine};
+use agyrs_core::workspace::{CachedAstBundle, RepoHandle, SourceSnapshot, WorkspaceEngine};
 use agyrs_core::{
     AstAnalyzer, AstBundle, AstBundleRequest, CallFunction, CallGraphFile, ImportedModule,
     JsCallSite, JsModuleNames, JsPreview, NoiseSpan, OutlineSymbol, SkeletonMode, SymbolRangeKind,
@@ -421,7 +421,7 @@ impl PendingCalls {
     }
 }
 
-// Only analyze_shared_bundle is intercepted. Forward even methods with defaults:
+// Only cache misses are intercepted. Forward even methods with defaults:
 // providers can override them independently (including the two cache ABIs).
 macro_rules! forward {
     ($(fn $name:ident $(<$lt:lifetime>)? ($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
@@ -431,26 +431,36 @@ macro_rules! forward {
     };
 }
 
-impl AstAnalyzer for ImpactAnalyzer<'_> {
-    fn analyze_shared_bundle(
+impl ImpactAnalyzer<'_> {
+    fn share_bundle(
         &self,
         path: &Path,
         source: &str,
         req: AstBundleRequest,
         file_bytes: u64,
+        snapshot: Option<&SourceSnapshot<'_>>,
     ) -> CachedAstBundle {
         #[cfg(test)]
         {
             self.stats.lock().candidates += 1;
         }
-        let pending = match self.eligible(path, source, req, file_bytes) {
+        let fallback = || match snapshot {
+            Some(file) => self.inner.analyze_source_imports(file),
+            None => self
+                .inner
+                .analyze_shared_bundle(path, source, req, file_bytes),
+        };
+        let eligible = if snapshot.is_some_and(|file| !file.is_plain_utf8()) {
+            Err(Skip::InputView)
+        } else {
+            self.eligible(path, source, req, file_bytes)
+        };
+        let pending = match eligible {
             Ok(pending) => pending,
             Err(_reason) => {
                 #[cfg(test)]
                 self.stats.lock().skip(_reason);
-                return self
-                    .inner
-                    .analyze_shared_bundle(path, source, req, file_bytes);
+                return fallback();
             }
         };
         let key = to_windows_io_path(path);
@@ -465,11 +475,22 @@ impl AstAnalyzer for ImpactAnalyzer<'_> {
             attempt.set(Some(result));
             result.is_ok()
         };
-        let (bundle, graph) = self
-            .inner
-            .analyze_bundle_with_calls(path, source, req, &reserve);
+        // Only the provider can certify an import slice for both views.
+        // The reservation, charge and digest always describe the raw walk.
+        let result = if snapshot.is_some_and(|file| file.normalized().len() != source.len()) {
+            self.inner
+                .analyze_crlf_imports_with_calls(path, source, &reserve)
+        } else {
+            Some(
+                self.inner
+                    .analyze_bundle_with_calls(path, source, req, &reserve),
+            )
+        };
         #[cfg(test)]
         self.stats.lock().reservation(attempt.get());
+        let Some((bundle, graph)) = result else {
+            return fallback();
+        };
         let bundle = bundle.into_shared(req);
         let (Some(graph), Some(imports)) = (graph, &bundle.imports) else {
             return bundle;
@@ -522,8 +543,32 @@ impl AstAnalyzer for ImpactAnalyzer<'_> {
         }
         bundle
     }
+}
+
+impl AstAnalyzer for ImpactAnalyzer<'_> {
+    fn analyze_shared_bundle(
+        &self,
+        path: &Path,
+        source: &str,
+        req: AstBundleRequest,
+        file_bytes: u64,
+    ) -> CachedAstBundle {
+        self.share_bundle(path, source, req, file_bytes, None)
+    }
+
+    fn analyze_source_imports(&self, source: &SourceSnapshot<'_>) -> CachedAstBundle {
+        self.share_bundle(
+            source.path(),
+            source.raw(),
+            AstBundleRequest::IMPORTS,
+            source.version().0.len,
+            Some(source),
+        )
+    }
 
     forward! {
+        fn analyze_crlf_imports_with_calls(path: &Path, raw: &str, reserve: &dyn Fn() -> bool)
+            -> Option<(AstBundle, Option<CallGraphFile>)>;
         fn call_graph_abi() -> Option<&'static str>;
         fn snapshot_abi() -> Option<&'static str>;
         fn is_supported_path(path: &Path) -> bool;

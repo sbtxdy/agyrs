@@ -105,7 +105,9 @@ struct Snapshot {
 /// Include even files without definitions: they can forward imports.
 pub(super) struct ExactKey {
     pub resolver: Weak<ImportResolver>,
-    pub files: Vec<(String, Version)>,
+    // Compact entries can outlive their bound files. Retain the full raw
+    // digest so equal metadata cannot resurrect another revision's edges.
+    pub files: Vec<(String, Version, String)>,
     pub exclude_tests: bool,
 }
 
@@ -263,11 +265,11 @@ impl Snapshot {
             return None;
         }
         let inputs = if let Some(key) = exact {
-            bytes += key.files.capacity() * size_of::<(String, Version)>()
+            bytes += key.files.capacity() * size_of::<(String, Version, String)>()
                 + key
                     .files
                     .iter()
-                    .map(|(path, _)| path.capacity())
+                    .map(|(path, _, digest)| path.capacity() + digest.capacity())
                     .sum::<usize>();
             if bytes > MAX_LINK_BYTES {
                 return None;

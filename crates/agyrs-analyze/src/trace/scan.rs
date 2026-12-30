@@ -603,11 +603,7 @@ impl<'a> Scan<'a> {
                     break;
                 }
                 bytes += item.bytes();
-                if let Some(version) = item.reliable_version() {
-                    if let Some(key) = &mut scan.exact {
-                        key.files.push((files[index].relative.clone(), version));
-                    }
-                } else {
+                if item.reliable_version().is_none() {
                     scan.exact = None;
                     scan.measurement = None;
                 }
@@ -618,13 +614,16 @@ impl<'a> Scan<'a> {
                 if Instant::now() >= deadline {
                     return None;
                 }
-                file.parse(
+                let item = item?;
+                let version = item.reliable_version();
+                let (bound, charge) = file.parse(
                     &inputs.contexts[file.root],
                     analyzer,
-                    item?,
+                    item,
                     compact(file),
                     pending,
-                )
+                )?;
+                Some((bound, charge, version))
             };
             let parsed: Vec<_> = if loaded.len() >= 8 {
                 loaded.into_par_iter().enumerate().map(parse).collect()
@@ -633,7 +632,7 @@ impl<'a> Scan<'a> {
             };
             for (i, result) in parsed.into_iter().enumerate() {
                 check()?;
-                let Some((bound, charge)) = result else {
+                let Some((bound, charge, version)) = result else {
                     scan.graph.partial = true;
                     continue;
                 };
@@ -644,6 +643,12 @@ impl<'a> Scan<'a> {
                 }
                 scan.no_call_data = false;
                 let input = &scan.inputs.files[offset + i];
+                if let Some(key) = &mut scan.exact
+                    && let Some(version) = version
+                {
+                    key.files
+                        .push((input.relative.clone(), version, bound.parsed.digest.clone()));
+                }
                 let cx = &mut scan.inputs.contexts[input.root];
                 if let Some(session) = cx.cache.as_mut().and_then(|cache| cache.disk.as_mut()) {
                     session.record(&input.relative, Arc::clone(&bound.parsed));

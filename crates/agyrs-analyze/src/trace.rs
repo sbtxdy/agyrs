@@ -20,7 +20,7 @@ use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::paths::rel_posix_under;
 #[cfg(test)]
 use agyrs_core::rev::content_rev;
-use agyrs_core::workspace::{FileChangeStamp, RepoHandle, WorkspaceEngine};
+use agyrs_core::workspace::{FileChangeStamp, FileFingerprint, RepoHandle, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, CallDispatch, CallFunction, CallSite};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -384,29 +384,36 @@ impl TraceCache {
 
     #[cfg(test)]
     fn indexed_text(&self, path: &Path, key: &str) -> Option<Arc<str>> {
-        let (fp, stamp) = FileChangeStamp::probe_regular_file(path)?;
-        self.verified_text(path, key, (fp, stamp, 0))
+        let (raw, fp, stamp) =
+            agyrs_core::workspace::read_stamped_text_canonical(path, MAX_FILE_BYTES)?;
+        self.verified_text(path, key, (fp, stamp), Some(&raw))
     }
 
     fn verified_text(
         &self,
         path: &Path,
         key: &str,
-        live: crate::dep_graph::call_cache::Version,
+        live: (FileFingerprint, FileChangeStamp),
+        checked_raw: Option<&str>,
     ) -> Option<Arc<str>> {
-        let (text, fp, stamp) = {
+        let (text, fp, stamp, stable) = {
             let state = self.repo.read_state();
             let file = state.files.get(*state.path_to_idx.get(key)?)?;
-            (file.text.clone()?, file.fingerprint, file.stamp)
+            (
+                file.text.clone()?,
+                file.fingerprint,
+                file.stamp,
+                file.stamp_stable_at_read,
+            )
         };
         if fp.len > MAX_FILE_BYTES || stamp == FileChangeStamp::default() {
             return None;
         }
-        if (live.0, live.1) != (fp, stamp) {
+        if live != (fp, stamp) || checked_raw.is_some_and(|raw| raw != &*text) {
             self.repo.apply_write_through(&[path.to_owned()]);
             return None;
         }
-        Some(text)
+        (stable || checked_raw.is_some()).then_some(text)
     }
 }
 
@@ -415,19 +422,23 @@ thread_local! {
     static REVISION_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+fn source_digest(source: &str) -> String {
+    #[cfg(test)]
+    REVISION_HASHES.set(REVISION_HASHES.get() + 1);
+    agyrs_core::rev::sha256_hex(source.as_bytes())
+}
+
 fn parse_file(
     analyzer: &dyn AstAnalyzer,
     cache: Option<&TraceCache>,
     path: &Path,
     key: &str,
-    source: &str,
+    (source, digest): (&str, Option<String>),
     lines: &[&str],
     pending: Option<&PendingCalls>,
 ) -> Option<(String, Arc<ParsedFile>)> {
     let calls = cache.map(|cache| &cache.graph.calls);
-    #[cfg(test)]
-    REVISION_HASHES.set(REVISION_HASHES.get() + 1);
-    let digest = agyrs_core::rev::sha256_hex(source.as_bytes());
+    let digest = digest.unwrap_or_else(|| source_digest(source));
     let revision = digest[..12].to_owned();
     if let Some(hit) = calls.and_then(|calls| calls.lock().get(key, &revision))
         && hit.digest == digest
@@ -1659,7 +1670,6 @@ fn bare_alias() { renamed(); }
 
     #[test]
     fn scoped_trace_reuses_indexed_revision_and_rejects_a_changed_stamp() {
-        use agyrs_core::workspace::FileFingerprint;
         use std::fs::{File, FileTimes};
         use std::os::windows::fs::FileTimesExt;
         use std::time::UNIX_EPOCH;
