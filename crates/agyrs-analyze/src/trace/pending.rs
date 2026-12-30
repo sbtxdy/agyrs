@@ -5,78 +5,255 @@ use agyrs_core::lang::FileLang;
 use agyrs_core::paths::{strip_windows_verbatim, to_windows_io_path};
 use agyrs_core::rev::sha256_hex;
 use agyrs_core::structural::StructuralPattern;
-use agyrs_core::workspace::WorkspaceEngine;
+use agyrs_core::workspace::{CachedAstBundle, RepoHandle, WorkspaceEngine};
 use agyrs_core::{
     AstAnalyzer, AstBundle, AstBundleRequest, CallFunction, CallGraphFile, ImportedModule,
     JsCallSite, JsModuleNames, JsPreview, NoiseSpan, OutlineSymbol, SkeletonMode, SymbolRangeKind,
     SyntaxCheckReport,
 };
 use parking_lot::Mutex;
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Skip {
+    NoImports,
+    InputView,
+    Oversized,
+    Language,
+    OutsideRoot,
+    Cached,
+    Cancelled,
+    Deadline,
+    FileLimit,
+    SourceLimit,
+    Duplicate,
+    OutsideScan,
+    EstimatedCutoff,
+    EntryLimit,
+    SyntaxLimit,
+    #[cfg(test)]
+    NoCallWalk,
+    #[cfg(test)]
+    Digest,
+}
+
+// Keep diagnostics local to one request across all Rayon workers. No
+// counters or metrics locks are present in the production build.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct Stats {
+    candidates: usize,
+    reservations: usize,
+    traversals: usize,
+    walked_entries: usize,
+    module_calls: usize,
+    // Only the syntax actually stored for the consumer.
+    functions: usize,
+    calls: usize,
+    imports: usize,
+    import_bytes: usize,
+    saved: usize,
+    taken: usize,
+    resident_bytes: usize,
+    peak_bytes: usize,
+    // Keep admission, post-walk rejection and identity checks separate.
+    skipped: HashMap<Skip, usize>,
+    discarded: HashMap<Skip, usize>,
+    mismatches: HashMap<Skip, usize>,
+}
+
+#[cfg(test)]
+impl Stats {
+    fn skip(&mut self, reason: Skip) {
+        *self.skipped.entry(reason).or_default() += 1;
+    }
+
+    fn reservation(&mut self, attempt: Option<Result<(), Skip>>) {
+        match attempt {
+            Some(Ok(())) => self.reservations += 1,
+            Some(Err(reason)) => self.skip(reason),
+            None => self.skip(Skip::NoCallWalk),
+        }
+    }
+
+    fn discard(&mut self, reason: Skip) {
+        *self.discarded.entry(reason).or_default() += 1;
+    }
+
+    fn unused(&self) -> usize {
+        self.saved - self.taken
+    }
+
+    fn store(&mut self, syntax: &Syntax, calls: usize, bytes: usize, import_bytes: usize) {
+        self.saved += 1;
+        self.functions += syntax.functions.len();
+        self.calls += calls;
+        self.imports += syntax.imports.len();
+        self.import_bytes += import_bytes;
+        self.resident_bytes += bytes;
+        self.peak_bytes = self.peak_bytes.max(self.resident_bytes);
+    }
+}
+
+type SavedCalls = (Vec<CallFunction>, bool, Arc<[ImportedModule]>);
 
 struct Syntax {
     digest: String,
     source_bytes: usize,
     functions: Vec<CallFunction>,
     partial: bool,
-    imports: Vec<ImportedModule>,
+    imports: Arc<[ImportedModule]>,
 }
 
-// Cumulative per request, independent of trace's own admission order. Keep a
-// slot even for in-flight, discarded or consumed results. No refunds on take.
+// Include the allocation holding Syntax and the 64-byte SHA-256 hex digest.
+// The path table has its own MAX_FILES cap, independent of retained syntax.
+const SYNTAX_OVERHEAD: usize = size_of::<Syntax>() + 64;
+
+fn syntax_bytes(functions: &Vec<CallFunction>, import_bytes: usize) -> usize {
+    SYNTAX_OVERHEAD
+        + function_bytes(functions)
+        + (functions.capacity() - functions.len()) * size_of::<CallFunction>()
+        + import_bytes
+}
+
+// The dependency cache may process test importers and other files in separate
+// parallel passes. An early completion in either pass says nothing about its
+// position in the subsequent trace. Estimate the prefix from completed work,
+// never from in-flight reservations. A bad estimate only loses a cache hit.
+enum Slot {
+    Candidate(u64),
+    Reserved(Option<Box<Syntax>>),
+}
+
 #[derive(Default)]
 struct Pending {
-    files: HashMap<PathBuf, Option<Box<Syntax>>>,
+    files: HashMap<PathBuf, Slot>,
+    restrict_to_plan: bool,
+    reserved: usize,
     source_bytes: usize,
+    measured_bytes: usize,
     entries: usize,
     syntax_bytes: usize,
 }
 
 impl Pending {
-    fn reserve(&mut self, path: PathBuf, bytes: usize) -> bool {
-        if self.files.len() >= MAX_FILES
-            || bytes > MAX_BYTES - self.source_bytes
-            || self.entries >= MAX_ENTRIES
-        {
-            return false;
-        }
-        let Entry::Vacant(slot) = self.files.entry(path) else {
-            return false;
+    fn plan(repo: &RepoHandle, language: FileLang, start: &Path) -> Self {
+        let mut inputs: Vec<_> = {
+            let state = repo.read_state();
+            if !state.has_healthy_catalog()
+                || state.skipped_errors != 0
+                || state.unreachable_dirs != 0
+            {
+                return Self::default();
+            }
+            state
+                .files
+                .iter()
+                .filter(|file| family(&file.abs_path) == Some(language))
+                .take(MAX_FILES)
+                .filter(|file| file.fingerprint.len <= MAX_FILE_BYTES)
+                .map(|file| {
+                    (
+                        to_windows_io_path(&file.abs_path).into_owned(),
+                        file.text
+                            .as_ref()
+                            .map_or(file.fingerprint.len, |s| s.len() as u64),
+                    )
+                })
+                .collect()
         };
-        slot.insert(None);
-        self.source_bytes += bytes;
-        true
+        // Match the single-root, single-language ScanOptions used by impact:
+        // cap catalog membership first, then promote only an admitted start.
+        inputs.sort_unstable_by(|(a, _), (b, _)| (a != start, a).cmp(&(b != start, b)));
+        let mut prefix = 0;
+        let files = inputs
+            .into_iter()
+            .map(|(path, bytes)| {
+                let slot = Slot::Candidate(prefix);
+                prefix += bytes;
+                (path, slot)
+            })
+            .collect();
+        Self {
+            files,
+            restrict_to_plan: true,
+            ..Self::default()
+        }
     }
 
-    // The tree must be walked before its size is known. Charge completed
-    // traversals under the same lock before copying any imports.
-    fn charge(&mut self, count: usize, bytes: usize) -> bool {
+    // A slot remains reserved even after rejection or consumption. Source,
+    // traversal and retained syntax limits are cumulative and independent.
+    fn reserve(&mut self, path: &Path, bytes: usize) -> Result<(), Skip> {
+        if self.reserved >= MAX_FILES {
+            return Err(Skip::FileLimit);
+        }
+        if bytes > MAX_BYTES - self.source_bytes {
+            return Err(Skip::SourceLimit);
+        }
+        if self.entries >= MAX_ENTRIES {
+            return Err(Skip::EntryLimit);
+        }
+        // A large result can miss while a later one still fits. Only stop
+        // when even a file with no functions and no imports cannot fit.
+        if MAX_BYTES - self.syntax_bytes < SYNTAX_OVERHEAD + import_bytes(&[]) {
+            return Err(Skip::SyntaxLimit);
+        }
+        let slot = if self.restrict_to_plan {
+            self.files.get_mut(path).ok_or(Skip::OutsideScan)?
+        } else {
+            self.files
+                .entry(path.to_owned())
+                .or_insert(Slot::Candidate(0))
+        };
+        let Slot::Candidate(prefix) = *slot else {
+            return Err(Skip::Duplicate);
+        };
+        // Project completed entries per byte onto the catalog prefix. No
+        // estimate can admit a file into the graph or override a hard limit.
+        if prefix > (MAX_BYTES - bytes) as u64
+            || prefix * self.entries as u64 > self.measured_bytes as u64 * MAX_ENTRIES as u64
+        {
+            return Err(Skip::EstimatedCutoff);
+        }
+        *slot = Slot::Reserved(None);
+        self.reserved += 1;
+        self.source_bytes += bytes;
+        Ok(())
+    }
+
+    // The cost of a call walk is known only when it returns. Charge even a
+    // discarded walk and close admission on overflow, including concurrent ones.
+    fn charge(&mut self, count: usize, bytes: usize, source_bytes: usize) -> Result<(), Skip> {
+        self.measured_bytes += source_bytes;
         if count > MAX_ENTRIES - self.entries {
             self.entries = MAX_ENTRIES;
-            return false;
+            return Err(Skip::EntryLimit);
         }
         self.entries += count;
         // Grouped imports can expand a short source into very long paths.
-        // Bound the retained syntax separately from the input byte budget.
+        // Bound retained syntax independently from input bytes and traversal.
         if bytes > MAX_BYTES - self.syntax_bytes {
-            return false;
+            return Err(Skip::SyntaxLimit);
         }
         self.syntax_bytes += bytes;
-        true
+        Ok(())
     }
 }
 
 pub(crate) struct ImpactAnalyzer<'a> {
     inner: &'a dyn AstAnalyzer,
     language: FileLang,
+    start: PathBuf,
     engine: &'a WorkspaceEngine,
     root: &'a Path,
     deadline: Instant,
     request: &'a tokio::sync::oneshot::Sender<()>,
-    pending: OnceLock<Option<PendingCalls>>,
+    pending: OnceLock<Result<PendingCalls, Skip>>,
+    #[cfg(test)]
+    stats: Arc<Mutex<Stats>>,
 }
 
 impl<'a> ImpactAnalyzer<'a> {
@@ -89,50 +266,117 @@ impl<'a> ImpactAnalyzer<'a> {
         request: &'a tokio::sync::oneshot::Sender<()>,
     ) -> Option<Self> {
         inner.call_graph_abi()?;
+        let start = to_windows_io_path(&root.join(target)).into_owned();
+        if agyrs_core::lang::missing_grammar(inner, &start).is_some() {
+            return None;
+        }
         Some(Self {
             inner,
             language: family(target)?,
+            start,
             engine: engine?,
             root,
             deadline,
             request,
             pending: OnceLock::new(),
+            #[cfg(test)]
+            stats: Arc::default(),
         })
     }
 
     // Text ranking only borrows an existing repo. Wait until a real bundle
     // miss, after the caller scan has registered the root, to probe once.
-    fn cold(&self) -> Option<PendingCalls> {
-        let repo = self.engine.get_tracked_repo(self.root)?;
-        if repo.root() != self.root
-            || repo
-                .dep_graph_extension(links::LinkCache::default)
-                .has_root()
+    fn cold(&self) -> Result<PendingCalls, Skip> {
+        let repo = self
+            .engine
+            .get_tracked_repo(self.root)
+            .ok_or(Skip::OutsideRoot)?;
+        if repo.root() != self.root {
+            return Err(Skip::OutsideRoot);
+        }
+        if repo
+            .dep_graph_extension(links::LinkCache::default)
+            .has_root()
             || repo.has_trace_cache()
         {
-            return None;
+            return Err(Skip::Cached);
         }
-        Some(PendingCalls::default())
+        Ok(PendingCalls {
+            state: Mutex::new(Pending::plan(&repo, self.language, &self.start)),
+            #[cfg(test)]
+            stats: Arc::clone(&self.stats),
+        })
     }
 
-    fn active(&self) -> bool {
-        !self.request.is_closed() && Instant::now() < self.deadline
+    fn active(&self) -> Result<(), Skip> {
+        if self.request.is_closed() {
+            return Err(Skip::Cancelled);
+        }
+        // Use the same headroom as disk publication for mandatory work.
+        if self.deadline.saturating_duration_since(Instant::now()) <= super::OPTIONAL_WORK_MARGIN {
+            return Err(Skip::Deadline);
+        }
+        Ok(())
+    }
+
+    fn eligible(
+        &self,
+        path: &Path,
+        source: &str,
+        req: AstBundleRequest,
+        file_bytes: u64,
+    ) -> Result<&PendingCalls, Skip> {
+        if !req.imports {
+            return Err(Skip::NoImports);
+        }
+        // Normalized or decoded bytes need not match trace's input. A length
+        // match alone never authorizes reuse: take checks the live digest.
+        if file_bytes != source.len() as u64 || source.starts_with('\u{feff}') {
+            return Err(Skip::InputView);
+        }
+        if file_bytes > MAX_FILE_BYTES {
+            return Err(Skip::Oversized);
+        }
+        if family(path) != Some(self.language) {
+            return Err(Skip::Language);
+        }
+        self.active()?;
+        if !(path.starts_with(self.root)
+            || strip_windows_verbatim(path.to_owned()).starts_with(self.root))
+        {
+            return Err(Skip::OutsideRoot);
+        }
+        self.pending
+            .get_or_init(|| self.cold())
+            .as_ref()
+            .map_err(|&why| why)
     }
 
     pub(crate) fn pending(&self) -> Option<&PendingCalls> {
-        self.pending.get()?.as_ref()
+        self.pending.get()?.as_ref().ok()
     }
 }
 
 #[derive(Default)]
 pub(crate) struct PendingCalls {
     state: Mutex<Pending>,
+    #[cfg(test)]
+    stats: Arc<Mutex<Stats>>,
 }
 
 impl PendingCalls {
     pub(super) fn release_unused(&self) {
-        // Release speculative results outside the lock before linking and saving.
-        let unused = std::mem::take(&mut self.state.lock().files);
+        // No more reservations once scanning finishes, even on a fallback
+        // walk. Drop speculative results outside the lock before linking.
+        let unused = {
+            let mut state = self.state.lock();
+            state.restrict_to_plan = true;
+            #[cfg(test)]
+            {
+                self.stats.lock().resident_bytes = 0;
+            }
+            std::mem::take(&mut state.files)
+        };
         drop(unused);
     }
 
@@ -143,16 +387,41 @@ impl PendingCalls {
         path: &Path,
         source_bytes: usize,
         digest: &str,
-    ) -> Option<(Vec<CallFunction>, bool, Vec<ImportedModule>)> {
-        let syntax = self.state.lock().files.get_mut(path)?.take()?;
+    ) -> Option<SavedCalls> {
+        let syntax = {
+            let mut state = self.state.lock();
+            let Slot::Reserved(slot) = state.files.get_mut(path)? else {
+                return None;
+            };
+            let syntax = slot.take()?;
+            #[cfg(test)]
+            {
+                self.stats.lock().resident_bytes -=
+                    syntax_bytes(&syntax.functions, import_bytes(&syntax.imports));
+            }
+            syntax
+        };
         if syntax.source_bytes != source_bytes || syntax.digest != digest {
+            #[cfg(test)]
+            {
+                let reason = if syntax.source_bytes != source_bytes {
+                    Skip::InputView
+                } else {
+                    Skip::Digest
+                };
+                *self.stats.lock().mismatches.entry(reason).or_default() += 1;
+            }
             return None;
+        }
+        #[cfg(test)]
+        {
+            self.stats.lock().taken += 1;
         }
         Some((syntax.functions, syntax.partial, syntax.imports))
     }
 }
 
-// Only analyze_cached_bundle is intercepted. Forward even methods with defaults:
+// Only analyze_shared_bundle is intercepted. Forward even methods with defaults:
 // providers can override them independently (including the two cache ABIs).
 macro_rules! forward {
     ($(fn $name:ident $(<$lt:lifetime>)? ($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
@@ -163,71 +432,93 @@ macro_rules! forward {
 }
 
 impl AstAnalyzer for ImpactAnalyzer<'_> {
-    fn analyze_cached_bundle(
+    fn analyze_shared_bundle(
         &self,
         path: &Path,
         source: &str,
         req: AstBundleRequest,
         file_bytes: u64,
-    ) -> AstBundle {
-        // A CRLF-normalized bundle cannot be reused for trace's original text.
-        // A length match never authorizes reuse: take() checks the live digest.
-        if !req.imports
-            || file_bytes != source.len() as u64
-            || file_bytes > MAX_FILE_BYTES
-            || family(path) != Some(self.language)
-            || !self.active()
-            || !(path.starts_with(self.root)
-                || strip_windows_verbatim(path.to_owned()).starts_with(self.root))
+    ) -> CachedAstBundle {
+        #[cfg(test)]
         {
-            return self
-                .inner
-                .analyze_cached_bundle(path, source, req, file_bytes);
+            self.stats.lock().candidates += 1;
         }
-        let Some(pending) = self.pending.get_or_init(|| self.cold()) else {
-            return self
-                .inner
-                .analyze_cached_bundle(path, source, req, file_bytes);
+        let pending = match self.eligible(path, source, req, file_bytes) {
+            Ok(pending) => pending,
+            Err(_reason) => {
+                #[cfg(test)]
+                self.stats.lock().skip(_reason);
+                return self
+                    .inner
+                    .analyze_shared_bundle(path, source, req, file_bytes);
+            }
         };
-        // Use the same long-path representation as trace's input catalog.
         let key = to_windows_io_path(path);
+        #[cfg(test)]
+        let attempt = std::cell::Cell::new(None);
         let reserve = || {
-            let key = key.as_ref().to_owned();
             let mut state = pending.state.lock();
-            self.active() && state.reserve(key, source.len())
+            let result = self
+                .active()
+                .and_then(|()| state.reserve(&key, source.len()));
+            #[cfg(test)]
+            attempt.set(Some(result));
+            result.is_ok()
         };
         let (bundle, graph) = self
             .inner
             .analyze_bundle_with_calls(path, source, req, &reserve);
-        let Some(graph) = graph else {
+        #[cfg(test)]
+        self.stats.lock().reservation(attempt.get());
+        let bundle = bundle.into_shared(req);
+        let (Some(graph), Some(imports)) = (graph, &bundle.imports) else {
             return bundle;
         };
-        let entries = graph.module_calls.len()
-            + bundle.imports.len()
-            + graph
-                .functions
-                .iter()
-                .map(|f| 1 + f.calls.len())
-                .sum::<usize>();
-        let bytes = function_bytes(&graph.functions)
-            + (graph.functions.capacity() - graph.functions.len()) * size_of::<CallFunction>()
-            + import_bytes(&bundle.imports);
-        if !self.active() || !pending.state.lock().charge(entries, bytes) {
+        // Only the call traversal is speculative. Count even module-level
+        // commands that trace discards. The required imports are shared with
+        // the dependency cache and charged in full against the syntax budget.
+        let calls = graph.functions.iter().map(|f| f.calls.len()).sum::<usize>();
+        let entries = graph.functions.len() + calls + graph.module_calls.len();
+        let import_bytes = import_bytes(imports);
+        let bytes = syntax_bytes(&graph.functions, import_bytes);
+        #[cfg(test)]
+        {
+            let mut stats = self.stats.lock();
+            stats.traversals += 1;
+            stats.walked_entries += entries;
+            stats.module_calls += graph.module_calls.len();
+        }
+        drop(graph.module_calls);
+        if let Err(_reason) = pending
+            .state
+            .lock()
+            .charge(entries, bytes, source.len())
+            .and_then(|()| self.active())
+        {
+            #[cfg(test)]
+            self.stats.lock().discard(_reason);
             return bundle;
         }
-        // Only named callers enter trace. Keep their original allocations.
-        drop(graph.module_calls);
         let syntax = Box::new(Syntax {
             digest: sha256_hex(source.as_bytes()),
             source_bytes: source.len(),
             functions: graph.functions,
             partial: graph.partial,
-            imports: bundle.imports.clone(),
+            imports: Arc::clone(imports),
         });
-        if self.active()
-            && let Some(slot @ None) = pending.state.lock().files.get_mut(key.as_ref())
+        if let Some(Slot::Reserved(slot @ None)) = pending.state.lock().files.get_mut(key.as_ref())
         {
-            *slot = Some(syntax);
+            match self.active() {
+                Ok(()) => {
+                    #[cfg(test)]
+                    self.stats.lock().store(&syntax, calls, bytes, import_bytes);
+                    *slot = Some(syntax);
+                }
+                Err(_why) => {
+                    #[cfg(test)]
+                    self.stats.lock().discard(_why);
+                }
+            }
         }
         bundle
     }
@@ -256,8 +547,10 @@ impl AstAnalyzer for ImpactAnalyzer<'_> {
         fn has_js_test_entrypoint(path: &Path, source: &str) -> bool;
         fn check_syntax(path: &Path, source: &str) -> SyntaxCheckReport;
         fn extract_noise_spans(path: &Path, source: &str) -> Vec<NoiseSpan>;
+        fn literal_indent_ranges(path: &Path, source: &str) -> Option<Vec<std::ops::RangeInclusive<usize>>>;
         fn extract_imports(path: &Path, source: &str) -> Vec<ImportedModule>;
         fn analyze_bundle(path: &Path, source: &str, req: AstBundleRequest) -> AstBundle;
+        fn analyze_cached_bundle(path: &Path, source: &str, req: AstBundleRequest, file_bytes: u64) -> AstBundle;
         fn analyze_bundle_with_calls(path: &Path, source: &str, req: AstBundleRequest,
             reserve: &dyn Fn() -> bool) -> (AstBundle, Option<CallGraphFile>);
         fn render_file_skeleton(path: &Path, source: &str, symbols: &[OutlineSymbol],
@@ -266,126 +559,4 @@ impl AstAnalyzer for ImpactAnalyzer<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tests::TempDirGuard;
-    use agyrs_outline::TreeSitterAstAnalyzer;
-    use std::time::Duration;
-
-    #[test]
-    fn impact_hands_off_only_identical_bundle_inputs_once() {
-        let ws = TempDirGuard::new("impact-bundle");
-        let engine = WorkspaceEngine::new_default();
-        let repo = engine.get_or_create_repo(ws.path());
-        let root = repo.root();
-        let trace_path = |rel: &str| to_windows_io_path(&root.join(rel)).into_owned();
-        let path = trace_path("src/lib.rs");
-        let provider = TreeSitterAstAnalyzer;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let shared = ImpactAnalyzer::for_target(
-            &provider,
-            Some(&engine),
-            root,
-            &path,
-            Instant::now() + Duration::from_secs(5),
-            &tx,
-        )
-        .unwrap();
-        let source = "use crate::api::run;\nfn main() { run(); }\n";
-        let req = AstBundleRequest {
-            symbols: true,
-            noise_spans: true,
-            imports: true,
-        };
-        assert_eq!(shared.snapshot_abi(), provider.snapshot_abi());
-        assert_eq!(shared.call_graph_abi(), provider.call_graph_abi());
-        assert!(shared.check_syntax(&path, source).supported);
-        let analyze =
-            |file: &Path| shared.analyze_cached_bundle(file, source, req, source.len() as u64);
-        let outside = root.with_file_name("other.rs");
-        analyze(&outside);
-        assert!(shared.pending().is_none());
-        let crlf = source.replace('\n', "\r\n");
-        let normalized = engine.ast_cache().get_or_compute_bundle_canonical(
-            &trace_path("normalized.rs"),
-            agyrs_core::workspace::FileFingerprint {
-                len: crlf.len() as u64,
-                mtime_ns: 1,
-            },
-            source,
-            &shared,
-            req,
-        );
-        assert!(shared.pending().is_none());
-        let bundle = analyze(&path);
-        let pending = shared.pending().unwrap();
-        let (expected, imports) = provider.extract_calls_and_imports(&path, source).unwrap();
-        let digest = sha256_hex(source.as_bytes());
-        let len = source.len();
-        assert!(pending.take(&outside, len, &digest).is_none());
-        let (functions, partial, saved) = pending.take(&path, len, &digest).unwrap();
-        assert_eq!(functions[0].calls, expected.functions[0].calls);
-        assert_eq!(partial, expected.partial);
-        assert_eq!(bundle.imports, imports);
-        assert_eq!(normalized.imports.as_deref(), Some(imports.as_slice()));
-        assert_eq!(saved, imports);
-        assert!(pending.take(&path, len, &digest).is_none());
-
-        // Isolate both checks, including a matching 12-character revision.
-        let mut wrong = sha256_hex(b"other");
-        wrong.replace_range(..12, &digest[..12]);
-        for (name, bytes, hash) in [
-            ("length.rs", len + 1, digest.clone()),
-            ("hash.rs", len, wrong),
-            ("lines.rs", crlf.len(), sha256_hex(crlf.as_bytes())),
-        ] {
-            let file = trace_path(name);
-            analyze(&file);
-            assert!(pending.take(&file, bytes, &hash).is_none());
-        }
-        let file = trace_path("changed.rs");
-        analyze(&file);
-        let changed = source.replace("run", "new");
-        let (_, parsed) =
-            super::super::parse_file(&provider, None, &file, "", &changed, None, Some(pending))
-                .unwrap();
-        assert_eq!(parsed.functions[0].calls[0].name, "new");
-        assert!(pending.take(&file, len, &digest).is_none());
-        let bom = format!("\u{feff}{source}");
-        let (_, graph) = shared.analyze_bundle_with_calls(&path, &bom, req, &|| true);
-        assert!(graph.is_none());
-        let deep = root.join("long".repeat(60)).join("lib.rs");
-        let plain = strip_windows_verbatim(deep.clone());
-        let io = to_windows_io_path(&plain);
-        assert_ne!(io.as_ref(), plain);
-        analyze(&deep);
-        assert!(pending.take(&io, len, &digest).is_some());
-        let prefixed = io.with_file_name("other.rs");
-        analyze(&prefixed);
-        assert!(pending.take(&prefixed, len, &digest).is_some());
-        analyze(&trace_path("unused.rs"));
-        assert!(pending.state.lock().files.values().any(Option::is_some));
-        pending.release_unused();
-        assert!(pending.state.lock().files.is_empty());
-        drop(rx);
-        let file = trace_path("cancelled.rs");
-        assert_eq!(analyze(&file).imports, imports);
-        assert!(pending.take(&file, len, &digest).is_none());
-    }
-
-    #[test]
-    fn reservations_are_cumulative_and_exclude_in_flight_duplicates() {
-        let mut pending = Pending::default();
-        assert!(pending.reserve("a.rs".into(), 1));
-        assert!(!pending.reserve("a.rs".into(), 1));
-        assert!(pending.reserve("b.rs".into(), MAX_BYTES - 1));
-        assert!(!pending.reserve("c.rs".into(), 1));
-        assert!(pending.charge(MAX_ENTRIES - 1, 1));
-        assert!(!pending.charge(2, 0));
-        assert!(!pending.reserve("d.rs".into(), 0));
-        let mut expanded = Pending::default();
-        assert!(!expanded.charge(1, MAX_BYTES + 1));
-        assert!(expanded.charge(1, MAX_BYTES));
-        assert!(!expanded.charge(1, 1));
-    }
-}
+mod tests;

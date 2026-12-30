@@ -110,9 +110,11 @@ impl Input {
         let key = self.key(cx);
         let cache = cx.cache.as_ref();
         let indexed = indexed.then_some(&source);
-        let (revision, parsed) =
-            parse_file(analyzer, cache, &self.path, &key, &source, indexed, pending)?;
         let lines: Vec<_> = source.lines().collect();
+        let (revision, parsed) = cache
+            .zip(indexed)
+            .and_then(|(cache, text)| cache.graph.calls.lock().get_indexed(&key, text))
+            .or_else(|| parse_file(analyzer, cache, &self.path, &key, &source, &lines, pending))?;
         let mut bindings =
             Bindings::collect(&self.relative, &lines, &parsed.imports, Some(&cx.resolver));
         if self.family == FileLang::Rust {

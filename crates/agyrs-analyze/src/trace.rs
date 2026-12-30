@@ -7,7 +7,7 @@ pub(crate) use pending::{ImpactAnalyzer, PendingCalls};
 
 pub use scan::{Forward, Scan, ScanOptions, Timings};
 
-use crate::dep_graph::call_cache::ParsedFile;
+use crate::dep_graph::call_cache::{ParsedFile, ParsedImports};
 use crate::dep_graph::{
     ManifestFingerprints, cache::CachedRepoDepGraph, is_dep_graph_manifest_rel,
     resolve::ImportResolver, snapshot_manifest_fingerprints,
@@ -25,8 +25,10 @@ use agyrs_core::{AstAnalyzer, CallDispatch, CallFunction, CallSite};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+// Allow time for mandatory analysis and rendering after optional work.
+const OPTIONAL_WORK_MARGIN: Duration = Duration::from_millis(250);
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 150_000;
 pub(crate) const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -419,15 +421,10 @@ fn parse_file(
     path: &Path,
     key: &str,
     source: &str,
-    indexed: Option<&Arc<str>>,
+    lines: &[&str],
     pending: Option<&PendingCalls>,
 ) -> Option<(String, Arc<ParsedFile>)> {
     let calls = cache.map(|cache| &cache.graph.calls);
-    if let (Some(calls), Some(text)) = (calls, indexed)
-        && let Some(hit) = calls.lock().get_indexed(key, text)
-    {
-        return Some(hit);
-    }
     #[cfg(test)]
     REVISION_HASHES.set(REVISION_HASHES.get() + 1);
     let digest = agyrs_core::rev::sha256_hex(source.as_bytes());
@@ -438,24 +435,30 @@ fn parse_file(
         return Some((revision, hit));
     }
     let disk = cache.and_then(|cache| cache.disk.as_ref());
-    let saved = disk
-        .and_then(|session| session.take(key, &digest))
-        .or_else(|| pending?.take(path, source.len(), &digest));
-    let (functions, partial, imports) = match saved {
-        Some(record) => record,
-        None => {
-            #[cfg(test)]
-            if let Some(cache) = cache {
-                cache.stats.lock().parses += 1;
-            }
-            let (graph, imports) = analyzer.extract_calls_and_imports(path, source)?;
-            (graph.functions, graph.partial, imports)
+    let (functions, partial, imports) = if let Some((functions, partial, imports)) =
+        disk.and_then(|session| session.take(key, &digest))
+    {
+        (functions, partial, ParsedImports::Owned(imports))
+    } else if let Some((functions, partial, imports)) =
+        pending.and_then(|pending| pending.take(path, source.len(), &digest))
+    {
+        (functions, partial, ParsedImports::Shared(imports))
+    } else {
+        #[cfg(test)]
+        if let Some(cache) = cache {
+            cache.stats.lock().parses += 1;
         }
+        let (graph, imports) = analyzer.extract_calls_and_imports(path, source)?;
+        (
+            graph.functions,
+            graph.partial,
+            ParsedImports::Owned(imports),
+        )
     };
     let file = Arc::new(ParsedFile {
         digest,
         source_bytes: source.len(),
-        utf16_columns: scan::columns(&functions, &source.lines().collect::<Vec<_>>()),
+        utf16_columns: scan::columns(&functions, lines),
         functions: functions.into(),
         partial,
         imports,
@@ -1084,6 +1087,30 @@ mod tests {
         if let Ok(expected) = std::env::var(CHILD) {
             let root = std::env::current_dir().unwrap().join("repo");
             let engine = WorkspaceEngine::new_default();
+            if expected == "0" {
+                // This fresh process has only the disk snapshot as a scheduling hint.
+                let repo = engine.get_or_create_repo(&root);
+                assert!(repo.has_trace_cache());
+                let (tx, _rx) = tokio::sync::oneshot::channel();
+                let path = repo.root().join("main.ts");
+                let shared = ImpactAnalyzer::for_target(
+                    &TreeSitterAstAnalyzer,
+                    Some(&engine),
+                    repo.root(),
+                    &path,
+                    Instant::now() + Duration::from_secs(10),
+                    &tx,
+                )
+                .unwrap();
+                let source = std::fs::read_to_string(&path).unwrap();
+                let req = agyrs_core::AstBundleRequest {
+                    imports: true,
+                    ..Default::default()
+                };
+                let bundle = shared.analyze_shared_bundle(&path, &source, req, source.len() as u64);
+                assert!(!bundle.imports.unwrap().is_empty());
+                assert!(shared.pending().is_none());
+            }
             links::RELINKED.set(0);
             let graph = Graph::scan_with_engine(
                 &[root],

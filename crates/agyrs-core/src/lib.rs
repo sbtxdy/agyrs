@@ -258,6 +258,17 @@ pub struct AstBundle {
     pub imports: Vec<ImportedModule>,
 }
 
+impl AstBundle {
+    /// Share just the fields requested on this cache miss, including empty results.
+    pub fn into_shared(self, req: AstBundleRequest) -> workspace::CachedAstBundle {
+        workspace::CachedAstBundle {
+            symbols: req.symbols.then(|| self.symbols.into()),
+            noise_spans: req.noise_spans.then(|| self.noise_spans.into()),
+            imports: req.imports.then(|| self.imports.into()),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct CallGraphFile {
     pub functions: Vec<CallFunction>,
@@ -583,6 +594,19 @@ pub trait AstAnalyzer: Send + Sync {
         _file_bytes: u64,
     ) -> AstBundle {
         self.analyze_bundle(path, source, req)
+    }
+
+    /// Compute missing fields for FileAstCache. A request-local consumer can
+    /// share these exact allocations without looking up a possibly newer entry.
+    fn analyze_shared_bundle(
+        &self,
+        path: &Path,
+        source: &str,
+        req: AstBundleRequest,
+        file_bytes: u64,
+    ) -> workspace::CachedAstBundle {
+        self.analyze_cached_bundle(path, source, req, file_bytes)
+            .into_shared(req)
     }
 
     /// Return the normal bundle. Only produce calls after reserving once, and

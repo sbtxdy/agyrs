@@ -12,13 +12,31 @@ const MAX_BYTES: usize = 12 * 1024 * 1024;
 // Keep room for syntax when text alone would take more than half the LRU.
 pub(crate) const FULL_TEXT_BUDGET: u64 = (MAX_BYTES / 2) as u64;
 
+// Only handoffs share the import allocation with the AST cache. A disk hit
+// or an independent parse already owns its vector and can keep it as is.
+pub(crate) enum ParsedImports {
+    Owned(Vec<ImportedModule>),
+    Shared(Arc<[ImportedModule]>),
+}
+
+impl std::ops::Deref for ParsedImports {
+    type Target = [ImportedModule];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(imports) => imports,
+            Self::Shared(imports) => imports,
+        }
+    }
+}
+
 pub(crate) struct ParsedFile {
     pub digest: String,
     pub source_bytes: usize,
     pub functions: Arc<[CallFunction]>,
     pub utf16_columns: Box<[Option<usize>]>,
     pub partial: bool,
-    pub imports: Vec<ImportedModule>,
+    pub imports: ParsedImports,
     /// When present, only the declarations were retained. Preserve the original
     /// entry budget and depth-boundary information without keeping every call.
     pub deferred_calls: Option<Box<[usize]>>,
@@ -51,16 +69,32 @@ pub(crate) fn function_bytes(functions: &[CallFunction]) -> usize {
     bytes
 }
 
+fn import_strings(imports: &[ImportedModule]) -> usize {
+    imports
+        .iter()
+        .map(|imp| {
+            imp.specifier.capacity()
+                + imp.kind.capacity()
+                + imp.alias.as_ref().map_or(0, String::capacity)
+        })
+        .sum()
+}
+
 pub(crate) fn import_bytes(imports: &[ImportedModule]) -> usize {
-    size_of_val(imports)
-        + imports
-            .iter()
-            .map(|imp| {
-                imp.specifier.capacity()
-                    + imp.kind.capacity()
-                    + imp.alias.as_ref().map_or(0, String::capacity)
-            })
-            .sum::<usize>()
+    // Include the strong and weak counts of the shared slice. Each cache
+    // budgets the allocation it can keep alive on its own.
+    2 * size_of::<usize>() + size_of_val(imports) + import_strings(imports)
+}
+
+impl ParsedImports {
+    fn weight(&self) -> usize {
+        match self {
+            Self::Owned(imports) => {
+                imports.capacity() * size_of::<ImportedModule>() + import_strings(imports)
+            }
+            Self::Shared(imports) => import_bytes(imports),
+        }
+    }
 }
 
 impl ParsedFile {
@@ -76,8 +110,7 @@ impl ParsedFile {
             + function_bytes(&self.functions)
             + size_of_val(&*self.utf16_columns)
             + self.deferred_calls.as_deref().map_or(0, size_of_val)
-            + import_bytes(&self.imports)
-            + (self.imports.capacity() - self.imports.len()) * size_of::<ImportedModule>()
+            + self.imports.weight()
     }
 }
 
@@ -108,7 +141,7 @@ impl BoundFile {
                 functions: parsed.functions.iter().map(declaration).collect(),
                 utf16_columns: parsed.utf16_columns.clone(),
                 partial: parsed.partial,
-                imports: Vec::new(),
+                imports: ParsedImports::Owned(Vec::new()),
                 deferred_calls: Some(parsed.functions.iter().map(|f| f.calls.len()).collect()),
             }),
         }
@@ -389,6 +422,37 @@ impl CallCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_weight_tracks_the_allocation_held_by_each_file() {
+        let mut imports = Vec::with_capacity(8);
+        imports.push(ImportedModule {
+            specifier: "crate::api".into(),
+            alias: Some("renamed".into()),
+            kind: "use".into(),
+            line: 1,
+            end_line: 1,
+            is_reexport: false,
+        });
+        let strings = imports[0].specifier.capacity()
+            + imports[0].kind.capacity()
+            + imports[0].alias.as_ref().unwrap().capacity();
+        let capacity = imports.capacity();
+        let owned = ParsedImports::Owned(imports);
+        assert_eq!(
+            owned.weight(),
+            capacity * size_of::<ImportedModule>() + strings
+        );
+        assert_eq!(ParsedImports::Owned(Vec::new()).weight(), 0);
+        let ParsedImports::Owned(imports) = owned else {
+            unreachable!()
+        };
+        let shared = ParsedImports::Shared(imports.into());
+        assert_eq!(
+            shared.weight(),
+            2 * size_of::<usize>() + size_of::<ImportedModule>() + strings
+        );
+    }
 
     #[test]
     fn working_set_can_overflow_when_another_scan_performs_the_evictions() {

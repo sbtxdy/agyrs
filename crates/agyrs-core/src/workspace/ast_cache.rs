@@ -463,15 +463,15 @@ impl FileAstCache {
 
         // Parse outside the lock. Merge only missing slices of the same source version.
         let computed =
-            analyzer.analyze_cached_bundle(abs_path, normalized_source, missing, fingerprint.len);
+            analyzer.analyze_shared_bundle(abs_path, normalized_source, missing, fingerprint.len);
         if missing.symbols {
-            cached.symbols = Some(Arc::from(computed.symbols));
+            cached.symbols = computed.symbols;
         }
         if missing.noise_spans {
-            cached.noise_spans = Some(Arc::from(computed.noise_spans));
+            cached.noise_spans = computed.noise_spans;
         }
         if missing.imports {
-            cached.imports = Some(Arc::from(computed.imports));
+            cached.imports = computed.imports;
         }
 
         let version = AstVersion {
@@ -1182,6 +1182,41 @@ mod tests {
     }
 
     #[test]
+    fn shared_bundle_preserves_cache_hook_and_distinguishes_empty_from_missing() {
+        struct Legacy;
+        impl AstAnalyzer for Legacy {
+            fn is_supported_path(&self, _: &Path) -> bool {
+                true
+            }
+            fn extract_symbols(&self, _: &Path, _: &[&str]) -> Vec<OutlineSymbol> {
+                unreachable!()
+            }
+            fn analyze_cached_bundle(
+                &self,
+                _: &Path,
+                source: &str,
+                req: AstBundleRequest,
+                file_bytes: u64,
+            ) -> AstBundle {
+                assert_eq!((source, file_bytes), ("x\n", 3));
+                assert!(req.imports && !req.symbols && !req.noise_spans);
+                AstBundle {
+                    symbols: vec![sample_symbol("unrequested")],
+                    ..AstBundle::default()
+                }
+            }
+        }
+        let req = AstBundleRequest {
+            symbols: false,
+            noise_spans: false,
+            imports: true,
+        };
+        let result = Legacy.analyze_shared_bundle(Path::new("file.rs"), "x\n", req, 3);
+        assert!(result.imports.unwrap().is_empty());
+        assert!(result.symbols.is_none() && result.noise_spans.is_none());
+    }
+
+    #[test]
     fn fingerprint_change_invalidates_stale_outline_and_bundle_and_caches_partial_slices() {
         let cache = FileAstCache::new(1024 * 1024);
         let analyzer = CountingAnalyzer::new();
@@ -1217,8 +1252,8 @@ mod tests {
         assert_eq!(analyzer.symbol_calls.load(Ordering::SeqCst), 0);
         assert_eq!(analyzer.import_calls.load(Ordering::SeqCst), 1);
 
-        // Repeat same request under fp1 -> 100% cache hit (0 extra parses).
-        let _ = cache.get_or_compute_bundle(
+        // A repeated request shares the very same allocation.
+        let repeated = cache.get_or_compute_bundle(
             &path,
             fp1,
             "fn v1() {}",
@@ -1230,6 +1265,11 @@ mod tests {
             },
         );
         assert_eq!(analyzer.calls.load(Ordering::SeqCst), 1);
+
+        assert!(Arc::ptr_eq(
+            b1.imports.as_ref().unwrap(),
+            repeated.imports.as_ref().unwrap()
+        ));
 
         // Fingerprint changes to fp2 -> recomputes requested slices and discards stale outline text.
         fs::write(&path, "fn v2_longer_body() {}").unwrap();

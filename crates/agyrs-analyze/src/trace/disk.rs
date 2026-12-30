@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 type Syntax = (Vec<CallFunction>, bool, Vec<ImportedModule>);
 type SavedFiles = HashMap<String, (String, Option<Syntax>)>;
@@ -126,7 +126,7 @@ impl Session {
         let can_save = || {
             check().is_ok()
                 && self.deadline.saturating_duration_since(Instant::now())
-                    > Duration::from_millis(250)
+                    > super::OPTIONAL_WORK_MARGIN
         };
         if graph.functions.is_empty() || !can_save() {
             return;
@@ -142,7 +142,7 @@ impl Session {
                         path,
                         (
                             &parsed.digest,
-                            (&*parsed.functions, parsed.partial, &parsed.imports),
+                            (&*parsed.functions, parsed.partial, &*parsed.imports),
                         ),
                     )
                 })
