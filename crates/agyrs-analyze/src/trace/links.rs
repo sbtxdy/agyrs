@@ -30,13 +30,22 @@ pub(super) struct LinkCache {
 struct LinkCacheState {
     root: Option<Arc<Snapshot>>,
     scoped: Option<Arc<Snapshot>>,
-    resolver: Option<CachedResolver>,
+    resolver: Option<Arc<CachedResolver>>,
 }
 
-struct CachedResolver {
+pub(super) struct CachedResolver {
     root: PathBuf,
     resolver: Arc<ImportResolver>,
     manifests: ManifestFingerprints,
+}
+
+impl CachedResolver {
+    pub(super) fn fresh(&self, root: &Path) -> Option<(Arc<ImportResolver>, ManifestFingerprints)> {
+        (self.root == root
+            && !self.resolver.extra_config_files_stale()
+            && !are_manifest_fingerprints_stale(&self.manifests))
+        .then(|| (Arc::clone(&self.resolver), Arc::clone(&self.manifests)))
+    }
 }
 
 impl LinkCache {
@@ -44,36 +53,38 @@ impl LinkCache {
         self.inner.lock().root.is_some()
     }
 
-    pub(super) fn fresh_resolver(
-        &self,
-        root: &Path,
-    ) -> Option<(Arc<ImportResolver>, ManifestFingerprints)> {
-        let (resolver, manifests) = {
-            let state = self.inner.lock();
-            let entry = state.resolver.as_ref()?;
-            if entry.root != root {
-                return None;
-            }
-            (Arc::clone(&entry.resolver), Arc::clone(&entry.manifests))
-        };
-        if resolver.extra_config_files_stale() || are_manifest_fingerprints_stale(&manifests) {
-            None
-        } else {
-            Some((resolver, manifests))
-        }
+    pub(super) fn resolver(&self) -> Option<Arc<CachedResolver>> {
+        self.inner.lock().resolver.clone()
     }
 
-    pub(super) fn store_resolver(
+    pub(super) fn publish_resolver(
         &self,
-        root: PathBuf,
+        previous: Option<&Arc<CachedResolver>>,
+        root: &Path,
         resolver: Arc<ImportResolver>,
         manifests: ManifestFingerprints,
-    ) {
-        self.inner.lock().resolver = Some(CachedResolver {
-            root,
-            resolver,
+    ) -> Arc<ImportResolver> {
+        let mut state = self.inner.lock();
+        if let Some(current) = &state.resolver
+            && previous.is_none_or(|old| !Arc::ptr_eq(old, current))
+        {
+            // Concurrent cold scans must agree on the Arc used to key calls
+            // and links. Check the winning walk and configuration outside the lock.
+            let current = Arc::clone(current);
+            drop(state);
+            if current.resolver.known_files() == resolver.known_files()
+                && let Some((shared, _)) = current.fresh(root)
+            {
+                return shared;
+            }
+            return resolver;
+        }
+        state.resolver = Some(Arc::new(CachedResolver {
+            root: root.to_owned(),
+            resolver: Arc::clone(&resolver),
             manifests,
-        });
+        }));
+        resolver
     }
 
     #[cfg(test)]
@@ -91,11 +102,7 @@ impl LinkCache {
 
     #[cfg(test)]
     pub(super) fn cached_resolver_arc(&self) -> Option<Arc<ImportResolver>> {
-        self.inner
-            .lock()
-            .resolver
-            .as_ref()
-            .map(|entry| Arc::clone(&entry.resolver))
+        self.resolver().map(|entry| Arc::clone(&entry.resolver))
     }
 }
 

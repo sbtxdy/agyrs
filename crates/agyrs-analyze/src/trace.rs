@@ -361,7 +361,11 @@ fn resolve_for_root(
         return Arc::new(ImportResolver::build(root, known));
     };
     let link_cache = cache.repo.dep_graph_extension(links::LinkCache::default);
-    let own = link_cache.fresh_resolver(root);
+    let previous = link_cache.resolver();
+    let publish = |resolver, manifests| {
+        link_cache.publish_resolver(previous.as_ref(), root, resolver, manifests)
+    };
+    let own = previous.as_ref().and_then(|entry| entry.fresh(root));
     let from_own = own.is_some();
     let cached = own.or_else(|| {
         cache.repo.sync_if_needed(false);
@@ -377,7 +381,7 @@ fn resolve_for_root(
         Some((resolver, manifests)) => match reuse_cached_resolver(known, resolver) {
             Ok((resolved, updated)) => {
                 if can_store && (!from_own || updated) {
-                    link_cache.store_resolver(root.to_path_buf(), Arc::clone(&resolved), manifests);
+                    return publish(resolved, manifests);
                 }
                 return resolved;
             }
@@ -390,7 +394,7 @@ fn resolve_for_root(
     if let Some(manifests) = manifests
         && built.cacheable
     {
-        link_cache.store_resolver(root.to_path_buf(), Arc::clone(&built), manifests);
+        return publish(built, manifests);
     }
     built
 }
@@ -1816,6 +1820,51 @@ fn bare_alias() { renamed(); }
         assert_edge(&changed, "entry", "lib.rs", 1);
         assert_eq!(changed.sources[0].revision, content_rev(&third));
         assert!(cache.graph.calls.lock().get_indexed(key, &fresh).is_none());
+    }
+
+    #[test]
+    fn racing_resolver_publications_share_only_a_fresh_matching_walk() {
+        let ws = TempDirGuard::new("trace-resolver-race");
+        ws.write("app.ts", "export function run() {}");
+        ws.write("tsconfig.json", r#"{"extends":"./base.json"}"#);
+        ws.write("base.json", "{}");
+        let root = ws.path();
+        let cache = links::LinkCache::default();
+        let files = HashSet::from(["app.ts".to_owned(), "tsconfig.json".to_owned()]);
+        // Both scans observed an empty slot before either finished building.
+        let publish = |previous, root: &Path, known: HashSet<String>| {
+            let manifests = snapshot_trace_manifests(root, &known);
+            let built = Arc::new(ImportResolver::build(root, known));
+            cache.publish_resolver(previous, root, built, manifests)
+        };
+        let first = publish(None, root, files.clone());
+        let second = publish(None, root, files.clone());
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let mut changed = files.clone();
+        changed.insert("extra.ts".to_owned());
+        assert!(!Arc::ptr_eq(&first, &publish(None, root, changed)));
+        let other = TempDirGuard::new("trace-other-root");
+        let foreign = publish(None, other.path(), files.clone());
+        assert!(!Arc::ptr_eq(&first, &foreign));
+        ws.write("base.json", r#"{"compilerOptions":{"baseUrl":"."}}"#);
+        assert!(!Arc::ptr_eq(&first, &publish(None, root, files.clone())));
+        // A losing scan with different inputs keeps its own resolver local.
+        assert!(Arc::ptr_eq(&first, &cache.cached_resolver_arc().unwrap()));
+
+        // Two refreshes of the same stale entry converge on its replacement.
+        let old = cache.resolver();
+        let refreshed = publish(old.as_ref(), root, files.clone());
+        assert!(!Arc::ptr_eq(&first, &refreshed));
+        let concurrent = publish(old.as_ref(), root, files.clone());
+        assert!(Arc::ptr_eq(&refreshed, &concurrent));
+        ws.write("tsconfig.json", "{}");
+        let stale = publish(old.as_ref(), root, files);
+        assert!(!Arc::ptr_eq(&refreshed, &stale));
+        assert!(Arc::ptr_eq(
+            &refreshed,
+            &cache.cached_resolver_arc().unwrap()
+        ));
     }
 
     #[test]
