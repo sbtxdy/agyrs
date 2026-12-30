@@ -134,6 +134,51 @@ fn detached_render_keeps_matching_auxiliary_edges_and_rejects_same_generation_wr
 }
 
 #[test]
+fn ambiguous_graph_entry_rechecks_imports_even_with_identical_metadata() {
+    use agyrs_core::AstAnalyzer;
+
+    let ws = TempDirGuard::new("dep-graph-same-tick");
+    ws.write("a.ts", "import './b';\n");
+    ws.write("b.ts", "export const b = 1;\n");
+    ws.write("c.ts", "export const c = 1;\n");
+    let root = canonicalize_best_effort(ws.path());
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(&root);
+    let cache = repo.dep_graph_extension(CachedRepoDepGraph::new);
+    assert!(load(&root, &engine).forward_edges["a.ts"].contains("b.ts"));
+
+    // Simulate an earlier, equal-size revision within this clock tick,
+    // including its reverse edges. Keep both clocks and generation unchanged.
+    for direction in [DepDirection::Deps, DepDirection::Both] {
+        {
+            let mut state = cache.inner.lock();
+            let file = state.files.get_mut("a.ts").unwrap();
+            file.stamp_stable_at_read = false;
+            file.imports = DummyImportAnalyzer
+                .extract_imports(Path::new("a.ts"), "import './c';\n")
+                .into();
+            state.apply_recomputed_edges(
+                "a.ts",
+                ResolvedFileEdges {
+                    locals: BTreeSet::from(["c.ts".into()]),
+                    ..Default::default()
+                },
+            );
+        }
+        let opts = make_dep_opts(&root, "a.ts", direction);
+        let out = try_execute_dep_graph_cached(&opts, &DummyImportAnalyzer, &engine).unwrap();
+        assert!(
+            out.text.contains("b.ts") && !out.text.contains("c.ts"),
+            "{}",
+            out.text
+        );
+        let graph = &cache.inner.lock().graph;
+        assert!(graph.reverse_edges["b.ts"].contains("a.ts"));
+        assert!(!graph.reverse_edges.contains_key("c.ts"));
+    }
+}
+
+#[test]
 fn warm_direct_checks_skip_non_test_sources_until_they_change() {
     let ws = TempDirGuard::new("dep-graph-test-filter");
     ws.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\n");
@@ -253,6 +298,7 @@ fn concurrent_cold_fills_merge_only_compatible_entries_and_reject_delete_reinser
     let entry = |len| CachedFileEntry {
         fingerprint: FileFingerprint { len, mtime_ns: 1 },
         stamp: Default::default(),
+        stamp_stable_at_read: false,
         catalog_version: 1,
         imports: Arc::from([]),
         edges: Arc::default(),

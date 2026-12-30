@@ -368,6 +368,7 @@ pub(crate) fn execute_on_synced_repo(
         drop(cache);
 
         let (candidates, supported_count, mut supported_truncated) = {
+            let token = engine.ast_cache().read_token();
             let state = repo.read_state();
             if !snap.matches_state(&state) {
                 return None;
@@ -394,7 +395,7 @@ pub(crate) fn execute_on_synced_repo(
                     direct_tests = false;
                 }
                 truncated |= !verify_live_disk && f.fingerprint.len > MAX_SOURCE_FILE_BYTES;
-                tasks.push(ExtractTask::from_indexed(f));
+                tasks.push(ExtractTask::from_indexed(f, token));
             }
             (tasks, count, truncated)
         };
@@ -409,13 +410,13 @@ pub(crate) fn execute_on_synced_repo(
                 // still check for writes that follow this graph probe.
                 reverse_result.verified.reserve(probed.len());
                 for (task, live) in &probed {
-                    if task.stamp != FileChangeStamp::default()
-                        && task.ram_text.is_some()
-                        && *live == Some((task.fingerprint, task.stamp))
+                    if task.file.stamp != FileChangeStamp::default()
+                        && task.file.text.is_some()
+                        && *live == Some((task.file.fingerprint, task.file.stamp))
                     {
                         reverse_result
                             .verified
-                            .insert(task.file_id, task.revision());
+                            .insert(task.file.id, task.revision());
                     }
                 }
             }
@@ -431,24 +432,24 @@ pub(crate) fn execute_on_synced_repo(
                     None => {
                         disk_drift_detected = true;
                         missing_on_disk += 1;
-                        if guard.files.contains_key(&task.rel_path)
-                            || resolver.contains_known_file(&task.rel_path)
+                        if guard.files.contains_key(&task.file.rel_posix)
+                            || resolver.contains_known_file(&task.file.rel_posix)
                         {
-                            deleted.push(task.rel_path);
+                            deleted.push(task.file.rel_posix);
                         }
                     }
                     Some((fp, stamp)) => {
                         supported_truncated |= fp.len > MAX_SOURCE_FILE_BYTES;
-                        if fp != task.fingerprint
-                            || (task.stamp != FileChangeStamp::default() && stamp != task.stamp)
-                        {
-                            disk_drift_detected = true;
+                        disk_drift_detected |= task.catalog_drift(fp, stamp);
+                        if !resolver.contains_known_file(&task.file.rel_posix) {
+                            resurrected.push(task.file.rel_posix.clone());
                         }
-                        if !resolver.contains_known_file(&task.rel_path) {
-                            resurrected.push(task.rel_path.clone());
-                        }
-                        match guard.files.get(&task.rel_path) {
-                            Some(e) if e.matches_live(fp, stamp, task.catalog_version) => {}
+                        match guard.files.get(&task.file.rel_posix) {
+                            Some(e) if e.matches_live(fp, stamp, task.file.version) => {
+                                if !e.stamp_stable_at_read {
+                                    dirty.push(task);
+                                }
+                            }
                             Some(e) => {
                                 // Always replace a stale entry, even if the filter would now skip it.
                                 direct_tests = false;
@@ -470,7 +471,7 @@ pub(crate) fn execute_on_synced_repo(
             }
             if direct_tests {
                 dirty.retain(|task| {
-                    guard.non_test_versions.get(&task.file_id) != Some(&task.revision())
+                    guard.non_test_versions.get(&task.file.id) != Some(&task.revision())
                 });
             }
             if disk_drift_detected
@@ -778,6 +779,7 @@ fn execute_cached_deps(ctx: CachedDepsContext<'_>) -> Option<CachedGraphResult> 
 
         // Read `state` alone, then drop it before touching `cache` (zero lock nesting).
         {
+            let token = engine.ast_cache().read_token();
             let state = repo.read_state();
             if !snap.matches_state(&state) {
                 return None;
@@ -798,7 +800,7 @@ fn execute_cached_deps(ctx: CachedDepsContext<'_>) -> Option<CachedGraphResult> 
                     break;
                 }
                 batch_rels.push(rel.clone());
-                candidate_tasks.push(ExtractTask::from_indexed(f));
+                candidate_tasks.push(ExtractTask::from_indexed(f, token));
             }
         }
         if batch_rels.is_empty() {
@@ -819,16 +821,16 @@ fn execute_cached_deps(ctx: CachedDepsContext<'_>) -> Option<CachedGraphResult> 
                 match live {
                     None => {
                         disk_drift_detected = true;
-                        deleted.push(task.rel_path);
+                        deleted.push(task.file.rel_posix);
                     }
                     Some((fp, stamp)) => {
-                        if fp != task.fingerprint
-                            || (task.stamp != FileChangeStamp::default() && stamp != task.stamp)
-                        {
-                            disk_drift_detected = true;
-                        }
-                        match cache.files.get(&task.rel_path) {
-                            Some(e) if e.matches_live(fp, stamp, task.catalog_version) => {}
+                        disk_drift_detected |= task.catalog_drift(fp, stamp);
+                        match cache.files.get(&task.file.rel_posix) {
+                            Some(e) if e.matches_live(fp, stamp, task.file.version) => {
+                                if !e.stamp_stable_at_read {
+                                    dirty.push(task);
+                                }
+                            }
                             Some(e) => {
                                 if e.fingerprint == fp {
                                     task.force_disk_reparse = true;

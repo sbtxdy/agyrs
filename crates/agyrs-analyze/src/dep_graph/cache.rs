@@ -764,6 +764,7 @@ mod tests {
                 mtime_ns: 1,
             },
             stamp: FileChangeStamp::default(),
+            stamp_stable_at_read: false,
             catalog_version: 1,
             imports: Arc::from([]),
             edges: Arc::new(ResolvedFileEdges {
@@ -778,6 +779,7 @@ mod tests {
                 mtime_ns: 2,
             },
             stamp: FileChangeStamp::default(),
+            stamp_stable_at_read: false,
             catalog_version: 1,
             imports: Arc::from([]),
             edges: Arc::new(ResolvedFileEdges {
