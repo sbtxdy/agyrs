@@ -65,6 +65,73 @@ fn unavailable_optional_grammar_does_not_plan_a_walk() {
 }
 
 #[test]
+fn overlapping_cold_scan_keeps_its_pending_calls_until_links_exist() {
+    use crate::dep_graph::call_cache::FULL_TEXT_BUDGET;
+    use crate::trace::{Scan, ScanOptions};
+
+    let ws = TempDirGuard::new("pending-overlap");
+    let source = "fn caller() { run(); } fn run() {}";
+    let original = "fn choose() { old(); } fn old() {} fn new() {}";
+    ws.write("app.rs", source);
+    ws.write("changed.rs", original);
+    ws.write("untouched.rs", "fn other() {}");
+    let padding = " ".repeat(FULL_TEXT_BUDGET as usize / 4);
+    for n in 0..4 {
+        ws.write(&format!("pad{n}.rs"), &padding);
+    }
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(ws.path());
+    repo.sync_if_needed(false);
+    let root = repo.root();
+    let path = root.join("app.rs");
+    let changed = root.join("changed.rs");
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let shared = for_fixture(&engine, root, &path, &tx);
+    let late = for_fixture(&engine, root, &path, &tx);
+    for query in [&shared, &late] {
+        query.analyze_shared_bundle(&path, source, ALL, source.len() as u64);
+        assert_eq!(query.stats.lock().saved, 1);
+    }
+    shared.analyze_shared_bundle(&changed, original, ALL, original.len() as u64);
+    // The cached declarations will describe the edit, but the handoff is stale.
+    ws.write("changed.rs", &original.replace("old();", "new();"));
+    engine.invalidate_paths(&[changed]);
+    let prepare = |pending| {
+        Scan::prepare_with_pending(
+            &[root.to_owned()],
+            &TreeSitterAstAnalyzer,
+            Some(&engine),
+            ScanOptions::default(),
+            Instant::now() + Duration::from_secs(30),
+            &|| false,
+            pending,
+        )
+        .unwrap()
+    };
+    // The first scan has cached declarations but hasn't published links.
+    let first = prepare(None);
+    let second = prepare(shared.pending());
+    assert_eq!(shared.stats.lock().taken, 1);
+    assert_eq!(shared.stats.lock().mismatches[&Skip::Digest], 1);
+    let untouched = &second.graph().sources[2];
+    assert_eq!(untouched.display, "untouched.rs");
+    assert!(untouched.deferred, "no pending calls for this declaration");
+    let check = |graph: crate::trace::Graph| {
+        assert!(!graph.partial);
+        assert_eq!(graph.functions[0].outgoing[0].target, 1);
+        assert_eq!(graph.functions[2].outgoing[0].target, 4);
+        assert!(graph.functions[3].incoming.is_empty());
+    };
+    check(first.finish(None).unwrap());
+    check(second.finish(None).unwrap());
+    // Once links exist, even a saved handoff can be released unused.
+    let third = prepare(late.pending());
+    assert_eq!(late.stats.lock().taken, 0);
+    assert!(third.graph().sources[0].deferred);
+    check(third.finish(None).unwrap());
+}
+
+#[test]
 fn an_early_dense_sample_preserves_the_endpoint_and_never_filters_the_scan() {
     use crate::trace::{Scan, ScanOptions};
 

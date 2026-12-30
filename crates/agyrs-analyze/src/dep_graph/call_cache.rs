@@ -30,6 +30,11 @@ impl std::ops::Deref for ParsedImports {
     }
 }
 
+pub(crate) struct DeferredCalls {
+    counts: Box<[usize]>,
+    live: Weak<ParsedFile>,
+}
+
 pub(crate) struct ParsedFile {
     pub digest: String,
     pub source_bytes: usize,
@@ -39,7 +44,7 @@ pub(crate) struct ParsedFile {
     pub imports: ParsedImports,
     /// When present, only the declarations were retained. Preserve the original
     /// entry budget and depth-boundary information without keeping every call.
-    pub deferred_calls: Option<Box<[usize]>>,
+    pub deferred_calls: Option<DeferredCalls>,
 }
 
 pub(crate) fn declaration(definition: &CallFunction) -> CallFunction {
@@ -99,9 +104,10 @@ impl ParsedImports {
 
 impl ParsedFile {
     pub(crate) fn call_count(&self, i: usize) -> usize {
-        self.deferred_calls
-            .as_ref()
-            .map_or_else(|| self.functions[i].calls.len(), |counts| counts[i])
+        self.deferred_calls.as_ref().map_or_else(
+            || self.functions[i].calls.len(),
+            |deferred| deferred.counts[i],
+        )
     }
 
     fn weight(&self) -> usize {
@@ -109,7 +115,10 @@ impl ParsedFile {
             + self.digest.capacity()
             + function_bytes(&self.functions)
             + size_of_val(&*self.utf16_columns)
-            + self.deferred_calls.as_deref().map_or(0, size_of_val)
+            + self.deferred_calls.as_ref().map_or(0, |deferred| {
+                // Weak retains only the Arc allocation once the scan is gone.
+                size_of_val(&*deferred.counts) + size_of::<Self>() + 2 * size_of::<usize>()
+            })
             + self.imports.weight()
     }
 }
@@ -149,7 +158,10 @@ impl BoundFile {
                 utf16_columns: parsed.utf16_columns.clone(),
                 partial: parsed.partial,
                 imports: ParsedImports::Owned(Vec::new()),
-                deferred_calls: Some(parsed.functions.iter().map(|f| f.calls.len()).collect()),
+                deferred_calls: Some(DeferredCalls {
+                    counts: parsed.functions.iter().map(|f| f.calls.len()).collect(),
+                    live: Arc::downgrade(parsed),
+                }),
             }),
         }
     }
@@ -315,8 +327,16 @@ impl CallCache {
                 stats.full_bytes += entry.weight;
             }
         }
+        // An overlapping scan may still own the full parse for this verified
+        // declaration. Borrow it without retaining calls in the compact LRU.
+        let mut file = entry.file.clone();
+        if let Some(deferred) = &file.parsed.deferred_calls
+            && let Some(parsed) = deferred.live.upgrade()
+        {
+            file.parsed = parsed;
+        }
         Some((
-            entry.file.clone(),
+            file,
             WorkingSet {
                 bytes: entry.weight,
                 ..Default::default()

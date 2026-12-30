@@ -188,6 +188,67 @@ fn compact_rust_edits_recheck_lookup_dependencies_and_shift_both_edge_ends() {
 }
 
 #[test]
+fn compact_hits_borrow_only_a_verified_parse_still_owned_by_a_scan() {
+    use crate::dep_graph::call_cache::Observation;
+
+    let ws = TempDirGuard::new("call-overlap");
+    ws.write("app.rs", "fn entry() { run(); } fn run() {}");
+    let engine = WorkspaceEngine::new_default();
+    let scan = Scan::prepare(
+        &[ws.path().to_owned()],
+        &TreeSitterAstAnalyzer,
+        Some(&engine),
+        ScanOptions::default(),
+        Instant::now() + Duration::from_secs(30),
+        &|| false,
+    )
+    .unwrap();
+    let cx = &scan.inputs.contexts[0];
+    let cache = cx.cache.as_ref().unwrap();
+    let Some(Loaded::Ready((file, _), version)) = scan.inputs.files[0].read(cx, false) else {
+        panic!("expected the initial full parse");
+    };
+    let live = Observation {
+        version,
+        stable_at_read: false,
+    };
+    let key = "app.rs";
+    let digest = file.parsed.digest.clone();
+    let owner = Arc::downgrade(&file.parsed);
+    let other = Arc::new(ImportResolver::build(
+        ws.path(),
+        cx.resolver.known_files().clone(),
+    ));
+    let mut calls = cache.graph.calls.lock();
+    calls.insert(
+        key,
+        None,
+        Some(live),
+        &cx.resolver,
+        file.declarations(),
+        &cache.stats,
+    );
+    let mut lookup = |digest: &str, resolver: &Arc<ImportResolver>, compact| {
+        calls
+            .get_bound(key, live, Some(digest), resolver, compact, &cache.stats)
+            .map(|(hit, _)| hit.parsed)
+    };
+    assert!(lookup("stale", &cx.resolver, true).is_none());
+    assert!(lookup(&digest, &other, true).is_none());
+    assert!(lookup(&digest, &cx.resolver, false).is_none());
+    let hit = lookup(&digest, &cx.resolver, true).unwrap();
+    assert!(Arc::ptr_eq(&hit, &file.parsed));
+    assert_eq!(hit.functions[0].calls.len(), 1);
+
+    drop(hit);
+    drop(file);
+    assert!(owner.upgrade().is_none());
+    let deferred = lookup(&digest, &cx.resolver, true).unwrap();
+    assert!(deferred.functions[0].calls.is_empty());
+    assert_eq!(deferred.call_count(0), 1);
+}
+
+#[test]
 fn same_tick_rewrite_cannot_reuse_bound_calls_or_replay_old_edges() {
     use crate::dep_graph::call_cache::Observation;
 

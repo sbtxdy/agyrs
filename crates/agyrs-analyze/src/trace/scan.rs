@@ -6,7 +6,7 @@ mod pressure_tests;
 
 use input::Loaded;
 
-use super::links::ExactKey;
+use super::links::{ExactKey, LinkCache};
 use super::{
     Bindings, CallFunction, Function, Graph, MAX_BYTES, MAX_ENTRIES, MAX_FILE_BYTES, MAX_FILES,
     Source, TraceCache, family, is_trace_config, resolve_for_root,
@@ -546,6 +546,17 @@ impl<'a> Scan<'a> {
             }
         }
         let (compact_root, scope) = inputs.retention(single_root);
+        // Another cold scan may have published declarations but no links yet.
+        // Keep declarations for files with no calls to hand off.
+        let cold_pending = pending.filter(|_| {
+            compact_root
+                && inputs.contexts[0].cache.as_ref().is_some_and(|cache| {
+                    !cache
+                        .repo
+                        .dep_graph_extension(LinkCache::default)
+                        .has_root()
+                })
+        });
         let exact = compact_root.then(|| ExactKey {
             resolver: Arc::downgrade(&inputs.contexts[0].resolver),
             files: Vec::with_capacity(inputs.files.len()),
@@ -594,7 +605,8 @@ impl<'a> Scan<'a> {
             };
             let read = |file: &Input| {
                 let cx = &inputs.contexts[file.root];
-                let need_full = cx.cache.as_ref().is_some_and(|cache| cache.disk.is_some());
+                let need_full = cx.cache.as_ref().is_some_and(|cache| cache.disk.is_some())
+                    || cold_pending.is_some_and(|pending| pending.has_saved(&file.path));
                 file.read(cx, compact(file) && !need_full)
             };
             let mut loaded: Vec<_> = if files.len() >= 8 {

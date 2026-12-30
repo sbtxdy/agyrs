@@ -365,6 +365,15 @@ pub(crate) struct PendingCalls {
 }
 
 impl PendingCalls {
+    // A reservation alone cannot supply calls. The live digest is still
+    // checked by take before any saved syntax is used.
+    pub(super) fn has_saved(&self, path: &Path) -> bool {
+        matches!(
+            self.state.lock().files.get(path),
+            Some(Slot::Reserved(Some(_)))
+        )
+    }
+
     pub(super) fn release_unused(&self) {
         // No more reservations once scanning finishes, even on a fallback
         // walk. Drop speculative results outside the lock before linking.
