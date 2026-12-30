@@ -32,14 +32,25 @@ pub(super) struct Output {
     pub(super) tool: String,
 }
 
-pub(super) fn valid_test(test: &str) -> bool {
-    test.len() <= 240
-        && test.ends_with(".mjs")
-        && !test.starts_with('-')
-        && test
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-_/".contains(&b))
-        && super::input::validate_path(test).is_ok()
+pub(super) fn validate_test(test: &str) -> Result<(), String> {
+    if test.len() > 240 {
+        return Err("preverify.test must be at most 240 bytes.".into());
+    }
+    if !test.ends_with(".mjs") {
+        return Err("preverify.test must end in .mjs.".into());
+    }
+    if test.starts_with('-') {
+        return Err("preverify.test cannot start with '-'.".into());
+    }
+    if !test
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b".-_/".contains(&b))
+    {
+        return Err(
+            "preverify.test allows only ASCII letters, digits and . - _ / characters.".into(),
+        );
+    }
+    super::input::validate_path(test).map_err(|err| format!("preverify.test: {err}"))
 }
 
 pub(super) fn argv(test: &str) -> [&str; 8] {
@@ -131,7 +142,16 @@ fn pin_from_path(
     let mut handles = Vec::new();
     // Compare directory identities, including 8.3 aliases and alternate drive names.
     for ancestor in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        handles.push(pin_directory(ancestor).map_err(|_| "Cannot pin trusted tool directory.")?);
+        handles.push(pin_directory(ancestor).map_err(|err| {
+            let reason = match err.raw_os_error() {
+                Some(code) => format!("{:?} (Windows error {code})", err.kind()),
+                None => "expected a directory without reparse points".into(),
+            };
+            format!(
+                "Cannot pin trusted tool directory '{}' for {name}: {reason}. Put a trusted installation with accessible parent directories first on PATH before starting MCP.",
+                ancestor.display()
+            )
+        })?);
         let id = directory_id(ancestor)?;
         if id == project || Some(id) == copy || (ancestor == dir && id == current) {
             return Err(
@@ -381,9 +401,8 @@ pub(super) async fn run(
     timeout_ms: u64,
     cancel: Option<&CancellationToken>,
 ) -> Result<Output, String> {
-    if !valid_test(test) || !super::valid_timeout(timeout_ms) {
-        return Err("Invalid Node test or timeout.".into());
-    }
+    validate_test(test)?;
+    super::validate_timeout(timeout_ms)?;
     let pin = prepare(workspace, root, "node.exe", cancel).await?;
     let command = pin.command(root, argv(test).map(str::to_owned).into(), false)?;
     execute(pin, command, None, timeout_ms, cancel).await

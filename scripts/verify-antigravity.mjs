@@ -100,36 +100,26 @@ export function verifyHostEvents(events, workspace, expected, definitionsDir = d
   }
 }
 
-export function isExecBatchEnabled(config) {
-  const args = Array.isArray(config?.args) ? config.args.filter(a => typeof a === 'string') : []
-  const env = config?.env && typeof config.env === 'object' ? config.env : {}
-  let profile = String(env.AGYRS_TOOL_PROFILE ?? '').trim().toLowerCase() || 'all'
-  let toolsCsv = typeof env.AGYRS_TOOLS === 'string' && env.AGYRS_TOOLS.trim() ? env.AGYRS_TOOLS : null
-  let readOnly = /^(?:1|true|yes|on)$/i.test(String(env.AGYRS_READ_ONLY ?? '').trim())
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]
-    if (arg === '--profile' && i + 1 < args.length) {
-      profile = args[++i].trim().toLowerCase()
-    } else if (arg.startsWith('--profile=')) {
-      profile = arg.slice('--profile='.length).trim().toLowerCase()
-    } else if (arg === '--tools' && i + 1 < args.length) {
-      toolsCsv = args[++i]
-    } else if (arg.startsWith('--tools=')) {
-      toolsCsv = arg.slice('--tools='.length)
-    } else if (arg === '--read-only') {
-      readOnly = true
+export function workflowRequests(config) {
+  const { values } = parseArgs({
+    args: config.args ?? [], allowPositionals: true,
+    options: {
+      profile: { type: 'string', default: 'all' }, tools: { type: 'string' }, 'read-only': { type: 'boolean' },
+      'eager-tools': { type: 'string' }, ipc: { type: 'boolean' }, workspace: { type: 'string' },
+      'read-only-dir': { type: 'string' }, 'writable-dir': { type: 'string' },
+    },
+  })
+  const allowed = values.tools?.split(',').map(name => name.trim())
+  const skipped = []
+  function skipReason(name) {
+    if (config.tools?.[name]?.enabled === false) return 'disabled in mcp_config.json'
+    if (allowed && !allowed.includes(name)) return 'excluded by --tools'
+    if (values['read-only'] && (name === 'apply_edits' || name === 'exec_batch')) return '--read-only'
+    const profiles = name === 'exec_batch' ? ['all', 'shell'] : ['all', 'code', 'code+verify']
+    if (!profiles.includes(values.profile)) {
+      return '--profile ' + values.profile
     }
   }
-  if (profile === 'code' || profile === 'code+verify' || readOnly) return false
-  if (config?.tools?.exec_batch?.enabled === false) return false
-  if (toolsCsv !== null) {
-    const enabled = new Set(toolsCsv.split(',').map(s => s.trim()).filter(Boolean))
-    return enabled.has('exec_batch')
-  }
-  return true
-}
-
-function workflowRequests(includeExecBatch = true) {
   const path = 'crates/agyrs-core/src/workspace/content_scope.rs'
   const symbol = 'RepoState::covers_request'
   const requests = {
@@ -148,9 +138,7 @@ function workflowRequests(includeExecBatch = true) {
       inputs: { dry_run: true, session_id: 'agyrs-host-preview', edits: [{ path, symbol, target: 'self.content_loaded',
         replacement: '(self.content_loaded)' }] }, cli: 'apply',
     },
-  }
-  if (includeExecBatch) {
-    requests.exec_batch = {
+    exec_batch: {
       inputs: { commands: [
         { command: 'echo batch-first', options: { verify_compact: 'on_fail' } },
         { command: 'echo batch-second', options: { verify_compact: 'off' } },
@@ -162,34 +150,54 @@ function workflowRequests(includeExecBatch = true) {
           throw new Error('Expected both per-command execution options and both successful stdout previews')
         }
       },
+    },
+  }
+  for (const name of Object.keys(requests)) {
+    const reason = skipReason(name)
+    if (reason) {
+      skipped.push(name + ' (' + reason + ')')
+      delete requests[name]
     }
   }
-  return requests
+  if (!Object.keys(requests).length) throw new Error('No enabled workflows. Skipped: ' + skipped.join(', '))
+  return { requests, skipped }
 }
 
-function verifyWorkflowOutputs(requests, workspace) {
-  const searchRev = requests.batch_search.output.match(/\[rev:([0-9a-f]{12})\]/)?.[1]
-  if (!searchRev || !requests.batch_search.output.includes('self.content_loaded')) {
-    throw new Error('Definition search did not return the body and its revision')
+export function verifyWorkflowOutputs(requests, workspace) {
+  let revision
+  if (requests.batch_search) {
+    revision = requests.batch_search.output.match(/\[rev:([0-9a-f]{12})\]/)?.[1]
+    if (!revision || !requests.batch_search.output.includes('self.content_loaded')) {
+      throw new Error('Definition search did not return the body and its revision')
+    }
   }
-  const read = requests.read_slices.output
+  if (requests.read_slices) revision = verifyWorkflowRead(requests.read_slices, workspace, revision)
+  if (requests.apply_edits) {
+    const preview = requests.apply_edits.output
+    const editRev = preview.match(/\[rev:([0-9a-f]{12})\]/)?.[1]
+    if (!editRev || (revision && revision !== editRev) || !preview.includes('0 files modified')) {
+      throw new Error('Symbol-scoped edit preview did not report its source revision')
+    }
+  }
+}
+
+function verifyWorkflowRead({ inputs, output: read }, workspace, searchRev) {
+  const header = read.split('\n').find(line => line.startsWith(inputs.slices[1].path + ' '))
+  const readRev = header?.match(/\[rev:([0-9a-f]{12}),/)?.[1]
   const pending = read.match(/\[resume request: (\{[^\n]+\})\]$/m)?.[1]
   const resume = pending && JSON.parse(pending)
   const first = resume?.slices?.[0]
   const boundary = read.match(/truncated at L(\d+)\//)
-  if (!read.includes(searchRev) || !read.includes('self.content_loaded') ||
+  if (!readRev || (searchRev && searchRev !== readRev) || !read.includes('self.content_loaded') ||
       typeof resume?.cwd !== 'string' || !isAbsolute(resume.cwd) || relative(realpathSync.native(resume.cwd), workspace) !== '' ||
-      resume.session_id !== requests.read_slices.inputs.session_id ||
-      resume.slices?.length !== 1 || first.path !== requests.read_slices.inputs.slices[0].path ||
+      resume.session_id !== inputs.session_id ||
+      resume.slices?.length !== 1 || first.path !== inputs.slices[0].path ||
       first.expected_rev !== read.match(/\[rev:([0-9a-f]{12})/)?.[1] ||
       !boundary || first.start_line !== Number(boundary[1]) + 1 ||
       !Number.isInteger(first.end_line) || first.end_line < first.start_line) {
     throw new Error('Budgeted multi-symbol read must include the short body and continuation')
   }
-  if (!requests.apply_edits.output.includes(searchRev) ||
-      !requests.apply_edits.output.includes('0 files modified')) {
-    throw new Error('Symbol-scoped edit preview did not report its source revision')
-  }
+  return readRev
 }
 
 export function parseHostArgs(argv) {
@@ -249,13 +257,12 @@ registration and a loopback Gemini test peer. No sign-in or external model is re
   }
   const workspace = realpathSync.native(resolve(values.workspace ?? join(dirname(script), '..')))
   const golden = values.oracle ? JSON.parse(readFileSync(values.oracle, 'utf8')) : null
-  const includeExecBatch = !values.workflows || isExecBatchEnabled(config)
-  const skipped = values.workflows && !includeExecBatch
-    ? ['exec_batch (code-only / disabled in mcp_config.json)']
-    : []
-  const requests = values.workflows ? workflowRequests(includeExecBatch) : {
-    batch_search: { inputs: { queries: [search] }, cli: 'search', key: 'search' },
-    read_slices: { inputs: { slices }, cli: 'read', key: 'read_merged' },
+  const { requests, skipped } = values.workflows ? workflowRequests(config) : {
+    skipped: [],
+    requests: {
+      batch_search: { inputs: { queries: [search] }, cli: 'search', key: 'search' },
+      read_slices: { inputs: { slices }, cli: 'read', key: 'read_merged' },
+    },
   }
   if (skipped.length > 0) {
     console.log('Skipped workflows: ' + skipped.join(', '))

@@ -564,14 +564,15 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help",
         ),
         "lsp" => Some(
-            "Usage: agyrs lsp [status|warmup|restart|stop] [--language <LANG>] [--path <FILE>]\n\
+            "Usage: agyrs lsp [status|warmup|restart|stop] [--language <LANG>] [--path <PATH>]\n\
              \n\
-             Inspects or controls the lazy multi-language LSP proxy.\n\
+             Bare 'agyrs lsp stop' stops all servers in this proxy.\n\
+             Stopping by directory requires --language, e.g. agyrs lsp stop --path . --language rust\n\
              \n\
              Options:\n\
                --action <ACT>           status (default) | warmup | restart | stop\n\
                --language <LANG>        rust | typescript | python | go | cpp (AGYRS_LSP_CPP_BIN)\n\
-               --path <FILE>            Infer language from file extension\n\
+               --path <PATH>            Infer language from a supported file extension\n\
                --cwd <DIR>              Workspace root\n\
                --no-ipc                 Bypass optional resident MCP session IPC\n\
                -h, --help               Show this help",

@@ -1434,6 +1434,25 @@ process.stdin.on("data", (chunk) => {
     }
 
     #[tokio::test]
+    async fn lsp_warmup_and_restart_distinguish_missing_and_unrecognized_paths() {
+        let root = temp_test_dir("lsp-language");
+        std::fs::write(root.join("README.md"), "").unwrap();
+        let mgr = LspManager::with_overrides(1, Duration::from_secs(60), true, HashMap::new());
+        let run = |args| run_lsp_status_inner(args, &root, 4096, &[], &mgr, None);
+        for action in ["warmup", "restart"] {
+            let missing = run(json!({"action": action})).await.unwrap_err();
+            assert!(missing.text.contains("requires a language or path"));
+            let unknown = run(json!({"action": action, "path": "README.md"}))
+                .await
+                .unwrap_err();
+            assert!(unknown.text.contains("cannot infer"));
+            assert!(unknown.text.contains("--path"));
+            assert!(unknown.text.contains("--language"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn lsp_stop_rejects_unresolved_path_without_stopping_other_projects() {
         let root = temp_test_dir("scoped-stop");
         let ts = LspLanguage::TypeScript;

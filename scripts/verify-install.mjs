@@ -389,6 +389,7 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
   ];
   try {
     const wire = execFileSync(binary, ["mcp", ...flags], {
+      cwd: server.cwd,
       input: messages.map((message) => JSON.stringify(message)).join("\n") + "\n",
       env: buildRegistrationEnv({ AGYRS_HOST_PROFILE: "antigravity", ...server.env }),
       encoding: "utf8", timeout: 10_000, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],

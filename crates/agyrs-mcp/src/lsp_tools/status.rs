@@ -44,8 +44,13 @@ pub(super) async fn run_lsp_status_inner(
         }
         "warmup" | "restart" => {
             let l = lang.ok_or_else(|| {
+                let reason = if abs_target.is_some() {
+                    "cannot infer the language from --path"
+                } else {
+                    "requires a language or path"
+                };
                 ToolOutput::err(format!(
-                    "Error: lsp_status action '{action}' requires 'language' or 'path'."
+                    "Error: LSP {action} {reason}. Specify --language or use --path with a supported source file."
                 ))
             })?;
             let res = match (action, abs_target) {

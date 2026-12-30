@@ -1736,6 +1736,12 @@ export async function s11PluginPackagingAndSync({
         // Only an independent rendering from the registration can detect this drift.
         const sourceCheck = () => runVerifyInstall(["--plugin-dir", unifiedDir, "--check-source", "--json"]);
         assert.equal(JSON.parse(sourceCheck()).ok, true);
+        // The verifier starts in repoRoot, but only the registered cwd contains this workspace.
+        const relativeRoot = structuredClone(resyncedRo);
+        relativeRoot.mcpServers.agyrs.cwd = baseTmp;
+        relativeRoot.mcpServers.agyrs.args.push("--workspace", path.basename(unifiedDir), "--read-only-dir", "skills");
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify(relativeRoot));
+        assert.equal(JSON.parse(sourceCheck()).ok, true);
         const missingDir = structuredClone(resyncedRo);
         missingDir.mcpServers.agyrs.args.push("--read-only-dir", path.join(baseTmp, "missing-protected-dir"));
         fs.writeFileSync(unifiedMcpPath, JSON.stringify(missingDir));

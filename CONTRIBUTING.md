@@ -6,7 +6,7 @@ Thank you for your interest in contributing to `agyrs`!
 
 - **Rust**: `1.96+` (Edition 2024)
 - **C toolchain**: MSVC C++ build tools for x64 and a Windows SDK for the bundled Tree-sitter grammars
-- **Node.js**: `20+` (CI runs `22`, for the zero-dependency E2E black-box test suites in `tests/`)
+- **Node.js 20+** for installation and routine checks. Use **Node.js 26** for the full L3 + E2E suite to match CI. [Preverification](docs/configuration.md#preverification) requires `--permission` and `--test-isolation=none`. Put a trusted external installation first on `PATH` so agyrs can pin the executable and its parent directories.
 - **Git**: Required for `diff-impact`, `snapshot`, and `batch_search` (`type: "git"`) tests
 - **Windows + Git for Windows** (for `agyrs-shell` tests)
 

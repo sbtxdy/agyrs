@@ -152,12 +152,21 @@ test('preverify requires both edit and execution privileges, including at dispat
 test('preverify cannot silently fall through to a direct write or an ordinary plan', options, async t => {
   const { dir, request, apply, read } = await fixture(t)
   const direct = editRequest(dir)
+  for (const [fields, reason] of [
+    [{ test: 'my test.mjs', inputs: ['my test.mjs'] }, /preverify.test.*ASCII/],
+    [{ inputs: ['settings.json'] }, /preverify.test.*preverify.inputs/],
+    [{ timeout_ms: 999 }, /preverify.timeout_ms.*1000.*150000/],
+  ]) {
+    const rejected = await apply(request({ preverify: { ...preverify, ...fields } }), true)
+    assert.match(rejected.message, reason)
+    assert.equal(read(), original)
+  }
   for (const invalid of [
     { ...direct, preverify }, { ...direct, preverify: null }, { ...direct, candidate_id: null },
     request({ best_effort: true }), request({ verify: 'node --version' }),
-    request({ session_id: 's'.repeat(4097) }), request({ preverify: { ...preverify, timeout_ms: 999 } }),
+    request({ session_id: 's'.repeat(4097) }),
     request({ edits: [{ path: 'check.mjs', target: 'limit', replacement: 'other', replace_all: true }] }),
-    ...[['settings.json'], [...inputs, 'missing.txt'], [...inputs, '../outside.txt'], [...inputs, 'Subject.txt']].map(files =>
+    ...[[...inputs, 'missing.txt'], [...inputs, '../outside.txt'], [...inputs, 'Subject.txt']].map(files =>
       request({ preverify: { ...preverify, inputs: files } })),
   ]) {
     await apply(invalid, true)

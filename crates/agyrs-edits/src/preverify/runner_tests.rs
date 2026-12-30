@@ -4,7 +4,7 @@ use crate::tests::TestDir;
 #[test]
 fn node_uses_one_literal_relative_test_and_fixed_permissions() {
     let file = "checks/one.test.mjs";
-    assert!(valid_test(file));
+    validate_test(file).unwrap();
     assert_eq!(
         argv(file),
         [
@@ -32,9 +32,17 @@ fn node_uses_one_literal_relative_test_and_fixed_permissions() {
         "nul.mjs",
         ".env.mjs",
     ] {
-        assert!(!valid_test(invalid), "{invalid}");
+        assert!(validate_test(invalid).is_err(), "{invalid}");
     }
-    assert!(!valid_test(&format!("{}.mjs", "a".repeat(237))));
+    validate_test(&format!("{}.mjs", "a".repeat(236))).unwrap();
+    assert!(
+        validate_test(&format!("{}.mjs", "a".repeat(237)))
+            .unwrap_err()
+            .contains("240 bytes")
+    );
+    for invalid in ["my test.mjs", "测试/check.mjs"] {
+        assert!(validate_test(invalid).unwrap_err().contains("ASCII"));
+    }
 }
 
 #[test]

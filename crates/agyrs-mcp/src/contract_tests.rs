@@ -2072,6 +2072,11 @@ fn cli_help_and_schema_wording_match_actual_behavior() {
         && line.contains("LSP")
         && line.contains("AST")));
 
+    let lsp = subcommand_help_text("lsp").unwrap();
+    assert!(lsp.contains("'agyrs lsp stop' stops all servers"));
+    assert!(lsp.contains("directory requires --language"));
+    assert!(lsp.contains("agyrs lsp stop --path . --language rust"));
+
     let search_help = subcommand_help_text("search").expect("search help");
     assert!(
         !search_help.contains("\n\\"),
@@ -2081,6 +2086,11 @@ fn cli_help_and_schema_wording_match_actual_behavior() {
         !search_help.contains("CLI only"),
         "search --fuzzy help must reflect MCP support"
     );
+
+    let search = registered_schema_by_name("batch_search");
+    let query = &search["properties"]["queries"]["items"]["properties"];
+    let enclosing = query["enclosing"]["description"].as_str().unwrap();
+    assert!(enclosing.contains("totals omit") && enclosing.contains("enclosing_role=def/ref"));
 
     let apply_help = subcommand_help_text("apply").expect("apply help");
     assert!(

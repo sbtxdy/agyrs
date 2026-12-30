@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
-import { antigravityEnv, isExecBatchEnabled, parseHostArgs, verifyHostEvents } from '../scripts/verify-antigravity.mjs'
+import { antigravityEnv, parseHostArgs, verifyHostEvents, verifyWorkflowOutputs, workflowRequests } from '../scripts/verify-antigravity.mjs'
 import { boundaryResults, controlResults, mixedContinuation } from '../scripts/antigravity-boundary.mjs'
 
 const workspace = resolve('workspace-源码')
@@ -46,8 +46,61 @@ test('workflow launch isolates inherited Codex rendering and session settings', 
   }
 })
 
-test('comparison profiles never request exec_batch workflows', () => {
-  assert.equal(isExecBatchEnabled({ args: ['--profile', 'code+verify', '--tools', 'exec_batch,trace'] }), false)
+test('workflow selection ignores obsolete environment filters and respects registration flags', () => {
+  const env = { AGYRS_TOOL_PROFILE: 'code', AGYRS_TOOLS: 'trace', AGYRS_READ_ONLY: '1' }
+  const defaults = workflowRequests({ env })
+  assert.deepEqual(Object.keys(defaults.requests), ['batch_search', 'read_slices', 'apply_edits', 'exec_batch'])
+  assert.deepEqual(defaults.skipped, [])
+  assert.equal(defaults.requests.apply_edits.inputs.dry_run, true)
+  const readOnly = workflowRequests({ args: ['mcp', '--workspace', '.', '--ipc', '--read-only'] })
+  assert.deepEqual(Object.keys(readOnly.requests), ['batch_search', 'read_slices'])
+  assert.deepEqual(readOnly.skipped, ['apply_edits (--read-only)', 'exec_batch (--read-only)'])
+  const code = workflowRequests({ args: ['--profile', 'code+verify', '--tools', 'exec_batch, apply_edits'] })
+  assert.deepEqual(Object.keys(code.requests), ['apply_edits'])
+  assert.ok(code.skipped.includes('exec_batch (--profile code+verify)'))
+  assert.throws(() => workflowRequests({ args: ['--profile', 'code+verify', '--tools', 'exec_batch,trace'] }),
+    /No enabled workflows.*exec_batch.*--profile code\+verify/)
+  const shell = workflowRequests({ args: ['--profile=shell'] })
+  assert.deepEqual(Object.keys(shell.requests), ['exec_batch'])
+  assert.throws(() => shell.requests.exec_batch.validate('{"ok":true}'), /both successful stdout/)
+})
+
+test('disabled workflows are reported and excluded from allowed host calls regardless of eager loading', () => {
+  const { requests, skipped } = workflowRequests({
+    args: ['--tools=batch_search,apply_edits,exec_batch'],
+    tools: { batch_search: { eager: false }, apply_edits: { enabled: false, eager: true }, exec_batch: { enabled: false } },
+  })
+  assert.deepEqual(Object.keys(requests), ['batch_search'])
+  assert.deepEqual(skipped, ['read_slices (excluded by --tools)', 'apply_edits (disabled in mcp_config.json)',
+    'exec_batch (disabled in mcp_config.json)'])
+  const success = successfulEvents().at(-1)
+  assert.throws(() => verifyHostEvents([success], workspace, requests), /Missing completed host call: batch_search/)
+  assert.throws(() => verifyHostEvents([event('mcp_agyrs_agyrs_apply_edits', {}, ''), success], workspace, requests),
+    /Unexpected agyrs tool: apply_edits/)
+})
+
+test('selected workflows still validate revisions, continuation and dry run when other tools are hidden', () => {
+  const cwd = process.cwd()
+  const { batch_search, read_slices, apply_edits } = workflowRequests({}).requests
+  const rev = '0123456789ab'
+  const [long, short] = read_slices.inputs.slices
+  const resume = { cwd, session_id: read_slices.inputs.session_id,
+    slices: [{ path: long.path, expected_rev: 'aaaabbbbcccc', start_line: 3, end_line: 8 }] }
+  batch_search.output = '[rev:' + rev + '] self.content_loaded'
+  read_slices.output = long.path + ' L1-L8 [rev:aaaabbbbcccc, 8L]\n[truncated at L2/8] [resume request: ' +
+    JSON.stringify(resume) + ']\n' + short.path + ' L1-L3 [rev:' + rev + ', 3L]\n1:self.content_loaded'
+  apply_edits.output = '0 files modified [rev:' + rev + ']'
+  verifyWorkflowOutputs({ batch_search, read_slices }, cwd)
+  verifyWorkflowOutputs({ read_slices, apply_edits }, cwd)
+  verifyWorkflowOutputs({ apply_edits }, cwd)
+  apply_edits.output = '0 files modified [rev:000000000000]'
+  assert.throws(() => verifyWorkflowOutputs({ read_slices, apply_edits }, cwd), /edit preview/)
+  apply_edits.output = '1 file modified [rev:' + rev + ']'
+  assert.throws(() => verifyWorkflowOutputs({ apply_edits }, cwd), /edit preview/)
+  batch_search.output = '[rev:000000000000] self.content_loaded'
+  assert.throws(() => verifyWorkflowOutputs({ batch_search, read_slices }, cwd), /continuation/)
+  read_slices.output = read_slices.output.replace('L2/', 'L4/')
+  assert.throws(() => verifyWorkflowOutputs({ read_slices }, cwd), /continuation/)
 })
 
 test('verifies the 5 eager and 10 lazy default tool outputs regardless of the final answer language', () => {

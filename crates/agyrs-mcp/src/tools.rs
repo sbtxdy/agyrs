@@ -571,7 +571,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "with_stats": s_bool("Glob line counts and sizes."),
         "encoding": s_str(SOURCE_ENCODINGS),
         "word_boundary": s_bool("ASCII identifier boundaries."),
-        "enclosing": s_bool("Text/regex labels. Totals need enclosing_role."),
+        "enclosing": s_bool("For totals omit or set enclosing_role=def/ref."),
         "definition_body": s_bool("Text/regex def/all + rev. False skips previews."),
         "exclude_tests": s_bool("Skip test files. Omit for renames or all references."),
         "enclosing_role": s_enum(&["all", "def", "ref"], "Text/regex AST role."),

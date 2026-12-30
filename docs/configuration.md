@@ -25,9 +25,9 @@ To try static analysis only, run `$env:AGYRS_LSP_DISABLE = "1"` in a new PowerSh
 
 ## Preverification
 
-For a trusted, self-contained `node:test` check, add the following fields to an atomic MCP `apply_edits` request with `edits`. Use a resident server with write and execution access, an external private data directory and a Node version supporting the permission model and in-process tests (tested with Node 26).
+For a trusted, self-contained `node:test` check, add the following fields to an atomic MCP `apply_edits` request with `edits`. Use a resident server with write and execution access and a private data directory outside the workspace. Node.js must support `--permission` and `--test-isolation=none`. CI runs the full E2E suite on Node.js 26.
 
-对可信、可独立运行的 `node:test` 检查，在含有 `edits` 的原子 MCP `apply_edits` 请求里加入以下字段。常驻服务需要写入和执行权限，私有数据目录应位于工作区外。Node 需要支持权限模型和进程内测试，本次使用 Node 26 验证。
+对可信、可独立运行的 `node:test` 检查，在含有 `edits` 的原子 MCP `apply_edits` 请求里加入以下字段。常驻服务需要写入和执行权限，私有数据目录应位于工作区外。Node.js 必须支持 `--permission` 和 `--test-isolation=none`。CI 使用 Node.js 26 运行完整 E2E。
 
 ```json
 {
@@ -37,8 +37,17 @@ For a trusted, self-contained `node:test` check, add the following fields to an 
 }
 ```
 
-Set `cwd` to the declared workspace root. In a Git checkout, use the repository root. Linked worktrees and submodules with a `.git` pointer file are unsupported. Use trusted external tools on `PATH`. Only absolute local drive directories are searched. Executables must be outside the project and have a single hard link. Tool paths cannot contain reparse points. The one supported alias is a singly linked `rustfmt.exe` symbolic link to `rustup.exe` in the same directory, using that literal relative target.
-请将 `cwd` 设为已声明的工作区根目录，Git 项目请使用仓库根目录。含 `.git` 指针文件的关联工作树和子模块暂不支持。请将可信的外部工具放在 `PATH` 中，程序只搜索带本地盘符的绝对目录。工具必须在项目外，可执行文件只能有一个硬链接，路径中不得含重解析点。唯一支持的别名是 `rustfmt.exe` 以相对路径 `rustup.exe` 指向同目录的符号链接，链接入口和目标都只能有一个硬链接。
+Set `cwd` to the declared workspace root. In a Git checkout, use the repository root. Linked worktrees and submodules with a `.git` pointer file are unsupported.
+请将 `cwd` 设为已声明的工作区根目录，Git 项目请使用仓库根目录。含 `.git` 指针文件的关联工作树和子模块暂不支持。
+
+**Before starting MCP**, put an accessible, trusted standalone Node.js installation first on `PATH`. Preverification passed with Node.js 24.22.3 and 26.15.1 in standalone directories. For a bundled `node.exe` under `WindowsApps`, Windows may deny access to a parent directory. agyrs must hold handles to the executable and every directory along its path. If it cannot pin the first match, it stops without trying later entries.
+**启动 MCP 前**，请将可正常访问的可信独立 Node.js 安装目录放在 `PATH` 首位。独立目录中的 Node.js 24.22.3 和 26.15.1 均已通过预验证测试。使用 `WindowsApps` 下的内置 `node.exe` 时，Windows 可能拒绝打开上级目录的句柄。agyrs 必须持有可执行文件和沿途各级目录的句柄。若无法固定首个匹配项，服务会停止预验证，不再尝试后续条目。
+
+agyrs searches only absolute local drive directories for trusted external tools. Executables must be outside the project and have a single hard link. Tool paths cannot contain reparse points. The one supported alias is a singly linked `rustfmt.exe` symbolic link to `rustup.exe` in the same directory, using that literal relative target.
+agyrs 只在带本地盘符的绝对目录中查找可信外部工具。工具必须在项目外，可执行文件只能有一个硬链接，路径中不得含重解析点。唯一支持的别名是 `rustfmt.exe` 以相对路径 `rustup.exe` 指向同目录的符号链接，链接入口和目标都只能有一个硬链接。
+
+Include `preverify.test` in `inputs`. The test path must end in `.mjs`, fit within 240 bytes and use only ASCII letters, digits and `.-_/`. It cannot start with `-`. These extra restrictions apply only to the test path.
+请在 `inputs` 中列出 `preverify.test` 指定的文件。测试文件路径必须以 `.mjs` 结尾，最多 240 字节，只允许 ASCII 字母、数字和 `.-_/`，且不能以 `-` 开头。其他输入文件不受这些额外限制。
 
 List the unchanged test and its local dependencies using exact workspace-relative paths with forward slashes. Edit targets and rename destinations are included automatically. Use up to 24 ordinary, visible, non-ignored files, each at most 8 MiB. The two versions, resident request and evidence must fit 16 MiB. Avoid links, alternate streams and credential files. The timeout is per run (1–150 seconds, default 60), subject to the overall MCP deadline. Omit `verify`, `best_effort` and `plan_id`. Formatting requires both `format:true` and `preview_format:true`. Use Go or include the adjacent `rustfmt.toml` with an explicit edition for Rust.
 用正斜线和磁盘上的准确拼写列出测试文件和本地依赖，路径相对工作区。测试文件必须保持不变。编辑目标和重命名目的地会自动计入。合计最多 24 个普通文件，单文件最多 8 MiB，前后两份内容、缓存请求和证据合计最多 16 MiB。请避开隐藏或忽略路径、链接、备用数据流和凭据文件。每次测试超时为 1–150 秒，默认 60 秒，整个请求还受 MCP 总时限约束。省略 `verify`、`best_effort` 和 `plan_id`。需要格式化时同时传 `format:true` 和 `preview_format:true`，仅支持 Go 和 Rust。Rust 需在输入中列出源文件同目录下明确指定 edition 的 `rustfmt.toml`。

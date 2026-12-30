@@ -58,7 +58,7 @@ Full Antigravity verification requires Node.js. The Antigravity-only install run
 
 ### Build from source
 
-Install Git, Rust 1.96+, the MSVC C++ build tools for x64 and the Windows SDK. The default source checks also use Node.js 20+.
+Install Git, Rust 1.96+, the MSVC C++ build tools for x64 and the Windows SDK. The default source checks also use Node.js 20+. For the full L3 + E2E suite, use Node.js 26 as in CI. [Preverification](docs/configuration.md#preverification) uses `--permission` and `--test-isolation=none`.
 
 ```powershell
 git clone https://github.com/sbtxdy/agyrs.git

@@ -43,8 +43,13 @@ fn default_timeout() -> u64 {
     DEFAULT_VERIFY_TIMEOUT_MS
 }
 
-fn valid_timeout(timeout_ms: u64) -> bool {
-    (MIN_VERIFY_TIMEOUT_MS..=MAX_VERIFY_TIMEOUT_MS).contains(&timeout_ms)
+fn validate_timeout(timeout_ms: u64) -> Result<(), String> {
+    if !(MIN_VERIFY_TIMEOUT_MS..=MAX_VERIFY_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(format!(
+            "preverify.timeout_ms must be between {MIN_VERIFY_TIMEOUT_MS} and {MAX_VERIFY_TIMEOUT_MS}."
+        ));
+    }
+    Ok(())
 }
 
 fn check_cancelled(cancel: Option<&CancellationToken>) -> Result<(), String> {
@@ -164,15 +169,18 @@ pub(super) fn open(
     }
     let spec: Spec = serde_json::from_value(obj.remove("preverify").unwrap_or_default())
         .map_err(|err| ToolOutput::err(format!("Invalid preverify: {err}")))?;
-    if !runner::valid_test(&spec.test)
-        || !(1..=MAX_PREVERIFY_FILES).contains(&spec.inputs.len())
-        || !spec.inputs.contains(&spec.test)
-        || !valid_timeout(spec.timeout_ms)
-    {
+    runner::validate_test(&spec.test).map_err(ToolOutput::err)?;
+    if !(1..=MAX_PREVERIFY_FILES).contains(&spec.inputs.len()) {
+        return Err(ToolOutput::err(format!(
+            "preverify.inputs must contain 1 to {MAX_PREVERIFY_FILES} paths."
+        )));
+    }
+    if !spec.inputs.contains(&spec.test) {
         return Err(ToolOutput::err(
-            "Declare 1..24 inputs including a relative .mjs node:test file, with timeout_ms 1000..150000.",
+            "Include the exact preverify.test path in preverify.inputs.",
         ));
     }
+    validate_timeout(spec.timeout_ms).map_err(ToolOutput::err)?;
     obj.remove("toolSummary");
     let parsed = parse_apply_edits_from_json(args, config.inline_max_bytes)?;
     if !parsed.dry_run

@@ -58,7 +58,7 @@ pwsh -File scripts/sync-plugin.ps1 -HostTarget Codex
 
 ### 从源码构建
 
-需要 Git、Rust 1.96+、x64 版 MSVC C++ 生成工具和 Windows SDK。默认的源码检查还需 Node.js 20+。
+需要 Git、Rust 1.96+、x64 版 MSVC C++ 生成工具和 Windows SDK。默认的源码检查还需 Node.js 20+。运行完整的 L3 + E2E 请与 CI 一样使用 Node.js 26。[预验证](docs/configuration.md#preverification)需要 `--permission` 和 `--test-isolation=none` 参数。
 
 ```powershell
 git clone https://github.com/sbtxdy/agyrs.git
