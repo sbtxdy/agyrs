@@ -1,6 +1,14 @@
 import { tasks } from './fixtures.mjs'
+import { groups as surfaceGroups } from './surface.mjs'
+import { studyTasks } from './study-tasks.mjs'
 
-const hosts = ['codex', 'agy']
+// Replay uses the original plan even when one host has no completed trials.
+function reportHosts(models) {
+  const hosts = models ? Object.keys(models) : ['codex', 'agy']
+  if (!hosts.length || hosts.some(host => !['codex', 'agy'].includes(host))) throw new Error('Invalid benchmark hosts')
+  return hosts
+}
+const repositoryIds = new Set(studyTasks.filter(task => task.repo).map(task => task.id))
 const natural = tasks.filter(task => !task.capability).map(task => task.id)
 const guided = tasks.filter(task => task.capability)
 const capabilities = new Set(guided.map(task => task.capability))
@@ -60,6 +68,82 @@ function aggregate(rows, complete) {
   }
 }
 
+function surfaceAggregate(rows, complete) {
+  const stats = aggregate(rows, complete)
+  const successes = new Map()
+  const trials = new Map()
+  for (const row of rows) {
+    const used = new Set()
+    for (const { tool, ok } of row.bench) {
+      if (!ok) continue
+      successes.set(tool, (successes.get(tool) ?? 0) + 1)
+      used.add(tool)
+    }
+    for (const tool of used) trials.set(tool, (trials.get(tool) ?? 0) + 1)
+  }
+  stats.mcpSuccesses = Object.fromEntries(successes)
+  stats.mcpTrials = Object.fromEntries(trials)
+  stats.approvalBlocks = total(rows, row => row.approvalBlocks)
+  stats.blockedTrials = rows.filter(row => row.approvalBlocks > 0).length
+  if (!complete) {
+    stats.rawTokens = null
+    stats.proxyCost = null
+  }
+  return { ...stats, complete }
+}
+
+function surfaceGroup(rows, rounds, taskIds) {
+  const byTask = Object.fromEntries(taskIds.map(task => {
+    const attempts = rows.filter(row => row.task === task)
+    const complete = attempts.length === rounds && attempts.every(row => row.valid) &&
+      new Set(attempts.map(row => row.round)).size === rounds
+    return [task, surfaceAggregate(attempts, complete)]
+  }))
+  const complete = taskIds.every(task => byTask[task].complete)
+  const subtotal = ids => surfaceAggregate(rows.filter(row => ids.includes(row.task)), ids.every(id => byTask[id].complete))
+  const repositories = taskIds.filter(id => repositoryIds.has(id))
+  const fixtures = taskIds.filter(id => !repositoryIds.has(id))
+  return {
+    ...surfaceAggregate(rows, complete), byTask,
+    ...(repositories.length && fixtures.length && { byWorkload: {
+      repositories: subtotal(repositories), fixtures: subtotal(fixtures),
+    } }),
+    denied: total(rows, row => row.denied),
+    taskPasses: rows.filter(row => row.valid && row.passed && row.inScope).length,
+    schemaBytes: total(rows, row => row.schemaBytes),
+    instructionsBytes: total(rows, row => row.instructionsBytes),
+  }
+}
+
+export function summarizeSurface(rows, rounds, taskIds, selected = surfaceGroups, models) {
+  const hosts = reportHosts(models)
+  if (!Number.isSafeInteger(rounds) || rounds < 1) throw new Error('Expected a positive round count')
+  if (!Array.isArray(taskIds) || !taskIds.length || new Set(taskIds).size !== taskIds.length ||
+      !taskIds.every(id => typeof id === 'string' && id.trim())) throw new Error('Expected unique surface task IDs')
+  for (const row of rows) {
+    const { host, group, task, round, bench } = row
+    if (!hosts.includes(host) || !selected.includes(group) || !taskIds.includes(task) ||
+        !Number.isSafeInteger(round) || round < 1 || round > rounds ||
+        typeof row.valid !== 'boolean' || typeof row.ok !== 'boolean' || typeof row.exposed !== 'boolean' ||
+        !Array.isArray(row.tools) || !Array.isArray(bench) ||
+        !bench.every(call => typeof call?.tool === 'string' && call.tool && typeof call.ok === 'boolean')) {
+      throw new Error('Unexpected surface row: ' + [host, task, group, round].join('/'))
+    }
+  }
+  const results = {}
+  let complete = true
+  for (const host of hosts) {
+    const groups = {}
+    for (const group of selected) {
+      const samples = rows.filter(row => row.host === host && row.group === group)
+      groups[group] = surfaceGroup(samples, rounds, taskIds)
+      if (!groups[group].complete) complete = false
+    }
+    results[host] = { groups }
+  }
+  return { complete, hosts: results }
+}
+
 function difference(full, control) {
   const metrics = [
     'successes', 'successRate', 'calls', 'failures', 'retries', 'duplicateBytes', 'elapsedMs',
@@ -101,6 +185,7 @@ function compare(rows, tasks, control, rounds) {
 }
 
 export function summarize(rows, rounds = rows.reduce((max, row) => Math.max(max, row.round), 1), study = {}) {
+  const hosts = reportHosts(study.models)
   const { example, inventory, baseline } = study
   if (!Number.isSafeInteger(rounds) || rounds < 1) throw new Error('Expected a positive round count')
   if (example !== undefined && !capabilities.has(example)) throw new Error('Unknown capability example')

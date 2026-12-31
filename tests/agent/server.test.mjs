@@ -50,7 +50,7 @@ async function connect(t, host, group, fixtures, env = {}) {
   return { call, evidence, listing, state, cwd }
 }
 
-for (const host of ['codex', 'agy']) {
+for (const host of ['generic', 'agy']) {
   test(host + ' comparison forwards native instructions and missing-action diagnostics', async t => {
     const { call, evidence } = await connect(t, host, 'compare', ['pack_context'])
     const missing = await call('analyze', {})
@@ -79,7 +79,7 @@ for (const host of ['codex', 'agy']) {
 }
 
 test('JSON-encoded slices earn dedup credit through the proxy and scorer', async t => {
-  const { call, evidence, cwd } = await connect(t, 'codex', 'full', ['dedup'])
+  const { call, evidence, cwd } = await connect(t, 'generic', 'full', ['dedup'])
   const source = { 'policy.py': createHash('sha256').update(readFileSync(join(cwd, 'policy.py'))).digest('hex') }
   const events = [{ type: 'thread.started', thread_id: 'trial' }]
   for (const dedup of [false, true]) {
@@ -119,7 +119,7 @@ test('comparison preserves path forms and native validation errors', async t => 
 })
 
 test('Git queries enforce repository scope through the native argument validator', async t => {
-  const { call } = await connect(t, 'codex', 'compare', ['dedup'])
+  const { call } = await connect(t, 'generic', 'compare', ['dedup'])
   // Global options can redirect Git. Subcommand options like grep -C are valid.
   for (const pattern of ['git --no-pager -C .. status', '--git-dir=../other status', '--work-tree=.. status']) {
     const result = await call('batch_search', { queries: [{ type: 'git', pattern }] })
@@ -134,7 +134,7 @@ test('Git queries enforce repository scope through the native argument validator
 })
 
 test('read-only tools reject external files and junctions even with a valid cwd', async t => {
-  const { call, state, cwd } = await connect(t, 'codex', 'full', ['dedup'])
+  const { call, state, cwd } = await connect(t, 'generic', 'full', ['dedup'])
   const external = join(state, 'outside.ts')
   writeFileSync(external, 'export const value = 1')
   symlinkSync(state, join(cwd, 'link'), 'junction')
@@ -156,7 +156,7 @@ test('read-only tools reject external files and junctions even with a valid cwd'
   }
 })
 
-for (const host of ['codex', 'agy']) {
+for (const host of ['generic', 'agy']) {
   for (const id of capabilities) {
     test(host + ' no-' + id + ' removes discovery and blocks explicit calls', async t => {
       const { call, listing, evidence } = await connect(t, host, 'no-' + id, ['dedup'])
@@ -164,7 +164,7 @@ for (const host of ['codex', 'agy']) {
       assert.match(listing.tools[1].description, /glob/)
       assert.match(listing.tools[2].description, /AST outlines/)
       assert.match(listing.tools[2].description, /Directory/)
-      if (host === 'codex') assert.match(listing.tools[1].description, /symbol_refs/)
+      assert.match(listing.tools[1].description, /exclude_tests:true.*enclosing:true/)
       const fields = listing.tools[0].inputSchema.properties
       assert.match(fields.paths.description, /dep_graph \d+.*diagnostics \d+/)
       assert.match(fields.def_file.description, /symbol_refs/)
@@ -191,7 +191,7 @@ for (const host of ['codex', 'agy']) {
 }
 
 test('task and dependency analysis record successful actions', async t => {
-  const { call, evidence } = await connect(t, 'codex', 'full', ['task_context', 'pack_context'])
+  const { call, evidence } = await connect(t, 'generic', 'full', ['task_context', 'pack_context'])
   const task = await call('analyze', { action: 'task_context', symbol: 'canReserve' })
   assert.match(toolText(task), /tests\/cart\.test\.ts/)
   const pack = await call('analyze', { action: 'pack_context', paths: ['src/order.ts'], from_deps: 2 })
@@ -208,7 +208,7 @@ test('real TypeScript LSP resolves both calls', async t => {
 })
 
 test('disabled LSP never counts as a semantic hit', async t => {
-  const { call, evidence } = await connect(t, 'codex', 'full', ['semantic_refs'], { AGYRS_LSP_DISABLE: '1' })
+  const { call, evidence } = await connect(t, 'generic', 'full', ['semantic_refs'], { AGYRS_LSP_DISABLE: '1' })
   await call('analyze', semantic)
   assert.equal(evidence().at(-1).action, 'semantic_refs')
   assert.equal(evidence().at(-1).hit, undefined)

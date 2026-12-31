@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { parseEvents } from './events.mjs'
 import { tasks } from './fixtures.mjs'
+import { surfaceTasks } from './surface-tasks.mjs'
 import { promptFor, registration, resetBenchHelp, tools } from './hosts.mjs'
 import { report, score } from './trace.mjs'
 
@@ -48,6 +49,61 @@ function agy() {
     } },
   ]
 }
+
+test('surface replay checks registered tools independently of edits and terminal denials', () => {
+  const task = surfaceTasks.find(t => t.id === 'windows_bom')
+  const source = hashes(task)
+  const trial = { ...initial, task: task.id, group: 'exec', source, before: source,
+    surface: { names: ['exec'], allowed: task.allowed } }
+  const list = { kind: 'list', tools: ['exec'], schemaBytes: 321, instructions: 'run' }
+  const result = { ...outcome, editPassed: true }
+  const edit = { type: 'file_change', changes: [{ path: task.allowed[0] }] }
+  const row = score(trial, result, codex([edit]), [list], model)
+  assert.equal(row.ok, true)
+  const fallback = score(trial, result, codex([
+    { type: 'mcp_tool_call', tool: 'exec', server: 'bench', status: 'failed',
+      error: { message: 'MCP tool call requires approval, but approval policy is never' } }, edit,
+  ]), [list], model)
+  assert.equal(fallback.approvalBlocks, 1)
+  assert.equal(fallback.ok, true)
+  assert.equal(fallback.exposed, false)
+  assert.equal(row.schemaBytes, 321)
+  assert.equal(row.instructionsBytes, 3)
+  assert.equal(score(trial, result, codex([edit]), [catalog], model).valid, false)
+  assert.equal(score(trial, outcome, codex([edit]), [list], model).ok, false)
+  assert.equal(score(trial, result, codex([{ ...edit, changes: [{ path: 'extra.txt' }] }]), [list], model).valid, false)
+  const events = agy()
+  events.at(-1).result.denied_actions = [{ action: 'command' }]
+  const denied = score({ ...trial, host: 'agy', group: 'native', surface: { names: [], allowed: task.allowed } },
+    result, events, [], model)
+  assert.equal(denied.valid, true)
+  assert.equal(denied.passed, true)
+  assert.equal(denied.ok, false)
+})
+
+test('a measured CLI deadline is a failed attempt, never a pass or an unverified session', () => {
+  const trial = { ...initial, host: 'agy', group: 'native', task: 'eta', surface: { names: [], allowed: Object.keys(eta.files) },
+    source: hashes(eta), before: hashes(eta) }
+  const events = agy()
+  const result = events.at(-1).result
+  Object.assign(result, { status: 'ERROR', finished_reason: 'print_timeout', response: '' })
+  const failed = { ...outcome, code: 3, editPassed: true }
+  const run = (attempt = failed) => score(trial, attempt, events, [], model)
+  assert.equal(run().printTimeout, true)
+  assert.equal(run().ok, false)
+  assert.equal(run().valid, true)
+  assert.equal(run().usage.input, 100)
+  assert.equal(run({ ...failed, timedOut: true }).valid, false)
+  assert.equal(run({ ...failed, code: 1 }).valid, false)
+  result.finished_reason = 'other'
+  assert.equal(run().valid, false)
+  result.finished_reason = 'print_timeout'
+  result.conversation_id = 'unrelated'
+  assert.equal(run().valid, false)
+  result.conversation_id = 'trial'
+  delete result.usage
+  assert.equal(run().valid, false)
+})
 
 test('normalize cached input once and ignore wrappers and active steps', () => {
   const pending = agy()

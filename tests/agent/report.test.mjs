@@ -3,6 +3,9 @@ import test from 'node:test'
 import { summarize } from './report.mjs'
 import { tasks } from './fixtures.mjs'
 import { invocation } from './hosts.mjs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 
 function attempt(task, group, overrides = {}) {
   return {
@@ -110,14 +113,17 @@ test('version comparisons allow effective exposure on both arms and require exac
   assert.throws(() => summarize([], 1, { task: 'callers' }))
 })
 
-test('comparison arms register the selected executable and use identical unguided questions', () => {
+test('comparison arms register the selected executable and use identical unguided questions', t => {
   const task = tasks.find(t => t.id === 'pack_context')
-  const args = ['baseline', 'full'].map(group => invocation({
-    host: 'codex', group, comparison: true, task, cwd: 'repo', state: 'state', exe: group + '.exe',
-  }).args)
-  assert.match(args[0].at(-2), /"baseline\.exe".*"compare"/)
-  assert.match(args[1].at(-2), /"full\.exe".*"compare"/)
-  assert.equal(args[0].at(-1), args[1].at(-1))
-  assert.doesNotMatch(args[0].at(-1), /bench|pack_context|from_deps/)
-  assert.match(args[0].at(-1), /src\/order\.ts/)
+  const prompts = ['baseline', 'full'].map(group => {
+    const cwd = mkdtempSync(join(tmpdir(), 'agyrs-compare-'))
+    t.after(() => rmSync(cwd, { recursive: true, force: true }))
+    const request = invocation({ host: 'agy', task, group, comparison: true, cwd, state: 'state', exe: group + '.exe' })
+    const config = JSON.parse(readFileSync(join(cwd, '.agents/mcp_config.json'), 'utf8'))
+    assert.deepEqual(config.mcpServers.bench.args.slice(1), [group + '.exe', cwd, 'state', 'agy', 'compare'])
+    return request.args.at(-1)
+  })
+  assert.equal(prompts[0], prompts[1])
+  assert.doesNotMatch(prompts[0], /bench|pack_context|from_deps/)
+  assert.match(prompts[0], /src\/order\.ts/)
 })

@@ -32,12 +32,16 @@ function codex(events) {
     if (item.type === 'mcp_tool_call') {
       calls.push({
         name: item.tool, server: item.server || 'unknown', action: item.arguments?.action,
+        parameters: item.arguments,
+        approvalBlocked: /requires approval, but approval policy is never/i.test(item.error?.message ?? ''),
         failed: failed || Boolean(item.result?.is_error || item.result?.isError),
-        output: item.result?.content?.map(block => block.text).join('\n'),
+        output: item.result?.structured_content?.text ?? item.result?.structuredContent?.text ??
+          item.result?.content?.map(block => block.text).join('\n') ?? item.error?.message,
       })
     } else {
       calls.push({
         name: item.tool ?? item.type, output: item.aggregated_output, command: item.command, changes: item.changes,
+        ...(Number.isInteger(item.exit_code) && { exit_code: item.exit_code }),
         failed: failed || (item.exit_code != null && item.exit_code !== 0),
       })
     }
@@ -62,7 +66,7 @@ function consistentSteps(total, responses) {
   return min <= total.reasoning && total.reasoning <= max
 }
 
-function antigravity(events, model, cwd) {
+function antigravity(events, model, cwd, service) {
   const calls = []
   const init = events.filter(e => e.event === 'init')
   const results = events.filter(e => e.event === 'result')
@@ -75,29 +79,32 @@ function antigravity(events, model, cwd) {
   if (measured && responses.length && !consistentSteps(measured, responses)) measured = null
   for (const step of steps) {
     if (step.step_type !== 'tool') continue
-    const { parameters = {}, output, error } = step.tool_info ?? {}
+    const { parameters = {}, output: text, error } = step.tool_info ?? {}
+    const output = text ?? error?.message
     const failed = step.state !== 'DONE' || Boolean(error)
     const name = step.tool_name ?? 'unknown'
     if (name === 'call_mcp_tool') {
       calls.push({
         name: parameters.ToolName, server: parameters.ServerName || 'unknown',
-        action: parameters.Arguments?.action, failed, output,
+        action: parameters.Arguments?.action, parameters: parameters.Arguments, failed, output,
       })
-    } else if (name.startsWith('mcp_bench_')) {
-      calls.push({ name: name.slice('mcp_bench_'.length), direct: true, server: 'bench', action: parameters.action, failed, output })
+    } else if (name.startsWith('mcp_' + service + '_')) {
+      calls.push({ name: name.slice(service.length + 5), direct: true, server: service, action: parameters.action, parameters, failed, output })
     } else if (name.startsWith('mcp_')) {
       calls.push({ name, server: 'unknown', failed, output })
     } else {
-      calls.push({ name, parameters, failed, output, command: parameters.CommandLine })
+      calls.push({ name, parameters, failed, output, command: parameters.CommandLine,
+        ...(Number.isSafeInteger(step.step_index) && { stepIndex: step.step_index }) })
     }
   }
+  const identified = init.length === 1 && results.length === 1 && session === result?.conversation_id &&
+    init[0].init?.model === model && typeof init[0].init.cwd === 'string' && !relative(cwd, init[0].init.cwd) &&
+    steps.every(step => !step.conversation_id || step.conversation_id === session)
   return {
     directTools: calls.filter(call => call.direct).map(call => call.name),
     session, calls, answer: result?.response ?? '', denied: result?.denied_actions?.length ?? 0,
-    completed: init.length === 1 && results.length === 1 && result?.status === 'SUCCESS' &&
-      session === result.conversation_id && init[0].init?.model === model &&
-      typeof init[0].init.cwd === 'string' && !relative(cwd, init[0].init.cwd) &&
-      steps.every(step => !step.conversation_id || step.conversation_id === session),
+    completed: identified && result.status === 'SUCCESS',
+    printTimeout: identified && result.status === 'ERROR' && result.finished_reason === 'print_timeout',
     usage: measured,
   }
 }
@@ -110,6 +117,7 @@ export function sourceLine(raw) {
 // Count repeated non-empty fixture lines visible in different tool responses.
 // A host may emit only file-size metadata. Never equate that with an empty read.
 function duplicates(calls, task) {
+  if (task.repo) return null // Replays keep repository digests only.
   const source = new Set(Object.values(task.files).flatMap(text => text.split('\n').map(line => line.trim())))
   const seen = new Set()
   let bytes = 0
@@ -129,8 +137,8 @@ function duplicates(calls, task) {
   return bytes
 }
 
-export function parseEvents(events, { host, model, cwd, task }) {
-  const trace = host === 'agy' ? antigravity(events, model, cwd) : codex(events)
+export function parseEvents(events, { host, model, cwd, task, service = 'bench' }) {
+  const trace = host === 'agy' ? antigravity(events, model, cwd, service) : codex(events)
   const { calls, ...fields } = trace
   const tools = []
   const pending = new Set()
