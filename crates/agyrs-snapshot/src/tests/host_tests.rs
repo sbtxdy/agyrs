@@ -1,13 +1,12 @@
 use super::{TempDirGuard, extract_system_message, run_session_start_with_env};
 use crate::{SnapshotOptions, build_workspace_snapshot_with_options};
 use agyrs_core::limits::MAX_SNAPSHOT_BYTES;
-use agyrs_core::limits::{HostKind, HostProfile};
 use serde_json::json;
 use std::fs;
 
-async fn snapshot(ws: &TempDirGuard, codex: bool, status: &str) -> String {
-    let input = if codex {
-        json!({"cwd": ws.path(), "hook_event_name": "SessionStart"})
+async fn snapshot(ws: &TempDirGuard, use_cwd: bool, status: &str) -> String {
+    let input = if use_cwd {
+        json!({"cwd": ws.path()})
     } else {
         json!({"workspacePaths": [ws.path()]})
     };
@@ -21,9 +20,9 @@ async fn snapshot(ws: &TempDirGuard, codex: bool, status: &str) -> String {
 async fn lsp_scan_status_keeps_the_same_layout_prefix() {
     let ws = TempDirGuard::new("lsp-prefix");
     fs::write(ws.path().join("main.rs"), "").unwrap();
-    for codex in [true, false] {
-        let known = snapshot(&ws, codex, "rust").await;
-        let incomplete = snapshot(&ws, codex, "detection incomplete").await;
+    for use_cwd in [true, false] {
+        let known = snapshot(&ws, use_cwd, "rust").await;
+        let incomplete = snapshot(&ws, use_cwd, "detection incomplete").await;
         let prefix = known.strip_suffix("LSP (lazy): rust").unwrap();
         assert!(prefix.contains("main.rs"));
         assert_eq!(
@@ -34,18 +33,13 @@ async fn lsp_scan_status_keeps_the_same_layout_prefix() {
 }
 
 #[tokio::test]
-async fn snapshot_scopes_rules_to_the_hook_host_and_prefers_codex_override() {
+async fn snapshot_checks_workspace_rules_for_cli_and_hook_inputs() {
     let ws = TempDirGuard::new("rules-per-host");
     fs::create_dir_all(ws.path().join(".gemini/rules")).unwrap();
     fs::write(ws.path().join(".gemini/rules/big.md"), "x".repeat(40_000)).unwrap();
     fs::write(ws.path().join("GEMINI.md"), "x".repeat(40_000)).unwrap();
     let rules = ws.path().join("AGENTS.md");
     fs::write(&rules, "x".repeat(32_768)).unwrap();
-    let codex = snapshot(&ws, true, "disabled").await;
-    assert!(
-        !codex.contains("Warning:") && !codex.contains("24,000"),
-        "{codex}"
-    );
     let agy = snapshot(&ws, false, "disabled").await;
     assert!(
         agy.contains("24,000 B Antigravity") && agy.contains(".gemini/rules/big.md"),
@@ -63,39 +57,12 @@ async fn snapshot_scopes_rules_to_the_hook_host_and_prefers_codex_override() {
     )
     .await
     .expect("CLI snapshot");
-    if HostProfile::resolve("").kind == HostKind::Codex {
-        assert!(
-            cli.contains("32,768 B Codex") && !cli.contains("24,000 B Antigravity"),
-            "{cli}"
-        );
-    } else {
-        assert!(
-            cli.contains("24,000 B Antigravity") && !cli.contains("32,768 B Codex"),
-            "{cli}"
-        );
-    }
+    assert!(cli.contains("24,000 B Antigravity"), "{cli}");
     let over = snapshot(&ws, true, "disabled").await;
     assert!(
-        over.contains("AGENTS.md (32,769 B)") && over.contains("32,768 B Codex"),
+        over.contains("AGENTS.md (32,769 B)") && over.contains("24,000 B Antigravity"),
         "{over}"
     );
-    assert!(
-        !over.contains(".gemini/rules/") && !over.contains("Antigravity"),
-        "{over}"
-    );
-    let local = ws.path().join("AGENTS.override.md");
-    fs::write(&local, "small override").unwrap();
-    assert!(!snapshot(&ws, true, "disabled").await.contains("Warning:"));
-    fs::write(&local, "").unwrap();
-    assert!(
-        snapshot(&ws, true, "disabled")
-            .await
-            .contains("AGENTS.md (32,769 B)")
-    );
-    fs::write(&local, "x".repeat(33_000)).unwrap();
-    let override_notice = snapshot(&ws, true, "disabled").await;
-    assert!(override_notice.contains("AGENTS.override.md (33,000 B)"));
-    assert!(!override_notice.contains("AGENTS.md (32,769 B)"));
 }
 
 #[tokio::test]
@@ -129,8 +96,8 @@ async fn nested_ignore_rules_filter_layout_project_and_language_probes_together(
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, body).unwrap();
     }
-    for codex in [false, true] {
-        let message = snapshot(&ws, codex, "rust, typescript, python, go, cpp").await;
+    for use_cwd in [false, true] {
+        let message = snapshot(&ws, use_cwd, "rust, typescript, python, go, cpp").await;
         assert!(message.contains("visible.rs"), "{message}");
         assert!(message.contains("private.go"), "{message}");
         assert!(
@@ -159,8 +126,8 @@ async fn snapshot_filters_installed_backends_by_visible_files_and_manifests() {
     fs::write(ws.path().join("src/hidden.go"), "package hidden").unwrap();
     fs::write(ws.path().join("src/start.mjs"), "export const x = 1").unwrap();
     let installed = "rust, typescript, python, go, cpp";
-    for codex in [false, true] {
-        let message = snapshot(&ws, codex, installed).await;
+    for use_cwd in [false, true] {
+        let message = snapshot(&ws, use_cwd, installed).await;
         assert!(
             message
                 .lines()
@@ -218,8 +185,8 @@ async fn snapshot_probes_nested_project_manifests_and_respects_ignored_paths() {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, "").unwrap();
     }
-    for codex in [true, false] {
-        let message = snapshot(&ws, codex, "rust, typescript, python, go, cpp").await;
+    for use_cwd in [true, false] {
+        let message = snapshot(&ws, use_cwd, "rust, typescript, python, go, cpp").await;
         assert!(
             message
                 .lines()

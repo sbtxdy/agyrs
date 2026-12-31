@@ -6,9 +6,6 @@ description: Atomic edits, rename_symbol, code_actions, checkpoint, verify_delta
 # agyrs-edit-shell
 
 Always pass absolute `cwd` where supported. Host editor requirements take precedence. Never mutate in Plan Mode.
-<!-- agyrs:host=codex -->
-In Codex, find tools by `agyrs` + name. When native `apply_patch` is required, group edits in one call and skip `apply_edits` even for previews. If the checkpoint receipt is missing, confirm via `read_slices` and report rollback evidence.
-<!-- agyrs:end -->
 
 ## `apply_edits` — Atomic edits
 
@@ -50,9 +47,6 @@ Preview via local LSP with `dry_run:true`. Replay with `plan_id` for strict CAS 
 <!-- agyrs:host=antigravity -->
 - Hooks add `edit_file` / `write_file` to the session journal.
 <!-- agyrs:end -->
-<!-- agyrs:host=codex -->
-- Managed hooks record one transaction per `apply_patch` call and workspace. Check each root for missing snapshots.
-<!-- agyrs:end -->
 - `last` selects the latest transaction. An ID or label selects only later transactions. Review `diff`. Preview rollback with `dry_run:true`. `force:true` shows manual edits at risk. Replay `plan_rev`, target, paths and force setting. Refresh on drift.
 - Check `mark` anchor, inventory (last four) and baseline. `changes` lists totals first. Replay `cursor.arguments` in-session. Restart on drift.
 
@@ -77,9 +71,6 @@ Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. Use `current_i
 - When all Bash stages must pass, use `set -o pipefail` and end with the pipeline or chain via `&&`. `head` can cause SIGPIPE. In PowerShell save `$LASTEXITCODE` right after a native check and `exit` with it.
 - **Unmasked** output/logs/checks. Avoid secrets and redact before sharing. Audits, command previews and diagnostics stay masked.
 - Stop on `HOST_APPROVAL_REQUIRED` for native approval, even during checks.
-<!-- agyrs:host=codex -->
-- Use `exec_command` for approval. Read JSON from `content`. Default `AGYRS_SHELL_SCRUB_ENV=1`.
-<!-- agyrs:end -->
 <!-- agyrs:host=antigravity -->
 - Confirm via `run_command`. Track services via `manage_task`. Default `AGYRS_SHELL_SCRUB_ENV=0`.
 <!-- agyrs:end -->
@@ -96,9 +87,6 @@ Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. Use `current_i
 
 ## `exec_batch` — Independent parallel commands
 
-<!-- agyrs:host=codex -->
-Search for `agyrs exec_batch`.
-<!-- agyrs:end -->
 - 1–16 independent commands, `concurrency` up to 8. `fail_fast` cancels running items and skips pending ones.
 - In mixed batches set `shell`/`login` only on script items.
 - Check `verify_summary` and each `log_id`.
@@ -117,9 +105,6 @@ Run services directly without `&` or detached launchers. Keep `job_id` on this c
 
 ## `job_wait` — Continue a handoff
 
-<!-- agyrs:host=codex -->
-Search for `agyrs job_wait`.
-<!-- agyrs:end -->
 
 Use `job_ids` + `mode:"any"`/`"all"`. Check `condition_met` and exits. `by_input_order:true` aligns `jobs` and optional `statuses` by input index. One `job_id` for output/readiness. Resume at last safe offset. `wait_ms` limits waiting only. Never poll via sleep. `status_known:false` means unknown.
 

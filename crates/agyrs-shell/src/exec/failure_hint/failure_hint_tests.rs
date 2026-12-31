@@ -162,9 +162,6 @@ fn diagnoses_apply_patch_and_ignores_unknown_missing_tools() {
     assert!(hint.contains("git apply"), "hint={hint}");
     assert!(!hint.contains("edit_file") && !hint.contains("apply_patch"));
 
-    let codex = diagnose_for_host(&patch, HostKind::Codex, None, false).unwrap();
-    assert!(codex.contains("apply_patch tool") && codex.contains("apply_edits"));
-    assert!(!codex.contains("edit_file") && !codex.contains("write_file"));
     let agy = diagnose_for_host(&patch, HostKind::Antigravity, None, false).unwrap();
     assert!(agy.contains("edit_file") && agy.contains("write_file") && agy.contains("apply_edits"));
     assert!(!agy.contains("apply_patch"));
@@ -185,7 +182,7 @@ fn reports_only_the_filtered_count_on_failure_and_preserves_diagnostics() {
         None,
         false,
     );
-    let settings = FailureHintSettings::new(HostKind::Codex, &env);
+    let settings = FailureHintSettings::new(HostKind::Antigravity, &env);
     let cwd = Path::new(r"C:\work");
     let mut ctx = base_ctx("tool", "");
     assert_eq!(settings.scrubbed_count(1), Some(2));
@@ -205,7 +202,7 @@ fn reports_only_the_filtered_count_on_failure_and_preserves_diagnostics() {
     ctx.command = "apply_patch";
     ctx.stderr = "bash: apply_patch: command not found\n";
     let hint = settings.settled_hint(&ctx, cwd).unwrap();
-    assert!(hint.contains("apply_patch tool") && hint.contains("scrubbed_env_count=2"));
+    assert!(hint.contains("edit_file") && hint.contains("scrubbed_env_count=2"));
     assert!(!hint.contains("TEST_") && !hint.contains("synthetic"));
 }
 

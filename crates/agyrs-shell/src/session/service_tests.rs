@@ -2021,7 +2021,7 @@ async fn exec_batch_prioritizes_failure_tail_over_passing_output() {
         return;
     };
     let svc = test_service(std::env::temp_dir());
-    let budget = agyrs_core::limits::CODEX_INLINE_MAX_BYTES;
+    let budget = 16 * 1024;
     // Put the mismatch 6,000 bytes from the end. Only the failure needs individual
     // screen fitting with the 8,300-byte sibling. Both need it with the larger sibling.
     let failure = BatchCommandItem {

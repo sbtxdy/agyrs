@@ -15,7 +15,7 @@ import {
 } from './support.mjs'
 
 test('unbound same-root stdio windows require a session before the first hook', options, async t => {
-  const unbound = { AGYRS_SESSION_ID: null, CODEX_THREAD_ID: null, AGYRS_NO_IPC: '0' }
+  const unbound = { AGYRS_SESSION_ID: null, AGYRS_NO_IPC: '0' }
   const { client, dir, state } = await connect(t, ['--ipc'], tmpdir(), unbound)
   const peer = new NativeStdioMcpClient({ name: 'second-window', version: '1' })
   await peer.connect({
@@ -54,7 +54,7 @@ test('cold plugin windows cannot share a default journal before discovering thei
   })
   for (const dir of [plugin, ...workspaces]) mkdirSync(dir)
   const env = buildIsolatedEnv(join(base, 'state'), {
-    AGYRS_HOST_PROFILE: 'codex', AGYRS_SESSION_ID: null, CODEX_THREAD_ID: null, AGYRS_NO_IPC: '0',
+    AGYRS_HOST_PROFILE: 'antigravity', AGYRS_SESSION_ID: null, AGYRS_NO_IPC: '0',
   })
   for (const client of windows) {
     await client.connect({ command: executable, args: ['mcp', '--ipc'], cwd: plugin, env })
@@ -397,7 +397,7 @@ test('read then edit preserves mixed line endings and a newer manual edit', opti
   assert.deepEqual(readFileSync(file), encoded('手工备注\r\n名称=新\r\n保留中文\n值=新\r\n尾行'))
 })
 
-for (const host of ['codex', 'antigravity']) {
+for (const host of ['generic', 'antigravity']) {
   test(host + ' 1 KiB best_effort preserves every request index when all edits fail', options, async t => {
     const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_HOST_PROFILE: host, AGYRS_MAX_INLINE_BYTES: '1024' })
     const prefix = 'workspace-root/packages-group/'
@@ -673,7 +673,7 @@ test('verify_delta exposes incomplete test evidence consistently across CLI and 
   writeFileSync(join(dir, 'subject.txt'), 'external')
   assert.equal((await call(client, 'verify_delta', scope)).structuredContent.state, 'stale')
   assert.equal((await changes()).verify_delta, 'unavailable')
-  const restricted = await connect(t, ['--profile', 'code+verify'], tmpdir(), {}, 'codex-mcp-client')
+  const restricted = await connect(t, ['--profile', 'code+verify'], tmpdir(), {}, 'Antigravity')
   const restrictedTools = (await restricted.client.listTools()).tools
   const names = restrictedTools.map(tool => tool.name)
   for (const name of ['apply_edits', 'rename_symbol']) {

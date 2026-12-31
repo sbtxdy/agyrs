@@ -518,13 +518,18 @@ async fn trace_marks_wire_only_truncation_and_keeps_timings() {
     assert!(!out.is_error, "{}", out.text);
     assert!(out.text.starts_with("[partial]"), "{}", out.text);
     let host = HostProfile {
-        kind: HostKind::Codex,
+        kind: HostKind::Antigravity,
         inline_max_bytes: cfg.inline_max_bytes,
     };
     let result = crate::protocol::tool_result_for_host(out, host);
     let data = &result["structuredContent"];
     assert_eq!(data["complete"], false);
-    assert!(data["text"].as_str().unwrap().starts_with("[partial]"));
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[partial]")
+    );
     assert_timings(data);
     let wire = json!({"jsonrpc":"2.0", "id":"a".repeat(64), "result":result});
     assert!(wire.to_string().len() <= cfg.inline_max_bytes);

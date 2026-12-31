@@ -3,8 +3,8 @@ Usage: agyrs mcp [--profile all|code|code+verify|shell] [--tools CSV] [--eager-t
 Runs the unified Windows MCP JSON-RPC stdio server (NDJSON + Content-Length framing).
 Supports both MCP 2026-07-28 (`server/discover`) and 2025-era (`initialize`) clients.
 Equivalent to invoking `agyrs` with no subcommand.
-AGYRS_HOST_PROFILE=codex|antigravity|generic overrides client detection for output and eager defaults, not permissions.
-AGYRS_MAX_INLINE_BYTES overrides the host budget (Codex 16384, Antigravity 10200, generic 9800).
+AGYRS_HOST_PROFILE=antigravity|generic overrides client detection for output and eager defaults, not permissions.
+AGYRS_MAX_INLINE_BYTES overrides the host budget (Antigravity 10200, generic 9800).
 
 Options:
 --profile <MODE>         all (default) | code | code+verify (comparison only) | shell

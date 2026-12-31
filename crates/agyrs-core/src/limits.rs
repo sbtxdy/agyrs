@@ -3,10 +3,7 @@
 /// Inline UTF-8 byte ceiling for unidentified MCP clients.
 pub const DEFAULT_INLINE_MAX_BYTES: usize = 9_800;
 pub const ANTIGRAVITY_INLINE_MAX_BYTES: usize = 10_200;
-pub const CODEX_INLINE_MAX_BYTES: usize = 16 * 1024;
 pub const READ_SOFT_BYTES: usize = 24 * 1024;
-const READ_HARD_BYTES: usize = 32 * 1024;
-const OUTPUT_DEDUP: &str = "AGYRS_OUTPUT_DEDUP";
 const READ_EXPAND: &str = "AGYRS_READ_EXPAND";
 pub const MIN_INLINE_MAX_BYTES: usize = 1_024;
 pub const MAX_INLINE_MAX_BYTES: usize = 65_536;
@@ -15,13 +12,11 @@ pub const MAX_INLINE_MAX_BYTES: usize = 65_536;
 pub enum HostKind {
     Generic,
     Antigravity,
-    Codex,
 }
 
 impl HostKind {
     pub const fn inline_default(self) -> usize {
         match self {
-            Self::Codex => CODEX_INLINE_MAX_BYTES,
             Self::Antigravity => ANTIGRAVITY_INLINE_MAX_BYTES,
             Self::Generic => DEFAULT_INLINE_MAX_BYTES,
         }
@@ -29,7 +24,6 @@ impl HostKind {
 
     pub fn parse_override(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "codex" => Some(Self::Codex),
             "antigravity" => Some(Self::Antigravity),
             "generic" => Some(Self::Generic),
             _ => None,
@@ -38,9 +32,6 @@ impl HostKind {
 
     fn identify(client: &str) -> Self {
         for word in client.split(|ch: char| !ch.is_ascii_alphanumeric()) {
-            if word.eq_ignore_ascii_case("codex") {
-                return Self::Codex;
-            }
             if word.eq_ignore_ascii_case("antigravity") || word.eq_ignore_ascii_case("agy") {
                 return Self::Antigravity;
             }
@@ -56,53 +47,24 @@ pub struct HostProfile {
 }
 
 impl HostProfile {
-    /// The profile supplies defaults. Each output switch can override it independently.
-    pub fn adaptive(self) -> bool {
-        self.kind != HostKind::Generic && adaptive_output_enabled().unwrap_or(false)
-    }
-
-    fn output_flag(self, name: &str, plugin_default: bool) -> bool {
-        if self.kind == HostKind::Generic {
-            return false;
-        }
-        match crate::env_flags::read_optional_env_bool(name) {
-            Ok(Some(enabled)) => enabled,
-            Ok(None) => self.adaptive() || (plugin_default && output_profile_is_unset()),
-            // MCP and schema reject invalid settings at startup. Embedded users fail closed.
-            Err(_) => false,
-        }
-    }
-
-    pub fn deduplicate_text(self) -> bool {
-        self.kind == HostKind::Codex && self.output_flag(OUTPUT_DEDUP, false)
-    }
-
     pub fn read_soft_bytes(self, name: &str) -> Option<usize> {
-        (name == "read_slices"
-            && self.inline_max_bytes > READ_SOFT_BYTES
-            && self.output_flag(READ_EXPAND, false))
-        .then_some(READ_SOFT_BYTES)
-    }
-
-    pub fn for_tool(self, name: &str) -> Self {
-        self.with_tool_budget(name, false)
-    }
-
-    /// Explicit host previews reproduce the plugin defaults without changing process state.
-    pub fn for_plugin_tool(kind: HostKind, name: &str) -> Self {
-        Self::from_kind(kind, read_env_inline_max_bytes()).with_tool_budget(name, true)
-    }
-
-    fn with_tool_budget(mut self, name: &str, plugin_default: bool) -> Self {
-        // Antigravity clips at 10 KiB. Explicit limits take precedence on every host.
-        if name == "read_slices"
-            && self.kind == HostKind::Codex
-            && self.output_flag(READ_EXPAND, plugin_default)
-            && read_env_inline_max_bytes().is_none()
+        if name != "read_slices"
+            || self.kind != HostKind::Antigravity
+            || self.inline_max_bytes <= READ_SOFT_BYTES
         {
-            self.inline_max_bytes = READ_HARD_BYTES;
+            return None;
         }
-        self
+        let expand = match crate::env_flags::read_optional_env_bool(READ_EXPAND) {
+            Ok(Some(value)) => value,
+            Ok(None) => adaptive_output_enabled().unwrap_or(false),
+            Err(_) => false,
+        };
+        expand.then_some(READ_SOFT_BYTES)
+    }
+
+    /// Explicit host previews respect the same inline limit as the plugin.
+    pub fn for_plugin(kind: HostKind) -> Self {
+        Self::from_kind(kind, read_env_inline_max_bytes())
     }
 
     pub fn environment_override() -> Option<Self> {
@@ -135,18 +97,7 @@ impl HostProfile {
 
 pub fn validate_output_settings() -> Result<(), String> {
     adaptive_output_enabled()?;
-    crate::env_flags::validate_bool_env_vars(&[OUTPUT_DEDUP, READ_EXPAND])
-}
-
-fn output_profile_is_unset_value(value: Option<&std::ffi::OsStr>) -> bool {
-    match value {
-        None => true,
-        Some(raw) => raw.to_str().is_some_and(|text| text.trim().is_empty()),
-    }
-}
-
-fn output_profile_is_unset() -> bool {
-    output_profile_is_unset_value(std::env::var_os("AGYRS_OUTPUT_PROFILE").as_deref())
+    crate::env_flags::validate_bool_env_vars(&[READ_EXPAND])
 }
 
 pub fn adaptive_output_enabled() -> Result<bool, &'static str> {
@@ -218,20 +169,20 @@ mod tests {
     #[test]
     fn host_defaults_and_explicit_overrides() {
         let codex = HostProfile::from_settings("codex-mcp-client", None, None);
-        assert_eq!(codex.kind, HostKind::Codex);
-        assert_eq!(codex.inline_max_bytes, 16_384);
+        assert_eq!(codex.kind, HostKind::Generic);
+        assert_eq!(codex.inline_max_bytes, DEFAULT_INLINE_MAX_BYTES);
         let agy = HostProfile::from_settings("Antigravity CLI", None, None);
         assert_eq!(agy.kind, HostKind::Antigravity);
         assert_eq!(agy.inline_max_bytes, ANTIGRAVITY_INLINE_MAX_BYTES);
         assert_eq!(
-            HostProfile::from_settings("notcodex", None, None).kind,
+            HostProfile::from_settings("notagy", None, None).kind,
             HostKind::Generic
         );
-        let forced = HostProfile::from_settings("Codex", Some("generic"), Some(200_000));
+        let forced = HostProfile::from_settings("Antigravity", Some("generic"), Some(200_000));
         assert_eq!(forced.kind, HostKind::Generic);
         assert_eq!(forced.inline_max_bytes, MAX_INLINE_MAX_BYTES);
         assert_eq!(
-            HostProfile::from_settings("agy", Some("Codex"), Some(4096)).inline_max_bytes,
+            HostProfile::from_settings("agy", Some("generic"), Some(4096)).inline_max_bytes,
             4096
         );
     }
@@ -255,15 +206,5 @@ mod tests {
             compute_default_max_chars(400, DEFAULT_SEARCH_MIN_MAX_CHARS),
             (400, 400)
         );
-    }
-
-    #[test]
-    fn empty_or_whitespace_output_profile_counts_as_unset() {
-        use std::ffi::OsStr;
-        assert!(output_profile_is_unset_value(None));
-        assert!(output_profile_is_unset_value(Some(OsStr::new(""))));
-        assert!(output_profile_is_unset_value(Some(OsStr::new("  \t "))));
-        assert!(!output_profile_is_unset_value(Some(OsStr::new("adaptive"))));
-        assert!(!output_profile_is_unset_value(Some(OsStr::new("invalid"))));
     }
 }

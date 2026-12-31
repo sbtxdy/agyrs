@@ -32,13 +32,6 @@ pub fn apply_analyze_guidance(tool: &mut Value, host: HostKind) {
         return;
     };
     if search {
-        if host == HostKind::Codex {
-            description.insert_str(
-                0,
-                "Unknown names? Start with two topic globs (API and behavior separately). For calls, scope each query by module path. Add context only once queries[].path names a file. ",
-            );
-            description.push_str(" For aliases use analyze(action=symbol_refs,symbol,def_file).");
-        }
         description.push_str(
             " If enabled, analyze task_context: symbol for impact, query first for fixes.",
         );

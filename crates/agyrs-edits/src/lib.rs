@@ -12,10 +12,9 @@ pub(crate) use journal::run_checkpoint_with_evidence;
 pub use journal::{
     CheckpointEvidence, ExternalBeforeSnapshot, JournalEvent, JournalSource, ReadJournal,
     capture_external_before_blob, check_read_only_path, close_checkpoint_session,
-    commit_external_after_snapshot, commit_external_batch, external_batch_transaction,
-    read_checkpoint_evidence, register_workspace_session, resolve_session_id, run_checkpoint,
-    run_checkpoint_with_evidence_and_mutation, run_checkpoint_with_services_and_mutation,
-    sweep_orphan_tx_dirs,
+    commit_external_after_snapshot, read_checkpoint_evidence, register_workspace_session,
+    resolve_session_id, run_checkpoint, run_checkpoint_with_evidence_and_mutation,
+    run_checkpoint_with_services_and_mutation, sweep_orphan_tx_dirs,
 };
 mod lock_diagnostics;
 mod parse;

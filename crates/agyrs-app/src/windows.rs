@@ -34,6 +34,11 @@ pub fn run(args: Vec<String>) -> ! {
         }
         run_code_entry(args);
     }
+    if let Ok(profile) = std::env::var("AGYRS_HOST_PROFILE")
+        && let Err(err) = crate::options::reject_retired_host("AGYRS_HOST_PROFILE", &profile)
+    {
+        usage(err);
+    }
     if matches!(
         first,
         Some(

@@ -577,7 +577,7 @@ mod tests {
 
     #[test]
     fn estimates_page_bytes_for_legacy_and_host_screen_budgets() {
-        use agyrs_core::limits::{ANTIGRAVITY_INLINE_MAX_BYTES, CODEX_INLINE_MAX_BYTES};
+        use agyrs_core::limits::{ANTIGRAVITY_INLINE_MAX_BYTES, DEFAULT_INLINE_MAX_BYTES};
 
         assert_eq!(body_budget_cap(COMPACT_SCREEN_BYTES), 3_072);
         assert_eq!(body_budget_cap(9_216), 8_192);
@@ -590,7 +590,12 @@ mod tests {
         let line = "2026-12-03 INFO build target=agyrs status=ok elapsed=18ms\n";
         multiline.push(line.repeat(400).as_bytes());
         multiline.finish();
-        for budget in [9_216, ANTIGRAVITY_INLINE_MAX_BYTES, CODEX_INLINE_MAX_BYTES] {
+        for budget in [
+            9_216,
+            DEFAULT_INLINE_MAX_BYTES,
+            ANTIGRAVITY_INLINE_MAX_BYTES,
+            16 * 1024,
+        ] {
             let available = budget - 1_024;
             assert_eq!(
                 screen_page_bytes_for_budget(&[&plain], true, 512, budget),

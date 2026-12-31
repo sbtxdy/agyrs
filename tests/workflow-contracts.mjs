@@ -316,7 +316,7 @@ test('history ranking checks source comments and the expected function at that r
   assert.equal(findDeclarationLine(['// fn run()', 'pub(super) async fn run<T>(x: T) {}'], 'run'), 2)
   assert.equal(findDeclarationLine(['fn check_v2() {}', 'pub(in crate::a) const unsafe fn check() {}'], 'check'), 2)
   assert.equal(findDeclarationLine(['extern "C" fn bridge() {}'], 'bridge'), 1)
-  assert.equal(findDeclarationLine(['function Read-CodexCandidate {'], 'Read-CodexCandidate'), 1)
+  assert.equal(findDeclarationLine(['function Read-PluginCandidate {'], 'Read-PluginCandidate'), 1)
   assert.equal(findDeclarationLine(['def compute(x):'], 'compute'), 1)
   assert.equal(findDeclarationLine(['func Serve() {}'], 'Serve'), 1)
   assert.equal(findDeclarationLine(['let _ = run(1);', 'fn run_other() {}'], 'run'), 0)
@@ -349,7 +349,7 @@ test('history ranking reads bilingual and literal queries from real task_context
   writeFileSync(join(cwd, 'offset.rs'), 'fn prev(i: usize) { let _ = i.checked_sub(1); }')
   async function locate(query, max_chars) {
     const result = await client.callTool({ name: 'analyze', arguments: { action: 'task_context', query, max_chars } })
-    const text = result.structuredContent?.text ?? result.content.map(item => item.text).join('\n')
+    const text = result.content.map(item => item.text).join('\n')
     assert.ok(!result.isError, text)
     return scoreRanking(text, result.structuredContent, targets)
   }

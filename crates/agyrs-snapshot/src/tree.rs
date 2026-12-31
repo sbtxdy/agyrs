@@ -285,7 +285,7 @@ pub(crate) fn scan_workspace_entries(workspace_dir: &Path, deadline: Instant) ->
         if is_file {
             if matches!(
                 name.to_ascii_lowercase().as_str(),
-                "agents.md" | "agents.override.md" | "gemini.md"
+                "agents.md" | "gemini.md"
             ) && let Ok(meta) = entry.metadata()
             {
                 top_rule_file_sizes.insert(name.clone(), meta.len());

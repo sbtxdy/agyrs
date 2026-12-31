@@ -313,7 +313,7 @@ function summarize(runs) {
 }
 
 assert.ok(existsSync(executable), `Build the worktree binary or set AGYRS_UNIFIED_BIN: ${executable}`)
-assert.ok(['generic', 'codex', 'antigravity'].includes(host))
+assert.ok(['generic', 'antigravity'].includes(host))
 const probe = diagnostics ? buildProbe(root) : null
 const results = []
 for (const [group, fixtures] of Object.entries({ development: cases, holdout, external, powershellHistory, current, repairQueries })) {

@@ -4,7 +4,6 @@ Usage:
 agyrs [MCP_OPTIONS]                                      Start unified MCP stdio server
 agyrs mcp [MCP_OPTIONS]                                  Start unified MCP stdio server explicitly
 agyrs session-start                                      SessionStart hook (JSON stdin)
-agyrs hook-codex [EVENT]                                 Codex lifecycle hook (JSON stdin)
 agyrs hook-pre-tool                                      PreToolUse read-only guard & snapshot hook (JSON stdin)
 agyrs hook-post-tool                                     PostToolUse cache-invalidation, checkpoint & notice hook (JSON stdin)
 agyrs hook-pre-invocation                                PreInvocation notice & git-drift hook (JSON stdin)

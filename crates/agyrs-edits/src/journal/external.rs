@@ -5,7 +5,7 @@ use super::{Change, Image, JournalSource, Record, Session, now_ms, restore};
 use crate::commit::fs_ops::{
     anchor_workspace_boundary, canonicalize_link_path, canonicalize_target_path,
     collect_read_only_dir_boundaries, find_matching_read_only_dir, is_git_internal_path,
-    normalize_path_key, resolve_actual_disk_path,
+    resolve_actual_disk_path,
 };
 use agyrs_core::paths::{resolve_checked_path, to_posix_path};
 use serde::{Deserialize, Serialize};
@@ -24,19 +24,6 @@ pub struct ExternalBeforeSnapshot {
 fn external_entry_path(resolved: &Path) -> PathBuf {
     let path = canonicalize_link_path(resolved);
     resolve_actual_disk_path(&path).unwrap_or(path)
-}
-
-impl ExternalBeforeSnapshot {
-    /// Group absolute hook paths by the directory entry captured by the journal.
-    /// Resolve ancestor junctions and short names, but keep leaf symlinks distinct.
-    pub fn path_key(path: &Path) -> String {
-        normalize_path_key(&external_entry_path(path))
-    }
-
-    /// Compare the current target with the captured path, without resolving the latter again.
-    pub fn matches_path(&self, path: &Path) -> bool {
-        normalize_path_key(&self.path) == Self::path_key(path)
-    }
 }
 
 /// Rejects `.git` internal paths and configured `--read-only-dir` / `AGYRS_READ_ONLY_DIRS` targets.
@@ -196,95 +183,6 @@ pub(super) fn commit_external_with_session(
         ..Default::default()
     };
     store_external(session, record, after_blob.into_iter().collect())
-}
-
-fn find_batch(session: &Session, root: &Path, batch: &str) -> Option<u64> {
-    session
-        .records
-        .iter()
-        .rev()
-        .find(|record| record.root == root && record.hook_batch.as_deref() == Some(batch))
-        .map(|record| record.id)
-}
-
-/// Find the durable result of a previously delivered host call, including after a restart.
-pub fn external_batch_transaction(
-    workspace_root: &Path,
-    session_id: Option<&str>,
-    batch: &str,
-) -> Result<Option<u64>, String> {
-    let (_, root) = anchor_workspace_boundary(workspace_root);
-    with_session_for_scope(&root, session_id, |session| {
-        Ok(find_batch(session, &root, batch))
-    })
-}
-
-/// A patch has one before/after pair per entry. Rename edges are additional metadata:
-/// even an overwritten move destination retains its own original bytes for rollback.
-pub fn commit_external_batch(
-    workspace_root: &Path,
-    session_id: Option<&str>,
-    batch: Option<&str>,
-    before: &[ExternalBeforeSnapshot],
-    renames: &[(PathBuf, PathBuf)],
-) -> Result<u64, String> {
-    let (norm_ws, root) = anchor_workspace_boundary(workspace_root);
-    let mut record = Record {
-        root: root.clone(),
-        hook_batch: batch.filter(|id| !id.trim().is_empty()).map(str::to_owned),
-        ..Default::default()
-    };
-    if before.is_empty() {
-        return Err("Missing pre-edit snapshots".into());
-    }
-    let mut paths = HashMap::new();
-    let mut blobs = HashMap::new();
-    let mut bytes = 0usize;
-    let limit = super::storage::configured_checkpoint_max_bytes();
-    for entry in before {
-        let (change, blob) = read_external_change(&norm_ws, &entry.path, entry)?;
-        let key = normalize_path_key(&change.after_path);
-        if normalize_path_key(&entry.path) != key
-            || paths.insert(key, record.changes.len()).is_some()
-        {
-            return Err(format!(
-                "Duplicate or retargeted patch path: {}",
-                entry.path.display()
-            ));
-        }
-        if let Some((hash, data)) = blob
-            && !blobs.contains_key(&hash)
-        {
-            bytes = bytes.saturating_add(data.len());
-            if bytes > limit {
-                return Err("Patch exceeds checkpoint session byte limit".into());
-            }
-            blobs.insert(hash, data);
-        }
-        record.changes.push(change);
-    }
-    // The patch spelling can differ from the actual entry's case or use a junction.
-    let index = |path: &Path| {
-        let key = ExternalBeforeSnapshot::path_key(path);
-        paths
-            .get(&key)
-            .copied()
-            .ok_or_else(|| format!("Missing move snapshot for {}", path.display()))
-    };
-    for (source, destination) in renames {
-        let from = &record.changes[index(source)?].before_path;
-        let to = &record.changes[index(destination)?].after_path;
-        record.renames.push((from.clone(), to.clone()));
-    }
-    with_session_for_scope(&root, session_id, |session| {
-        // The cross-process transaction lock covers both the check and append.
-        if let Some(key) = record.hook_batch.as_deref()
-            && let Some(id) = find_batch(session, &root, key)
-        {
-            return Ok(id);
-        }
-        store_external(session, record, blobs)
-    })
 }
 
 fn store_external(

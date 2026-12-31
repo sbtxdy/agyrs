@@ -1,4 +1,4 @@
-//! Codex-style `@@ <anchor>` block/section scope resolution for count-free patches.
+//! `@@ <anchor>` block/section scope resolution for count-free patches.
 
 use crate::plan::anchor_literal::{LiteralFlavor, LiteralScan};
 use crate::plan::anchored::is_anchor_prefix_match;

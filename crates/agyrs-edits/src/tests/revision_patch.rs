@@ -1629,8 +1629,8 @@ async fn symbol_scope_outside_match_diagnostics_omit_start_end_line_advice() {
 }
 
 #[tokio::test]
-async fn codex_style_count_free_patch_and_nested_context_anchors() {
-    let dir = TestDir::new("codex-patch-anchors");
+async fn count_free_patch_and_nested_context_anchors() {
+    let dir = TestDir::new("patch-anchors");
     let path = dir.path().join("lib.rs");
     let source = concat!(
         "struct A;\n",
@@ -1773,8 +1773,8 @@ async fn codex_style_count_free_patch_and_nested_context_anchors() {
 }
 
 #[tokio::test]
-async fn codex_patch_anchors_support_ini_markdown_and_allman_blocks() {
-    let dir = TestDir::new("codex-patch-block-kinds");
+async fn patch_anchors_support_ini_markdown_and_allman_blocks() {
+    let dir = TestDir::new("patch-block-kinds");
 
     // INI sections
     let ini = dir.path().join("cfg.ini");
@@ -1893,8 +1893,8 @@ async fn codex_patch_anchors_support_ini_markdown_and_allman_blocks() {
     );
 }
 #[tokio::test]
-async fn codex_patch_anchor_multiline_signatures_and_literals_remain_bounded() {
-    let dir = TestDir::new("codex-anchor-where-allman-literals");
+async fn patch_anchor_multiline_signatures_and_literals_remain_bounded() {
+    let dir = TestDir::new("anchor-where-allman-literals");
     let cases = [
         ("where.rs", "fn alpha<T>()", "where\n    T: Copy,\n{"),
         (
@@ -2476,8 +2476,8 @@ async fn overwrite_emits_non_blocking_truncation_warning_without_false_positives
 }
 
 #[tokio::test]
-async fn codex_patch_anchors_bound_single_line_blocks_decls_col0_trivia_and_md_fences() {
-    let dir = TestDir::new("codex-anchor-bounds-and-fences");
+async fn patch_anchors_bound_single_line_blocks_decls_col0_trivia_and_md_fences() {
+    let dir = TestDir::new("anchor-bounds-and-fences");
 
     // 1. Single-line closed block `impl A {}` stays bounded to its own row and never leaks into `impl B`.
     let single_block = dir.path().join("single_block.rs");
@@ -2860,8 +2860,8 @@ async fn count_free_patch_allows_sql_lua_comment_deletions_followed_by_plus_addi
 }
 
 #[tokio::test]
-async fn codex_patch_anchors_handle_multiline_headers_allman_returns_and_empty_if_else() {
-    let dir = TestDir::new("codex-anchor-multiline-headers");
+async fn patch_anchors_handle_multiline_headers_allman_returns_and_empty_if_else() {
+    let dir = TestDir::new("anchor-multiline-headers");
 
     // 1. Multiline C `for` header ending with `;` must not collapse to line 1.
     let c_file = dir.path().join("loop.c");

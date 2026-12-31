@@ -57,8 +57,6 @@ pub struct ToolSpec {
     pub read_only: bool,
     /// Whether the unified host eagerly advertises this tool by default.
     pub default_eager: bool,
-    /// Whether Codex eagerly advertises this tool when no explicit eager filter is supplied.
-    pub codex_eager: bool,
     pub build_definition: fn(usize) -> Value,
     pub extract_absolute_targets: fn(&Map<String, Value>) -> Option<Vec<PathBuf>>,
 }
@@ -319,7 +317,6 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         cli_subcommand: "search",
         read_only: true,
         default_eager: true,
-        codex_eager: true,
         build_definition: build_batch_search_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("batch_search", a),
     },
@@ -328,7 +325,6 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         cli_subcommand: "apply",
         read_only: false,
         default_eager: true,
-        codex_eager: true,
         build_definition: build_apply_edits_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("apply_edits", a),
     },
@@ -336,8 +332,7 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         name: "quick_outline",
         cli_subcommand: "outline",
         read_only: true,
-        default_eager: true,
-        codex_eager: false,
+        default_eager: false,
         build_definition: build_quick_outline_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("quick_outline", a),
     },
@@ -346,7 +341,6 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         cli_subcommand: "read",
         read_only: true,
         default_eager: true,
-        codex_eager: true,
         build_definition: build_read_slices_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("read_slices", a),
     },
@@ -355,7 +349,6 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         cli_subcommand: "checkpoint",
         read_only: false,
         default_eager: false,
-        codex_eager: false,
         build_definition: build_checkpoint_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("checkpoint", a),
     },
@@ -364,7 +357,6 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         cli_subcommand: "analyze",
         read_only: true,
         default_eager: false,
-        codex_eager: false,
         build_definition: build_analyze_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("analyze", a),
     },
@@ -373,7 +365,6 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         cli_subcommand: "rename-symbol",
         read_only: false,
         default_eager: false,
-        codex_eager: false,
         build_definition: crate::lsp_rename::build_rename_symbol_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("rename_symbol", a),
     },
@@ -382,7 +373,6 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         cli_subcommand: "inspect",
         read_only: true,
         default_eager: false,
-        codex_eager: false,
         build_definition: crate::inspect::build_inspect_definition,
         extract_absolute_targets: |args| extract_abs_targets_for_tool("inspect", args),
     },
@@ -391,7 +381,6 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         cli_subcommand: "code-actions",
         read_only: false,
         default_eager: false,
-        codex_eager: false,
         build_definition: crate::code_actions::build_code_actions_definition,
         extract_absolute_targets: |args| extract_abs_targets_for_tool("code_actions", args),
     },
@@ -400,7 +389,6 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         cli_subcommand: "trace",
         read_only: true,
         default_eager: false,
-        codex_eager: false,
         build_definition: crate::trace::build_trace_definition,
         extract_absolute_targets: |args| extract_abs_targets_for_tool("trace", args),
     },
@@ -409,7 +397,6 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         cli_subcommand: "verify-delta",
         read_only: true,
         default_eager: false,
-        codex_eager: false,
         build_definition: crate::verify_delta::build_definition,
         extract_absolute_targets: |_| None,
     },
@@ -418,7 +405,6 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         cli_subcommand: "changes",
         read_only: true,
         default_eager: false,
-        codex_eager: false,
         build_definition: crate::changes::build_definition,
         extract_absolute_targets: |_| None,
     },
@@ -781,9 +767,8 @@ impl RegisteredTool {
         host: HostProfile,
         has_analyze: bool,
     ) -> Value {
-        let before = registered.for_tool(&self.name).inline_max_bytes;
-        let effective = host.for_tool(&self.name);
-        let after = effective.inline_max_bytes;
+        let before = registered.inline_max_bytes;
+        let after = host.inline_max_bytes;
         if let Some(spec) = TOOL_SPECS.iter().find(|spec| spec.name == self.name) {
             let properties = &self.definition["inputSchema"]["properties"];
             let build = |limit| {
@@ -800,17 +785,17 @@ impl RegisteredTool {
                     self.definition.clone()
                 };
                 if has_analyze {
-                    apply_analyze_guidance(&mut definition, effective.kind);
+                    apply_analyze_guidance(&mut definition, host.kind);
                 }
-                if effective.kind != HostKind::Generic {
-                    crate::schema::apply_tool_metadata(&mut definition, false, effective);
+                if host.kind == HostKind::Antigravity {
+                    crate::schema::apply_tool_metadata(&mut definition, false, host);
                 }
                 return definition;
             }
         }
         let mut definition = self.definition.clone();
-        if effective.kind == HostKind::Antigravity {
-            crate::schema::apply_tool_metadata(&mut definition, false, effective);
+        if host.kind == HostKind::Antigravity {
+            crate::schema::apply_tool_metadata(&mut definition, false, host);
         }
         definition
     }
@@ -844,7 +829,7 @@ pub fn register_tools_with_services(
             build_registered_tool(
                 spec.name,
                 spec.build_definition_with_capabilities(
-                    host.for_tool(spec.name).inline_max_bytes,
+                    host.inline_max_bytes,
                     command_execution_allowed,
                     env.edits.can_handoff(),
                 ),
@@ -1396,28 +1381,23 @@ mod tests {
     }
 
     #[test]
-    fn definition_for_sets_codex_max_result_metadata_and_strips_antigravity_hints() {
+    fn definition_for_strips_antigravity_hints_and_applies_the_host_budget() {
         let tools = register_tools_with_mode(None, false, None);
         let read_slices = tools
             .iter()
             .find(|tool| tool.name == "read_slices")
-            .expect("read_slices tool");
+            .unwrap();
         let registered = HostProfile::resolve("");
-        let codex = HostProfile {
-            kind: HostKind::Codex,
-            inline_max_bytes: 16_384,
-        };
         let agy = HostProfile {
             kind: HostKind::Antigravity,
             inline_max_bytes: agyrs_core::limits::ANTIGRAVITY_INLINE_MAX_BYTES,
         };
 
-        let codex_def = read_slices.definition_for(registered, codex, true);
-        assert_eq!(
-            codex_def["_meta"]["anthropic/maxResultSizeChars"],
-            json!(codex.for_tool("read_slices").inline_max_bytes)
-        );
         let agy_def = read_slices.definition_for(registered, agy, true);
         assert!(agy_def.get("_meta").is_none(), "{agy_def}");
+        assert_eq!(
+            agy_def["inputSchema"]["properties"]["max_chars"]["maximum"],
+            agy.inline_max_bytes
+        );
     }
 }

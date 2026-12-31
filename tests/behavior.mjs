@@ -15,7 +15,7 @@ const candidates = {
   stale: ['unified/edits', 'verify_delta exposes incomplete test evidence consistently across CLI and MCP'],
   zero: ['unified/edits', 'inline verification and verify_delta count actual Node TAP cases across files'],
   range: ['unified/behavior', 'dedup requires the full requested range at the current revision'],
-  cursor: ['unified/profiles', 'Codex dense pages preserve every line across the wire limit'],
+  cursor: ['unified/profiles', 'MCP dense pages preserve every line across the wire limit'],
   bytes: ['unified/execution', 'foreground handoff pages both Chinese output streams through the final error'],
   ranking: ['workflow-contracts', 'history ranking reads bilingual and literal queries from real task_context reports'],
   impact: ['unified/behavior', 'pinned impact separates aliased production and test callers from namesakes'],

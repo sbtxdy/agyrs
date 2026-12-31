@@ -22,9 +22,9 @@ use crate::shared::limits::{
     ROOTS_CACHE_TTL_MS, ROOTS_LIST_CHANGED_CACHE_TTL_MS, ROOTS_TIMEOUT_MS,
 };
 use crate::shared::present::ShellWireBudget;
-use crate::shared::settings::{configured_structured_content, use_compact};
+use crate::shared::settings::{is_structured_content_enabled, use_compact};
 use crate::shared::tools::{ReachableExits, ToolFilter};
-use agyrs_core::limits::{HostKind, HostProfile};
+use agyrs_core::limits::HostProfile;
 use agyrs_core::mcp_proto::{CallTurn, McpHandler, PeerHandle, RequestContext};
 use serde_json::{Value, json};
 use std::future::Future;
@@ -157,9 +157,11 @@ impl McpSession {
 
     fn wire_budget(&self) -> ShellWireBudget {
         let host = self.host_profile();
-        let include_structured =
-            configured_structured_content().unwrap_or(host.kind != HostKind::Codex);
-        ShellWireBudget::new(host.inline_max_bytes, include_structured, use_compact(None))
+        ShellWireBudget::new(
+            host.inline_max_bytes,
+            is_structured_content_enabled(),
+            use_compact(None),
+        )
     }
 
     fn read_wire_budget(&self, req: &ReadJobRequest) -> ShellWireBudget {

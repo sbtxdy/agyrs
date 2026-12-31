@@ -801,7 +801,7 @@ async fn admit_execution_with_policy_enforces_python_and_antigravity_gate() {
         &ws,
         &AuditTarget::Disabled,
         &[],
-        HostKind::Codex,
+        HostKind::Antigravity,
         CancellationToken::new(),
         CancellationToken::new(),
     )
@@ -809,7 +809,7 @@ async fn admit_execution_with_policy_enforces_python_and_antigravity_gate() {
     match out_py {
         AdmissionOutcome::Rejected(val) => {
             assert_eq!(val["error_code"], "HOST_APPROVAL_REQUIRED", "{val}");
-            assert!(val["hint"].as_str().unwrap().contains("exec_command"));
+            assert!(val["hint"].as_str().unwrap().contains("run_command"));
         }
         AdmissionOutcome::Admitted(_) => {
             panic!("expected HOST_APPROVAL_REQUIRED for Runtime::Python")

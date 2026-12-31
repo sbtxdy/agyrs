@@ -94,7 +94,6 @@ fn render_template(
         let directive = line.trim();
         if directive.starts_with("<!-- agyrs:") {
             block = match (block, directive) {
-                (None, "<!-- agyrs:host=codex -->") => Some(HostKind::Codex),
                 (None, "<!-- agyrs:host=antigravity -->") => Some(HostKind::Antigravity),
                 (None, "<!-- agyrs:host=generic -->") => Some(HostKind::Generic),
                 (Some(_), "<!-- agyrs:end -->") => None,

@@ -37,7 +37,7 @@ pub use evidence::{
 };
 pub use external::{
     ExternalBeforeSnapshot, capture_external_before_blob, check_read_only_path,
-    commit_external_after_snapshot, commit_external_batch, external_batch_transaction,
+    commit_external_after_snapshot,
 };
 pub(crate) use recorded::{Recorded, verify_inline_rollback};
 #[cfg(test)]

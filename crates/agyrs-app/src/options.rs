@@ -1,5 +1,5 @@
 //! Global host switches shared by serve and schema.
-use crate::registry::{CODEX_DEFAULT_TOOLS, CODEX_TOOL_PREFIX, Profile};
+use crate::registry::Profile;
 use agyrs_core::env_flags::{
     APP_BOOL_ENV_VARS, SHELL_BOOL_ENV_VARS, read_optional_env_bool, validate_bool_env_vars,
 };
@@ -121,6 +121,15 @@ fn is_help_invocation(args: &[String]) -> bool {
     }
 }
 
+pub(crate) fn reject_retired_host(flag: &str, value: &str) -> Result<(), String> {
+    if value.trim().eq_ignore_ascii_case("codex") {
+        return Err(format!(
+            "Codex support ({flag}) is retired. Uninstall the old plugin or remove {flag} to use generic MCP."
+        ));
+    }
+    Ok(())
+}
+
 impl Options {
     pub fn parse(args: Vec<String>) -> Result<Self, String> {
         let ipc = if is_help_invocation(&args) {
@@ -174,14 +183,17 @@ impl Options {
                         return Err("Specify --host only once.".into());
                     }
                     let raw = take()?;
+                    reject_retired_host(flag, &raw)?;
                     options.schema_host =
                         Some(HostKind::parse_override(&raw).ok_or_else(|| {
-                            format!(
-                                "Unknown --host '{raw}'. Expected codex, antigravity or generic."
-                            )
+                            format!("Unknown --host '{raw}'. Expected antigravity or generic.")
                         })?);
                 }
-                "--profile" => options.profile = Profile::parse(&take()?)?,
+                "--profile" => {
+                    let raw = take()?;
+                    reject_retired_host(flag, &raw)?;
+                    options.profile = Profile::parse(&raw)?;
+                }
                 "--tools" => options.tools = Some(take()?),
                 "--eager-tools" => options.eager = Some(take()?),
                 "--read-only" if inline.is_none() => options.read_only = true,
@@ -211,21 +223,6 @@ impl Options {
                     return Err(format!("Unknown MCP option '{arg}'. Run agyrs mcp --help."));
                 }
                 _ => options.args.push(arg),
-            }
-        }
-        if options.command.as_deref() == Some("schema") {
-            if options.schema_host.is_none()
-                && options
-                    .args
-                    .iter()
-                    .any(|arg| arg.starts_with(CODEX_TOOL_PREFIX))
-            {
-                options.schema_host = Some(HostKind::Codex);
-            }
-            // Only schema previews use the Codex plugin defaults. The normal registry
-            // selection still applies --profile, --read-only and explicit filters.
-            if options.schema_host == Some(HostKind::Codex) && options.tools.is_none() {
-                options.tools = Some(CODEX_DEFAULT_TOOLS.join(","));
             }
         }
         Ok(options)
@@ -382,8 +379,8 @@ mod tests {
             &["schema", "--pretty", "--help"],
             &["schema", "--skills", "--help"],
             &["schema", "--manifest", "--help"],
-            &["schema", "--host", "codex", "job_wait", "--help"],
-            &["schema", "--host=codex", "--help"],
+            &["schema", "--host", "generic", "job_wait", "--help"],
+            &["schema", "--host=antigravity", "--help"],
             &["schema", "--read-only", "search", "--help"],
             &["audit", "clean", "--help"],
             &["search", "--help"],
@@ -403,7 +400,7 @@ mod tests {
             &["search", "--", "--help"],
             &["schema", "--", "--help"],
             &["schema", "--host", "--help"],
-            &["mcp", "--host=codex", "--help"],
+            &["mcp", "--host=antigravity", "--help"],
             &["--", "--help"],
             &["mcp", "--ipc"],
             &["search", "foo"],

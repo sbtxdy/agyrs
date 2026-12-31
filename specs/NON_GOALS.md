@@ -8,8 +8,8 @@
 
 - **验证归属**：`verify_delta` 和 `changes` 只读比对，`complete` 只说明比对证据完整。基线测试失败消失但本次仍有其他测试失败、Node 有取消用例、命令显式筛选部分测试（包括经 Bash、PowerShell 或 cmd 包装器执行的命令，例如 Node `--test-only`、`--test-name-pattern`、`--test-skip-pattern` 或 `--test-shard`；Go `-run` / `-test.run`、`-skip` / `-test.skip` 或含筛选参数的 `GOFLAGS`；Cargo 测试名、libtest `--skip` / `--ignored` / `--exclude-should-panic` 或 nextest `-E` / `--filter-expr` / `--partition` 或 `--run-ignored ignored-only`；Pester `-TestName`、`-FullNameFilter`、`-TagFilter` / `-Tag`、`-ExcludeTagFilter` / `-ExcludeTag`、`-Path` 或 `-ExcludePath` 的唯一参数缩写；以及 .NET `dotnet test --filter`），或 Cargo 失败用例与终结摘要数量不一致时，比较返回 `incomplete`，不把无法证明执行过的用例计为已解决。`verify --record` 可通过 IPC 确定会话，执行权限和命令仍留在调用端。嵌套子仓编辑归属最深的已声明工作区，子仓目录策略继续生效。
 
-- **进程与缓存**：一次性 CLI 仅短连显式启用 IPC 的常驻进程，不暗起后台守护或文件监听。`--no-ipc` 一次性命令退出前必回收自启 LSP 进程树。持久化缓存、增量索引（`AGYRS_INDEX_DISK_CACHE`）、会话撤回检查点、大结果落盘与 Hook 状态仍仅存于工作区外 `PLUGIN_DATA` 私有目录（`AGYRS_PLUGIN_DATA` / `PLUGIN_DATA` / `%LOCALAPPDATA%\agyrs\data`），绝不写工作区或生成 `.agyrs`。跨宿主 Workspace/LSP Broker 仍按默认 IPC、用户 SID、规范化工作区根和语言服务配置指纹隔离，仅复用索引与语言服务，不转发工具调用或 Shell 命令。
-- **双宿主协作**：工具转发按宿主与 `debug`/`release` 构建配置隔离，会话按宿主隔离。`InvalidatePaths` 可跨构建配置传递。仅两个默认 IPC 目录中已验证的相同工作区根可跨宿主接收路径失效通知。自定义目录与指定端点保持隔离。两端对同一文件的写入共用 `%LOCALAPPDATA%\agyrs-shared\locks` 下的用户锁。
+- **进程与缓存**：一次性 CLI 仅短连显式启用 IPC 的常驻进程，不暗起后台守护或文件监听。`--no-ipc` 一次性命令退出前必回收自启 LSP 进程树。持久化缓存、增量索引（`AGYRS_INDEX_DISK_CACHE`）、会话撤回检查点、大结果落盘与 Hook 状态仍仅存于工作区外 `PLUGIN_DATA` 私有目录（`AGYRS_PLUGIN_DATA` / `PLUGIN_DATA` / `%LOCALAPPDATA%\agyrs\data`），绝不写工作区或生成 `.agyrs`。同一宿主多会话的 Workspace/LSP Broker 按默认 IPC、用户 SID、规范化工作区根和语言服务配置指纹隔离，仅复用索引与语言服务，不转发工具调用或 Shell 命令。
+- **宿主与会话隔离**：仅维护 Antigravity 插件，保留通用 MCP 和 CLI。未识别的客户端使用 Generic，显式旧 Codex 配置和专属 Hook 报退役，旧插件和私有数据不自动迁移或清除。工具转发按 IPC 目录和 `debug`/`release` 构建配置隔离，会话独立。`InvalidatePaths` 可跨构建配置传递，同目录常驻实例之间只通知已验证的相同工作区根。自定义目录与指定端点保持隔离。多个进程对同一文件的写入共用 `%LOCALAPPDATA%\agyrs-shared\locks` 下的用户锁。
 - **`batch_search`**：Git 查询严格只读（`branch`/`tag` 仅放行精确只读白名单并强制 `core.editor=false`）；冷扫描读取文本与句柄 `FileFingerprint` 原子绑定防缓存投毒；Windows 暖索引对大小写不一致子路径先对齐索引拼写，与新会话返回相同磁盘路径拼写。
 - **`quick_outline` & `read_slices`**：纯语法提取，零 LSP/类型推导/宏展开；不叠加 `imports` 参数（归 `analyze` / `dep-graph`）；不做整文件倾倒（仅大输出溢出时落盘只读文件并返回区间读提示）；不把 `method` 并入 `fn|func|function|def` 同义词。超深数千层嵌套 Rust `use` 等极端病态 AST 不改写手写状态机。
 - **`apply_edits`**：会话撤回检查点按 `workspace + session` 隔离（仅测试用临时目录）；不支持 `sequential` 链式 hunk 或纯行号盲替换；`expected_rev` 过期时自动套用要求旧上下文唯一；新建保留显式 UTF-8 BOM，覆写沿用磁盘编码；`format: true` 受执行权限门控并在持文件锁前以原编码/BOM/行尾规范管道格式化。独占落盘硬链接回退失败不删既有目标；检查点只保存文件内容，无法恢复原硬链接身份的删除操作会在 unlink 前拒绝；部分回滚失败及非 `--no-ipc` CLI 本地写盘须通知常驻 IPC 失效缓存；检查点不在持全局会话锁期间等待文件锁；`verify` 失败且 `rollback_on_verify_fail == false` 仍返回 `is_error == false`。并发外进程独占锁下 `verify` 内联回滚的细粒度锁归因属系统边界。
@@ -21,7 +21,7 @@
 
 ## 2. Windows 终端与诊断引擎（`agyrs-shell` / `agyrs-win32`）
 
-- **执行与环境**：每次执行均为干净冷启，不维护预热 shell 池；不自动改写用户命令文本；高危命令（`git push`/`reset --hard`/强删/写只读目录等）由内置门禁拦截并返回 `HOST_APPROVAL_REQUIRED` 引导改走宿主原生审批（Codex `exec_command`、Antigravity `run_command`、未知宿主仅提示审批流程），宿主识别不改变权限；Shell 输出不做凭据替换，外发前由宿主负责脱敏；审计记录、命令预览和诊断仍脱敏，`AGYRS_SHELL_SCRUB_ENV=1` 独立控制子进程环境清洗；UNC/网络路径永不写入本地缓存，本地 `PATH` 命中缓存须校验沿途目录 `mtime`，不得绕过搜索路径中优先级更高的同名脚本；追加注册表 `Path` 严禁重排宿主 `PATH`，不覆盖非空 `LANG`/`LC_ALL`。纯库级 `exec::launch` 手动传入空 `env` 且无 `extra_env` 不作额外兜底。
+- **执行与环境**：每次执行均为干净冷启，不维护预热 shell 池；不自动改写用户命令文本；高危命令（`git push`/`reset --hard`/强删/写只读目录等）由内置门禁拦截并返回 `HOST_APPROVAL_REQUIRED` 引导改走宿主原生审批（Antigravity `run_command`、未知宿主仅提示审批流程），宿主识别不改变权限；Shell 输出不做凭据替换，外发前由宿主负责脱敏；审计记录、命令预览和诊断仍脱敏，`AGYRS_SHELL_SCRUB_ENV=1` 独立控制子进程环境清洗；UNC/网络路径永不写入本地缓存，本地 `PATH` 命中缓存须校验沿途目录 `mtime`，不得绕过搜索路径中优先级更高的同名脚本；追加注册表 `Path` 严禁重排宿主 `PATH`，不覆盖非空 `LANG`/`LC_ALL`。纯库级 `exec::launch` 手动传入空 `env` 且无 `extra_env` 不作额外兜底。
 - **Wave 4 Shell 诊断与原生执行边界**：`exec` 仅在非零退出且错误文本命中已知文件占用特征时，可在 300 ms 预算内只读调用 Restart Manager 并以内联 `locked_by` 提示结果；不新增诊断 MCP 工具、不终止占用进程，超时或查询失败不得延迟或覆盖原始命令错误。显式 `program + args` 保留受策略约束的原生执行，`command` 始终交给真实 Shell，保持退出码、短路、管道和编码语义。暂停在进程内模拟 Bash 或扩展 GNU 工具语义。
 - **控制台与作业输入**：MCP 的标准句柄、可见窗口和任务间停止信号须相互隔离。后台作业只接受 `job_start` 提供的一次性 `stdin`，不保留交互式输入通道。调用已退役的 `job_write` 会收到迁移提示。`job_start` 的严格 Schema 将 `interactive` 作为未知字段拒收。`exec` 也只接受启动时提供的输入。禁止把输入正文写入审计。
 - **输出与批处理数据**：预览和摘要只影响展示，自动摘要须区分零测试、跳过和失败。省略提示须说明覆盖范围和续读办法。`log_read` 凭 `log_id` 按字节偏移读取已保留的日志，返回解码文本。每个输出流默认最多转存 64 MiB。转存超限或采集中断时，读完保留部分仍可能得到 `complete:false` 且没有后续游标。`exec_batch` 只运行相互独立的命令，保留并发上限、`fail_fast`、每项结果和日志分页，不传递 `$OUT_*` / `$FILE_*`，不推断 DAG，也不支持 `resume_id`。
@@ -56,7 +56,7 @@
 | `AGYRS_NATIVE_WATCH` 限多工作区（阶段3退役） | 历史对照显示单次延迟差小，专用 IOCP 目录监听增加了恢复和句柄维护面。 | v6 阶段3删除开关和 Win32 目录监听实现，统一 `notify` 与重扫恢复。 |
 | `AGYRS_INDEX_USN` 移除 | 固定 V3，11 轮重开查询，仓库 89.12 → 89.83 ms，4,000 个小文件 119.36 → 121.41 ms。实测有效游标，模拟卷号、日志 ID、过期与未来序号异常均回退。 | 提示无法替代真实文件校验。移除日志 FFI、私有游标读写及开关。原游标留在原处，V3 格式不变。 |
 | `AGYRS_INDEX_SHARED` 限双宿主（阶段3退役） | 历史对照显示首端发布开销和小文件空间成本偏高。 | v6 阶段3删除 V3 共享快照和开关，统一私有 V2 索引、指纹复核和失效通知。 |
-| `AGYRS_WORKSPACE_BROKER` 限双宿主 | 5 轮 65 个 C++ 文件，真实 clangd。进程组私有提交 391 → 208 MiB，对端首次语义引用 244 → 3.32 ms。首端静态查询 16 → 53 ms，暖语义查询 2.38 → 3.43 ms。 | 两端使用相同真实根路径、默认 IPC 和相同语言服务配置。目录链接作 `cwd` 可能无法复用。验证服务 PID、配置隔离、写入失效和末端退出。关闭后各自懒启。 |
+| `AGYRS_WORKSPACE_BROKER` 限默认 IPC | 5 轮 65 个 C++ 文件，真实 clangd。进程组私有提交 391 → 208 MiB，对端首次语义引用 244 → 3.32 ms。首端静态查询 16 → 53 ms，暖语义查询 2.38 → 3.43 ms。 | 多个实例使用相同真实根路径、默认 IPC 和相同语言服务配置。目录链接作 `cwd` 可能无法复用。验证服务 PID、配置隔离、写入失效和末端退出。关闭后各自懒启。 |
 
 **复核方法**。在旧基线复现已移除的分支，在当前树复查替代路径。先用 `cargo build --release --locked -p agyrs-app`，设置 `$env:AGYRS_UNIFIED_BIN = (Resolve-Path target/release/agyrs.exe).Path`。下列命令验证行为，耗时和资源按上表场景另计，不设时间门槛。
 

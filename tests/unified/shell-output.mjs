@@ -497,13 +497,13 @@ async function shellWithinLimit(client, name, args, limit) {
   return body
 }
 
-for (const [host, template, limit] of [
-  ['codex-mcp-client', 'codex/mcp.json', 16384],
-  ['Antigravity', 'plugin/mcp_config.template.json', 10200],
+const pluginConfig = new URL('../../plugin/mcp_config.template.json', import.meta.url)
+for (const [host, env, limit] of [
+  ['generic', { ...compact, AGYRS_MAX_INLINE_BYTES: '16384' }, 16384],
+  ['Antigravity', JSON.parse(readFileSync(pluginConfig, 'utf8')).mcpServers.agyrs.env, 10200],
 ]) {
   test('log_read first page and cursor preserve every error on ' + host, options, async t => {
-    const { env } = JSON.parse(readFileSync(new URL('../../' + template, import.meta.url), 'utf8')).mcpServers.agyrs
-    const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_MAX_INLINE_BYTES: null, ...env }, host)
+    const { client, dir } = await connect(t, [], tmpdir(), env, host)
     const error = '{"module":"company::ui::render","file":"src/components/button.rs","cause":"missing config.json","status":"failed"}'
     const raw = Array.from({ length: 200 }, (_, i) => 'ERROR ' + String(i + 1).padStart(3, '0') + ': ' + error + '\n').join('')
     writeFileSync(join(dir, 'errors.txt'), raw)

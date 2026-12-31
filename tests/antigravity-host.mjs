@@ -7,8 +7,6 @@ import { boundaryResults, controlResults, mixedContinuation } from '../scripts/a
 
 const workspace = resolve('workspace-源码')
 const definitionsDir = join(homedir(), '.gemini', 'antigravity-cli', 'mcp', 'agyrs_agyrs')
-const analyzeDefinition = join(definitionsDir, 'analyze.json')
-const checkpointDefinition = join(definitionsDir, 'checkpoint.json')
 const expected = {
   batch_search: { inputs: { queries: [{ type: 'text', pattern: '入口' }] }, output: 'file.rs\n  1: 入口' },
   quick_outline: { inputs: { paths: ['file.rs'] }, output: 'file.rs\n  L1: fn main' },
@@ -21,15 +19,20 @@ const event = (tool_name, parameters, output) => ({
     step_type: 'tool', state: 'DONE', tool_name, tool_info: { parameters, output },
   },
 })
-function successfulEvents() {
+function lazyEvents(name, request, dir = definitionsDir) {
+  return [
+    event('read_file', { Path: join(dir, name + '.json') }, 'lazy schema'),
+    event('call_mcp_tool', {
+      ServerName: 'agyrs_agyrs', ToolName: name, Arguments: { cwd: workspace, ...request.inputs },
+    }, request.output),
+  ]
+}
+function successfulEvents(dir = definitionsDir) {
   return [
     event('mcp_agyrs_agyrs_batch_search', args('batch_search'), expected.batch_search.output),
-    event('mcp_agyrs_agyrs_quick_outline', args('quick_outline'), expected.quick_outline.output),
+    ...lazyEvents('quick_outline', expected.quick_outline, dir),
     event('mcp_agyrs_agyrs_read_slices', args('read_slices'), expected.read_slices.output),
-    event('read_file', { Path: analyzeDefinition }, 'lazy schema'),
-    event('call_mcp_tool', {
-      ServerName: 'agyrs_agyrs', ToolName: 'analyze', Arguments: args('analyze'),
-    }, expected.analyze.output),
+    ...lazyEvents('analyze', expected.analyze, dir),
     { event: 'result', result: { status: 'SUCCESS', response: '已完成' } },
   ]
 }
@@ -103,7 +106,7 @@ test('selected workflows still validate revisions, continuation and dry run when
   assert.throws(() => verifyWorkflowOutputs({ read_slices }, cwd), /continuation/)
 })
 
-test('verifies the 5 eager and 10 lazy default tool outputs regardless of the final answer language', () => {
+test('verifies the 4 eager and 11 lazy default tool outputs regardless of the final answer language', () => {
   verifyHostEvents(successfulEvents(), workspace, expected)
   const remainingDefault = {
     apply_edits: { inputs: { dry_run: true, edits: [{ path: 'file.rs', target: 'x', replacement: 'y' }] }, output: '0 files modified' },
@@ -121,24 +124,8 @@ test('verifies the 5 eager and 10 lazy default tool outputs regardless of the fi
   const remainingEvents = [
     event('mcp_agyrs_agyrs_apply_edits', { cwd: workspace, ...remainingDefault.apply_edits.inputs }, remainingDefault.apply_edits.output),
     event('mcp_agyrs_agyrs_exec', { cwd: workspace, ...remainingDefault.exec.inputs }, remainingDefault.exec.output),
-    ...['inspect', 'trace', 'verify_delta', 'code_actions', 'rename_symbol', 'changes'].flatMap(name => [
-      event('read_file', { Path: join(definitionsDir, `${name}.json`) }, 'lazy schema'),
-      event('call_mcp_tool', {
-        ServerName: 'agyrs_agyrs', ToolName: name, Arguments: { cwd: workspace, ...remainingDefault[name].inputs },
-      }, remainingDefault[name].output),
-    ]),
-    event('read_file', { Path: checkpointDefinition }, 'lazy schema'),
-    event('call_mcp_tool', {
-      ServerName: 'agyrs_agyrs', ToolName: 'checkpoint', Arguments: { cwd: workspace, ...remainingDefault.checkpoint.inputs },
-    }, remainingDefault.checkpoint.output),
-    event('read_file', { Path: join(definitionsDir, 'exec_batch.json') }, 'lazy schema'),
-    event('call_mcp_tool', {
-      ServerName: 'agyrs_agyrs', ToolName: 'exec_batch', Arguments: { cwd: workspace, ...remainingDefault.exec_batch.inputs },
-    }, remainingDefault.exec_batch.output),
-    event('read_file', { Path: join(definitionsDir, 'log_read.json') }, 'lazy schema'),
-    event('call_mcp_tool', {
-      ServerName: 'agyrs_agyrs', ToolName: 'log_read', Arguments: { cwd: workspace, ...remainingDefault.log_read.inputs },
-    }, remainingDefault.log_read.output),
+    ...['inspect', 'trace', 'verify_delta', 'code_actions', 'rename_symbol', 'changes', 'checkpoint', 'exec_batch', 'log_read']
+      .flatMap(name => lazyEvents(name, remainingDefault[name])),
     { event: 'result', result: { status: 'SUCCESS', response: '已完成' } },
   ]
   verifyHostEvents(remainingEvents, workspace, remainingDefault)
@@ -168,8 +155,10 @@ test('even successful required calls cannot hide an extra write, foreign server,
 
 test('a paraphrase cannot mask a missing call, changed query, or partial reply', () => {
   const events = successfulEvents()
-  const withoutAnalyze = events.filter(e => e.step_update?.tool_name !== 'call_mcp_tool')
-  assert.throws(() => verifyHostEvents(withoutAnalyze, workspace, expected), /Missing completed/)
+  for (const name of ['quick_outline', 'analyze']) {
+    const missing = events.filter(e => e.step_update?.tool_info.parameters.ToolName !== name)
+    assert.throws(() => verifyHostEvents(missing, workspace, expected), { message: 'Missing completed host call: ' + name })
+  }
   const info = events[0].step_update.tool_info
   info.parameters = { ...info.parameters, queries: [] }
   assert.throws(() => verifyHostEvents(events, workspace, expected), /arguments/)
@@ -181,7 +170,7 @@ test('a paraphrase cannot mask a missing call, changed query, or partial reply',
 test('ignores only a trailing host spill footer when comparing outputs', () => {
   const footer = '\n[full output spilled (10548 B, 209 lines): C:\\data\\read_slices-0001.txt \u2014 read_slices by line range]'
   const events = successfulEvents()
-  const info = events[2].step_update.tool_info
+  const info = events.find(e => e.step_update?.tool_name === 'mcp_agyrs_agyrs_read_slices').step_update.tool_info
   info.output = expected.read_slices.output + footer
   verifyHostEvents(events, workspace, expected)
   info.output = expected.read_slices.output + footer + '\nextra'
@@ -192,7 +181,7 @@ test('ignores only a trailing host spill footer when comparing outputs', () => {
 
 test('budgeted host reads re-render with the exact spill footer cost, without accepting a partial body', () => {
   const events = successfulEvents()
-  const info = events[2].step_update.tool_info
+  const info = events.find(e => e.step_update?.tool_name === 'mcp_agyrs_agyrs_read_slices').step_update.tool_info
   const footer = '\n[full output spilled (10548 B, 209 lines): C:\\data\\🧪.txt — read_slices by line range]'
   info.parameters = { ...info.parameters, max_chars: 2400 }
   info.output = 'budgeted read' + footer
@@ -215,11 +204,11 @@ test('alternate plugin, executable and lazy schema paths remain independent and 
   assert.equal(options.pluginDir, resolve('安装 A'))
   assert.equal(options.agy, resolve('cli A/agy.exe'))
   assert.equal(options.definitionsDir, resolve('schema B/agyrs_agyrs'))
-  const events = successfulEvents()
-  assert.throws(() => verifyHostEvents(events, workspace, expected, options.definitionsDir), /Unexpected/)
-  events[3].step_update.tool_info.parameters.Path = join(options.definitionsDir, 'analyze.json')
+  assert.throws(() => verifyHostEvents(successfulEvents(), workspace, expected, options.definitionsDir), /Unexpected/)
+  const events = successfulEvents(options.definitionsDir)
   verifyHostEvents(events, workspace, expected, options.definitionsDir)
-  events[3].step_update.tool_info.parameters.Path = join(options.definitionsDir, 'exec.json')
+  const schema = events.find(e => e.step_update?.tool_name === 'read_file').step_update.tool_info
+  schema.parameters.Path = join(options.definitionsDir, 'exec.json')
   assert.throws(() => verifyHostEvents(events, workspace, expected, options.definitionsDir), /Unexpected/)
 })
 

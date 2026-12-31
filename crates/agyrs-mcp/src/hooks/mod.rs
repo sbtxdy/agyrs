@@ -1,7 +1,6 @@
 //! Antigravity lifecycle hooks (`PreToolUse`, `PostToolUse`, `PreInvocation`, and `SessionStart` IPC parsing).
 
 mod ast_notice;
-pub(crate) mod codex;
 mod git_drift;
 mod payload;
 mod policy;
@@ -209,9 +208,7 @@ fn cleanup_stale_pending_files(state_dir: &Path) {
         }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        let ttl = if name_str.ends_with(".json")
-            && (name_str.starts_with("pending-") || name_str.starts_with("patch-"))
-        {
+        let ttl = if name_str.ends_with(".json") && name_str.starts_with("pending-") {
             PENDING_TTL
         } else if name_str.starts_with("reads-") && name_str.ends_with(".json") {
             reads::TTL

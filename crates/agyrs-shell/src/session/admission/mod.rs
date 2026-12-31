@@ -517,7 +517,6 @@ pub(crate) async fn probe_real_python_dir_for_env(
 
 pub(super) fn approval_guidance(host: HostKind) -> &'static str {
     match host {
-        HostKind::Codex => "Request user approval through Codex's built-in exec_command.",
         HostKind::Antigravity => {
             "Request user approval through Antigravity's built-in run_command."
         }

@@ -552,51 +552,10 @@ pub fn tool_result_bounded(out: ToolOutput, max_wire_bytes: usize) -> Value {
 }
 
 pub fn tool_result_for_host(out: ToolOutput, host: HostProfile) -> Value {
-    render_tool_result(out, host, host.deduplicate_text())
-}
-
-fn render_tool_result(out: ToolOutput, host: HostProfile, deduplicate: bool) -> Value {
-    let mut out = clamp_tool_output_to_wire_bytes(out, host.inline_max_bytes);
-    let mut fallback = Some(out.text.as_str());
-    if host.kind == HostKind::Codex
-        && let Some(data @ Value::Object(_)) = &mut out.structured_content
-        && data.get("text").is_none()
-    {
-        // Read pages carry a replay cwd, unlike other tools' spill-file links.
-        // A partial static diff can also end without a cursor.
-        let partial_read = (data["cursor"]["tool"] == "read_slices"
-            && data["cursor"]["arguments"]["cwd"].is_string())
-            || (data["complete"] == false && *data == agyrs_core::continuation::end(false));
-        let limit = if partial_read {
-            host.read_soft_bytes("read_slices")
-                .unwrap_or(host.inline_max_bytes)
-        } else {
-            host.inline_max_bytes
-        };
-        data["text"] = Value::String(out.text.clone());
-        let available = limit.saturating_sub(agyrs_core::continuation::overhead(data));
-        let mirror_fits = !agyrs_core::spill::exceeds_wire_budget(&out.text, available);
-        // Failed inline checks still need readable text when edits have committed.
-        let verify_failed = matches!(
-            data.get("verify_status").and_then(Value::as_str),
-            Some("failed" | "timed_out")
-        );
-        if out.is_error || verify_failed {
-            if !mirror_fits && let Value::Object(fields) = data {
-                fields.remove("text");
-            }
-        } else if deduplicate || !mirror_fits {
-            const REFERENCE: &str = "See structuredContent.text";
-            fallback = (!agyrs_core::spill::exceeds_wire_budget(REFERENCE, available))
-                .then_some(REFERENCE);
-        }
-    }
-    let mut value = json!({"content": []});
+    let out = clamp_tool_output_to_wire_bytes(out, host.inline_max_bytes);
+    let mut value = json!({"content": [{ "type": "text", "text": out.text }]});
     if out.is_error {
         value["isError"] = Value::Bool(true);
-    }
-    if let Some(text) = fallback {
-        value["content"] = json!([{ "type": "text", "text": text }]);
     }
     if let Some(content) = out.structured_content {
         value["structuredContent"] = content;
@@ -1499,7 +1458,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_keeps_the_same_bounded_page_and_cursor_even_without_mirror_space() {
+    fn antigravity_keeps_the_bounded_page_and_cursor() {
         let cursor = agyrs_core::continuation::page(
             "read_slices",
             json!({"slices":[{"path":"文件.rs", "start_line":97,"expected_rev":"0123456789ab"}]}),
@@ -1512,14 +1471,11 @@ mod tests {
             let mut result = tool_result_for_host(
                 output.clone(),
                 HostProfile {
-                    kind: HostKind::Codex,
+                    kind: HostKind::Antigravity,
                     inline_max_bytes: limit,
                 },
             );
-            assert_eq!(
-                result["structuredContent"]["text"],
-                legacy["content"][0]["text"]
-            );
+            assert_eq!(result["content"][0]["text"], legacy["content"][0]["text"]);
             assert_eq!(result["structuredContent"]["cursor"], cursor["cursor"]);
             assert_eq!(result["structuredContent"]["remaining"], 42);
             assert_eq!(result["structuredContent"]["complete"], false);
@@ -1530,7 +1486,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_preserves_dense_error_text_and_receipts_without_mirror_space() {
+    fn antigravity_preserves_dense_error_text_and_receipts() {
         let mut output = ToolOutput::err(format!("Failed: {}", "中文\t\"\\\n".repeat(1000)));
         output.structured_content = Some(json!({"write":"none", "verify_status":"skipped"}));
         let limit = 1024;
@@ -1538,7 +1494,7 @@ mod tests {
         let result = tool_result_for_host(
             output,
             HostProfile {
-                kind: HostKind::Codex,
+                kind: HostKind::Antigravity,
                 inline_max_bytes: limit,
             },
         );
@@ -1555,9 +1511,9 @@ mod tests {
     }
 
     #[test]
-    fn codex_dedup_keeps_failed_inline_checks_readable_after_commit() {
+    fn failed_inline_checks_remain_readable_after_commit() {
         let host = HostProfile {
-            kind: HostKind::Codex,
+            kind: HostKind::Antigravity,
             inline_max_bytes: 1024,
         };
         for status in ["failed", "timed_out"] {
@@ -1572,15 +1528,12 @@ mod tests {
                 });
                 out.structured_content = Some(receipt.clone());
                 let expected = tool_result_bounded(out.clone(), host.inline_max_bytes);
-                let result = render_tool_result(out, host, true);
+                let result = tool_result_for_host(out, host);
                 assert!(result.get("isError").is_none());
                 assert_eq!(result["content"], expected["content"]);
                 let text = result["content"][0]["text"].as_str().unwrap();
                 assert!(text.contains(status));
-                let mut data = result["structuredContent"].clone();
-                let mirror = data.as_object_mut().unwrap().remove("text");
-                assert_eq!(mirror, (!dense).then_some(json!(text)));
-                assert_eq!(data, receipt);
+                assert_eq!(result["structuredContent"], receipt);
                 let wire = json!({"jsonrpc":"2.0", "id":"a".repeat(64), "result":result});
                 assert!(wire.to_string().len() <= host.inline_max_bytes);
             }

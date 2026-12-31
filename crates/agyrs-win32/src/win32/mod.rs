@@ -52,8 +52,7 @@ pub use iocp_reactor::{
 pub use job::{CommandJob, ServerJob, StopOutcome};
 pub use managed_child::spawn_in_job;
 pub use parent_exit::{
-    ParentExitWatch, host_process_identity, is_antigravity_terminal_peer, set_startup_env,
-    watch_parent_exit,
+    ParentExitWatch, host_process_identity, is_antigravity_terminal_peer, watch_parent_exit,
 };
 pub use pipe_lock::{NamedPipeLockError, with_named_pipe_lock};
 pub use proc_info::{

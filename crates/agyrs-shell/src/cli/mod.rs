@@ -161,6 +161,16 @@ pub async fn run_cli_as_with_compactor(
                     .iter()
                     .any(|arg| matches!(arg.split('=').next(), Some("--host" | "--performance")))
             {
+                if args.iter().enumerate().any(|(i, arg)| {
+                    arg == "--host=codex"
+                        || (arg == "--host"
+                            && args.get(i + 1).is_some_and(|value| value == "codex"))
+                }) {
+                    return emit_cli_error(
+                        &args,
+                        &format!("The Codex host is retired. {}", doctor_performance::USAGE),
+                    );
+                }
                 return emit_cli_error(&args, doctor_performance::USAGE);
             }
             let message = err.to_string();
@@ -228,25 +238,24 @@ mod tests {
 
     #[test]
     fn doctor_performance_requires_a_known_host_and_excludes_shell_probes() {
-        for host in ["codex", "antigravity"] {
-            for json in [false, true] {
-                let mut args = vec!["doctor", "--host", host, "--performance"];
-                if json {
-                    args.push("--json");
-                }
-                let Some(CliCommand::Doctor(parsed)) = parse(&args).unwrap().command else {
-                    panic!("expected doctor");
-                };
-                assert!(parsed.performance);
-                assert!(parsed.host.is_some());
-                assert_eq!(parsed.json, json);
+        for json in [false, true] {
+            let mut args = vec!["doctor", "--host", "antigravity", "--performance"];
+            if json {
+                args.push("--json");
             }
+            let Some(CliCommand::Doctor(parsed)) = parse(&args).unwrap().command else {
+                panic!("expected doctor");
+            };
+            assert!(parsed.performance);
+            assert!(parsed.host.is_some());
+            assert_eq!(parsed.json, json);
         }
-        assert!(parse(&["doctor", "--host", "codex"]).is_err());
+        assert!(parse(&["doctor", "--host", "antigravity"]).is_err());
+        assert!(parse(&["doctor", "--host", "codex", "--performance"]).is_err());
         assert!(parse(&["doctor", "--performance"]).is_err());
         assert!(parse(&["doctor", "--performance", "--host=generic"]).is_err());
         for arg in ["--which=git", "--which-shell=pwsh", "--cwd=."] {
-            assert!(parse(&["doctor", "--host=codex", "--performance", arg]).is_err());
+            assert!(parse(&["doctor", "--host=antigravity", "--performance", arg]).is_err());
         }
     }
 

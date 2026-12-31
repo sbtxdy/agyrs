@@ -11,20 +11,12 @@ description: Explore code with agyrs batch_search, quick_outline, read_slices, i
 - Pass absolute `cwd` where supported. Read one small known file directly.
 - Checks and LSPs are hints. Hooks keep LSPs idle. Named sessions show external edits, signature drift and warm diagnostics.
 - Replay `cursor.tool` with exact `cursor.arguments` in the same session and `cwd`. `inspect`/`trace` may spill. Restart on drift.
-<!-- agyrs:host=codex -->
-- In Codex, discover deferred tools by `agyrs` + name. `structuredContent.text`: `text(r.structuredContent?.text ?? r.content)`. `720:` = line 720.
-- Long output: `store(key,r)` then `load(key)`.
-- Reuse: `bin/agyrs.exe` with `AGYRS_IPC_DIR=%LOCALAPPDATA%\agyrs-codex\ipc` and `AGYRS_PLUGIN_DATA=%LOCALAPPDATA%\agyrs-codex\data`.
-<!-- agyrs:end -->
 
 ## `analyze` — Orientation and impact
 
 - Callers + tests: `{"action":"task_context","symbol":"name","def_file":"path"}` (file optional). Check binding, role and gaps.
 <!-- agyrs:host=generic -->
 - All calls: check the symbol and its aliases with `symbol_refs` and `def_file`.
-<!-- agyrs:end -->
-<!-- agyrs:host=codex -->
-- All calls: `symbol_refs` + `symbol` + `def_file` for aliases. Set top-level `exclude_tests:true` on `analyze` for production only. Check gaps or ambiguity.
 <!-- agyrs:end -->
 - Fixes: `task_context` + `query` (verb + subject). Neither: map. Retry weak hits by name/file. Same query: `view_rev` → `since_rev`. Edits use file `rev`.
 - Check `scan_complete`, `results_omitted`, `reasons` and truncation. `complete` covers the report or spill read.
@@ -35,10 +27,6 @@ description: Explore code with agyrs batch_search, quick_outline, read_slices, i
 - `semantic_refs` uses `path` for position and `paths` for scope. One `paths` file (`agyrs analyze semantic_refs --path`) + definition or `line`: workspace-wide. Caller file + `symbol` alone: scoped. CLI scope: `agyrs semantic-refs --scope`.
 
 ## `inspect` — Definition & callers
-<!-- agyrs:host=codex -->
-
-Find `agyrs inspect`. Run `agyrs inspect --help` or `agyrs schema --host codex inspect`.
-<!-- agyrs:end -->
 
 `symbol` + optional `path` or file position (1-based line, 0-based UTF-16 column). `mode:"static"`: definitions, callers and tests without LSP. Hover/implementations: `warm` (ready), `auto` (default, lazy + fallback), `required`. `timeout_ms`, `type_hints:true`. Preheat: `warmup:true` + `path`.
 

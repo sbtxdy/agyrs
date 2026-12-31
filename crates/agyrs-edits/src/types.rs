@@ -344,7 +344,7 @@ pub(crate) struct PatchAnchor {
     pub(crate) old_start: Option<usize>,
     /// Context anchor lines from `@@ <anchor>` / `@@ @@ <anchor>` headers (trimmed, non-empty).
     pub(crate) context_anchors: Vec<String>,
-    /// True for Codex-style `@@ <anchor>` headers where anchors must resolve explicitly.
+    /// True for `@@ <anchor>` headers where anchors must resolve explicitly.
     /// False for `@@ @@ <note>` headers where an unmatched trailing note falls back on unique hunks.
     pub(crate) anchors_required: bool,
     pub(crate) changes: Vec<PatchChange>,

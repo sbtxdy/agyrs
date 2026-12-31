@@ -3,7 +3,6 @@
 #[cfg(not(windows))]
 compile_error!("agyrs only supports Windows.");
 
-mod codex_startup;
 mod edit_backend;
 mod guides;
 mod help;
@@ -15,6 +14,5 @@ mod windows;
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    codex_startup::configure(args.first().map(String::as_str));
     windows::run(args)
 }

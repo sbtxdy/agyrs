@@ -45,9 +45,9 @@ fn host_blocks_reject_malformed_templates_even_in_hidden_sections() {
     for raw_markdown in [
         "<!-- agyrs:host=unknown -->\n<!-- agyrs:end -->",
         "<!-- agyrs:end -->",
-        "## `exec`\n<!-- agyrs:host=codex -->\nunfinished",
-        "<!-- agyrs:host=codex -->\n## `exec`\n<!-- agyrs:end -->",
-        "<!-- agyrs:host=codex -->\n<!-- agyrs:host=generic -->\n<!-- agyrs:end -->\n<!-- agyrs:end -->",
+        "## `exec`\n<!-- agyrs:host=antigravity -->\nunfinished",
+        "<!-- agyrs:host=antigravity -->\n## `exec`\n<!-- agyrs:end -->",
+        "<!-- agyrs:host=antigravity -->\n<!-- agyrs:host=generic -->\n<!-- agyrs:end -->\n<!-- agyrs:end -->",
     ] {
         let spec = GuideSpec {
             raw_markdown,
@@ -63,19 +63,19 @@ fn host_blocks_reject_malformed_templates_even_in_hidden_sections() {
 #[test]
 fn host_blocks_match_only_the_requested_host_and_enabled_tool() {
     let spec = GuideSpec {
-        raw_markdown: "## `inspect`\r\nshared\r\n<!-- agyrs:host=generic -->\r\nother\r\n<!-- agyrs:end -->\r\n## `analyze`\r\n<!-- agyrs:host=codex -->\r\ncustom\r\n<!-- agyrs:end -->",
+        raw_markdown: "## `inspect`\r\nshared\r\n<!-- agyrs:host=generic -->\r\nother\r\n<!-- agyrs:end -->\r\n## `analyze`\r\n<!-- agyrs:host=antigravity -->\r\ncustom\r\n<!-- agyrs:end -->",
         ..GUIDES[0]
     };
     for tools in ["inspect", "inspect,analyze"] {
         let registry = Registry::select(Profile::Code, Some(tools), None, false).unwrap();
-        for host in [HostKind::Generic, HostKind::Antigravity, HostKind::Codex] {
+        for host in [HostKind::Generic, HostKind::Antigravity] {
             let text = render(spec, &registry, host).text;
             assert!(text.contains("shared"));
             assert!(!text.contains("<!-- agyrs:"));
             assert_eq!(text.contains("other"), host == HostKind::Generic);
             assert_eq!(
                 text.contains("custom"),
-                host == HostKind::Codex && tools.contains("analyze")
+                host == HostKind::Antigravity && tools.contains("analyze")
             );
         }
     }
@@ -201,23 +201,15 @@ fn guides_scope_host_specific_instructions_to_target_host() {
         assert!(!edit_guide.text.contains("-ShellTools"));
     }
 
-    let codex_code = render(GUIDES[0], &full, HostKind::Codex);
-    assert!(
-        codex_code
-            .text
-            .contains("In Codex, discover deferred tools")
-    );
-    assert!(!codex_code.text.contains("Antigravity"));
-    assert!(!codex_code.text.contains("`read_file`"));
+    let generic_code = render(GUIDES[0], &full, HostKind::Generic);
+    assert!(!generic_code.text.contains("Antigravity"));
+    assert!(!generic_code.text.contains("`read_file`"));
 
-    let codex_edit = render(GUIDES[1], &full, HostKind::Codex);
-    assert!(codex_edit.text.contains("`exec_command`"));
-    assert!(codex_edit.text.contains("`apply_patch`"));
-    assert!(codex_edit.text.contains("AGYRS_SHELL_SCRUB_ENV=1"));
-    assert!(codex_edit.text.contains("ANTIGRAVITY_*"));
-    assert!(codex_edit.text.contains("tests: \"zero\""));
+    let generic_edit = render(GUIDES[1], &full, HostKind::Generic);
+    assert!(generic_edit.text.contains("ANTIGRAVITY_*"));
+    assert!(generic_edit.text.contains("tests: \"zero\""));
     assert!(
-        codex_edit
+        generic_edit
             .text
             .contains("Host editor requirements take precedence")
     );
@@ -231,8 +223,8 @@ fn guides_scope_host_specific_instructions_to_target_host() {
         "-ShellTools",
     ] {
         assert!(
-            !codex_edit.text.contains(forbidden),
-            "Codex edit-shell guide must omit {forbidden}"
+            !generic_edit.text.contains(forbidden),
+            "Generic edit-shell guide must omit {forbidden}"
         );
     }
 }

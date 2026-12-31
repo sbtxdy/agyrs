@@ -214,7 +214,6 @@ pub(super) fn match_apply_patch_hint(
         && APPLY_PATCH_RE.is_match(detail)
     {
         let editor = match host {
-            HostKind::Codex => "Codex's built-in apply_patch tool",
             HostKind::Antigravity => "Antigravity's built-in edit_file or write_file tool",
             HostKind::Generic => "the host's file editing tool",
         };

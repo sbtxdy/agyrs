@@ -38,32 +38,8 @@ pub enum Engine {
 }
 
 const MCP_TOOL_PREFIX: &str = "agyrs_agyrs_";
-pub(crate) const CODEX_TOOL_PREFIX: &str = "mcp__agyrs__";
 
 pub const DEFAULT_UNIFIED_SHELL_TOOLS: &[&str] = &["exec", "exec_batch", "log_read"];
-
-// Opt new tools into the Codex plugin explicitly, in catalog order.
-pub(crate) const CODEX_DEFAULT_TOOLS: &[&str] = &[
-    "batch_search",
-    "apply_edits",
-    "quick_outline",
-    "read_slices",
-    "checkpoint",
-    "analyze",
-    "rename_symbol",
-    "inspect",
-    "code_actions",
-    "trace",
-    "verify_delta",
-    "changes",
-    "exec",
-    "exec_batch",
-    "job_start",
-    "log_read",
-    "job_wait",
-    "job_list",
-    "job_kill",
-];
 
 const CLI_DIAGNOSTICS: &[(&str, &str, &str)] = &[
     ("doctor", "doctor", " --json"),
@@ -143,7 +119,6 @@ pub struct Entry {
     read_only: bool,
     default_enabled: bool,
     default_eager: bool,
-    codex_eager: bool,
 }
 
 impl Entry {
@@ -196,7 +171,6 @@ fn catalog() -> impl Iterator<Item = Entry> {
         read_only: spec.read_only,
         default_enabled: true,
         default_eager: spec.default_eager,
-        codex_eager: spec.codex_eager,
     });
     let shell = SHELL_TOOL_SPECS.iter().map(|spec| Entry {
         name: spec.name,
@@ -205,7 +179,6 @@ fn catalog() -> impl Iterator<Item = Entry> {
         read_only: spec.annotations.read_only_hint,
         default_enabled: DEFAULT_UNIFIED_SHELL_TOOLS.contains(&spec.name),
         default_eager: spec.name == "exec",
-        codex_eager: spec.name == "exec",
     });
     code.chain(shell)
 }
@@ -230,7 +203,6 @@ fn selection(flag: &str, csv: &str) -> Result<HashSet<String>, String> {
 pub struct Registry {
     enabled: Vec<Entry>,
     eager: HashSet<String>,
-    explicit_eager: bool,
 }
 
 impl Registry {
@@ -256,7 +228,6 @@ impl Registry {
                 "No enabled tools after applying --tools, --profile and --read-only.".into(),
             );
         }
-        let explicit_eager = eager.is_some();
         let eager = match eager {
             Some(raw) if raw.trim().eq_ignore_ascii_case("none") => HashSet::new(),
             Some(raw) => {
@@ -275,11 +246,7 @@ impl Registry {
                 .map(|e| e.name.to_owned())
                 .collect(),
         };
-        Ok(Self {
-            enabled,
-            eager,
-            explicit_eager,
-        })
+        Ok(Self { enabled, eager })
     }
 
     pub fn find(&self, raw: &str) -> Option<Entry> {
@@ -346,30 +313,21 @@ impl Registry {
         self.enabled.iter().map(|entry| entry.name).collect()
     }
 
-    fn is_eager_for(&self, kind: HostKind, name: &str) -> bool {
-        if kind == HostKind::Codex && !self.explicit_eager {
-            self.enabled
-                .iter()
-                .find(|entry| entry.name == name)
-                .is_some_and(|entry| entry.codex_eager)
-        } else {
-            self.eager.contains(name)
-        }
-    }
-
     fn build_definitions(&self, code: Option<&CodeTools>, host: HostProfile) -> Vec<Value> {
-        let registered = HostProfile::resolve("");
+        let reuse =
+            code.filter(|_| host.inline_max_bytes == HostProfile::resolve("").inline_max_bytes);
         let has_analyze = self.find("analyze").is_some();
         let shell = self.shell_filter();
         self.enabled
             .iter()
             .map(|entry| {
-                let eager = self.is_eager_for(host.kind, entry.name);
-                let tool_host = host.for_tool(entry.name);
-                let reuse = code.filter(|_| {
-                    tool_host.inline_max_bytes == registered.for_tool(entry.name).inline_max_bytes
-                });
-                entry.definition(eager, tool_host, &shell, reuse, has_analyze)
+                entry.definition(
+                    self.eager.contains(entry.name),
+                    host,
+                    &shell,
+                    reuse,
+                    has_analyze,
+                )
             })
             .collect()
     }
@@ -402,7 +360,6 @@ impl Registry {
                     "cli_subcommand": entry.cli,
                     "read_only": entry.read_only,
                     "default_eager": entry.default_eager,
-                    "codex_eager": all.is_eager_for(HostKind::Codex, entry.name),
                 })
             })
             .collect::<Vec<_>>();
@@ -410,15 +367,10 @@ impl Registry {
             registry
                 .enabled
                 .iter()
-                .filter(|entry| registry.is_eager_for(HostKind::Generic, entry.name))
+                .filter(|entry| registry.eager.contains(entry.name))
                 .map(|entry| entry.name)
                 .collect::<Vec<_>>()
         };
-        let codex_eager: Vec<_> = CODEX_DEFAULT_TOOLS
-            .iter()
-            .copied()
-            .filter(|name| all.is_eager_for(HostKind::Codex, name))
-            .collect();
         let ipc_only: Vec<_> = IPC_ONLY_CODE_TOOL_SPECS.iter().map(|s| s.name).collect();
         let cli_only: Vec<_> = CLI_DIAGNOSTICS
             .iter()
@@ -445,7 +397,7 @@ impl Registry {
             .filter(|name| agyrs_mcp::protocol::is_file_write_tool(name))
             .collect();
         json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "tree_sitter": agyrs_mcp::tools::tree_sitter_manifest(),
             "tools": tools,
             "profiles": {
@@ -457,12 +409,9 @@ impl Registry {
             "inline_max_bytes": {
                 "generic": HostKind::Generic.inline_default(),
                 "antigravity": HostKind::Antigravity.inline_default(),
-                "codex": HostKind::Codex.inline_default(),
             },
             "default_eager_tools": eager(&all),
             "code_eager_tools": eager(&code),
-            "codex_default_tools": CODEX_DEFAULT_TOOLS,
-            "codex_eager_tools": codex_eager,
             "default_unified_shell_tools": DEFAULT_UNIFIED_SHELL_TOOLS,
             "cli_only_tools": cli_only,
             "ipc_only_code_tools": ipc_only,
@@ -484,9 +433,7 @@ impl Registry {
         raw: &str,
         build: &impl Fn(&Entry) -> Value,
     ) -> Result<Value, CliOutcome> {
-        let unprefixed = raw
-            .strip_prefix(CODEX_TOOL_PREFIX)
-            .unwrap_or_else(|| strip_tool_prefix(raw));
+        let unprefixed = strip_tool_prefix(raw);
         let normalized = unprefixed.replace('-', "_");
         let matches_target =
             |e: &Entry| e.name == normalized || e.cli == Some(unprefixed) || e.cli == Some(raw);
@@ -525,15 +472,13 @@ impl Registry {
             Ok(parsed) => parsed,
             Err(outcome) => return outcome,
         };
-        let environment = HostProfile::resolve("");
+        let host = schema_host
+            .map(HostProfile::for_plugin)
+            .unwrap_or_else(|| HostProfile::resolve(""));
         let shell = self.shell_filter();
         let build = |e: &Entry| {
-            let host = match schema_host {
-                Some(kind) => HostProfile::for_plugin_tool(kind, e.name),
-                None => environment.for_tool(e.name),
-            };
             let mut value = e.definition(
-                self.is_eager_for(host.kind, e.name),
+                self.eager.contains(e.name),
                 host,
                 &shell,
                 None,
@@ -550,7 +495,7 @@ impl Registry {
                 Err(outcome) => return outcome,
             },
             None if parsed.manifest => Self::manifest(),
-            None if parsed.skills => render(self, schema_host.unwrap_or(environment.kind)),
+            None if parsed.skills => render(self, host.kind),
             None => json!({"tools": self.enabled.iter().map(build).collect::<Vec<_>>()}),
         };
         if parsed.pretty {
@@ -687,7 +632,6 @@ mod tests {
             assert!(!registry.can_execute());
             assert!(registry.shell_filter().enabled_tools().is_empty());
             for name in ["trace", "verify_delta"] {
-                assert!(!registry.is_eager_for(HostKind::Codex, name));
                 assert!(!registry.eager.contains(name));
             }
         }
@@ -708,7 +652,8 @@ mod tests {
     #[test]
     fn unified_catalog_preserves_full_schemas_and_filters_aliases() {
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
-        assert_eq!(defaults.eager.len(), 5);
+        assert_eq!(defaults.enabled.len(), 15);
+        assert_eq!(defaults.eager.len(), 4);
         for expected in [
             "batch_search",
             "apply_edits",
@@ -741,21 +686,23 @@ mod tests {
                 .len(),
             TOOL_NAMES.len()
         );
-        for kind in [HostKind::Generic, HostKind::Antigravity, HostKind::Codex] {
+        for kind in [HostKind::Generic, HostKind::Antigravity] {
             let host = HostProfile {
                 kind,
                 inline_max_bytes: kind.inline_default(),
             };
-            // Only Codex reads can expand. The isolated profile tests pin the exact limits.
-            let read_limit = host.for_tool("read_slices").inline_max_bytes;
             let definitions = defaults.build_definitions(None, host);
             assert_eq!(definitions.len(), defaults.enabled.len());
             for (entry, schema) in defaults.enabled.iter().zip(definitions) {
                 assert_eq!(schema["name"], entry.name);
-                let limit = match (kind, entry.name) {
-                    (HostKind::Codex, "read_slices") => read_limit,
-                    _ => host.inline_max_bytes,
-                };
+                let eager = kind == HostKind::Generic && defaults.eager.contains(entry.name);
+                assert_eq!(
+                    schema["_meta"].get("anthropic/alwaysLoad"),
+                    eager.then_some(&Value::Bool(true)),
+                    "{kind:?} {}",
+                    entry.name
+                );
+                let limit = host.inline_max_bytes;
                 let mut original = match entry.engine {
                     Engine::Code(spec) => spec.build_definition_with_capabilities(
                         limit,
@@ -840,6 +787,37 @@ mod tests {
     }
 
     #[test]
+    fn eager_override_preserves_all_enabled_tools() {
+        let all = Registry::all_tool_names();
+        let names = all.join(",");
+        let host = HostProfile {
+            kind: HostKind::Generic,
+            inline_max_bytes: HostKind::Generic.inline_default(),
+        };
+        for eager in [None, Some("quick_outline,exec"), Some("none")] {
+            let registry = Registry::select(Profile::All, Some(&names), eager, false).unwrap();
+            let tools = registry.build_definitions(None, host);
+            assert_eq!(tools.len(), all.len());
+            for (tool, &name) in tools.iter().zip(&all) {
+                assert_eq!(tool["name"], name);
+                let expected = match eager {
+                    None => matches!(
+                        name,
+                        "batch_search" | "apply_edits" | "read_slices" | "exec"
+                    ),
+                    Some("none") => false,
+                    Some(_) => matches!(name, "quick_outline" | "exec"),
+                };
+                assert_eq!(
+                    tool["_meta"].get("anthropic/alwaysLoad"),
+                    expected.then_some(&Value::Bool(true)),
+                    "{eager:?} {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn windows_plugin_template_matches_the_public_default_surface() {
         let template: Value =
             serde_json::from_str(include_str!("../../../plugin/mcp_config.template.json"))
@@ -873,7 +851,7 @@ mod tests {
         const MAX_UNIFIED_EAGER_SCHEMA_BYTES: usize = 14_000;
 
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
-        for kind in [HostKind::Generic, HostKind::Antigravity, HostKind::Codex] {
+        for kind in [HostKind::Generic, HostKind::Antigravity] {
             let host = HostProfile {
                 kind,
                 inline_max_bytes: kind.inline_default(),
@@ -913,7 +891,7 @@ mod tests {
             pretty.stdout,
             serde_json::to_string_pretty(&data).expect("pretty")
         );
-        assert_eq!(data["schema_version"], 1);
+        assert_eq!(data["schema_version"], 2);
         let grammars = &data["tree_sitter"];
         let available = grammars["available"].as_array().expect("grammar list");
         assert!(available.contains(&json!("powershell")));
@@ -926,22 +904,8 @@ mod tests {
             data["default_unified_shell_tools"],
             json!(DEFAULT_UNIFIED_SHELL_TOOLS)
         );
-        assert!(data["profiles"].get("codex").is_none());
-        let codex_tools = CODEX_DEFAULT_TOOLS.join(",");
-        let codex = Registry::select(Profile::All, Some(&codex_tools), None, false)
-            .expect("registered Codex defaults");
-        assert_eq!(codex.enabled.len(), 19);
-        assert_eq!(data["codex_default_tools"], json!(codex.tool_names()));
-        assert_eq!(
-            data["codex_eager_tools"],
-            json!(["batch_search", "apply_edits", "read_slices", "exec"])
-        );
-        let code_eager = [
-            "batch_search",
-            "apply_edits",
-            "quick_outline",
-            "read_slices",
-        ];
+        assert!(!manifest.stdout.contains("codex"));
+        let code_eager = ["batch_search", "apply_edits", "read_slices"];
         assert_eq!(data["code_eager_tools"], json!(code_eager));
         let mut unified_eager = code_eager.to_vec();
         unified_eager.push("exec");
@@ -960,10 +924,6 @@ mod tests {
             assert_eq!(entry["name"], tool.name);
             assert_eq!(entry["read_only"], tool.read_only);
             assert_eq!(entry["default_eager"], registry.eager.contains(tool.name));
-            assert_eq!(
-                entry["codex_eager"],
-                registry.is_eager_for(HostKind::Codex, tool.name)
-            );
         }
         let schema = defaults.schema(&["analyze".into()]);
         let schema: Value = serde_json::from_str(&schema.stdout).expect("analyze schema");

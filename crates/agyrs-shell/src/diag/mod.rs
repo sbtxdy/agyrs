@@ -55,31 +55,26 @@ fn installed_plugin_version(executable: &Path) -> Option<String> {
         return None;
     }
     let root = bin.parent()?;
-    for relative in [".codex-plugin/plugin.json", "plugin.json"] {
-        let path = root.join(relative);
-        let Ok(file) = std::fs::File::open(path) else {
-            continue;
-        };
-        // Read only the small package manifest alongside the actual binary.
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.len() > 64 * 1024 {
-            return None;
-        }
-        #[derive(Deserialize)]
-        struct Manifest {
-            name: String,
-            version: String,
-        }
-        let manifest: Manifest = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
-        if manifest.name == "agyrs"
-            && !manifest.version.is_empty()
-            && manifest
-                .version
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
-        {
-            return Some(manifest.version);
-        }
+    let file = std::fs::File::open(root.join("plugin.json")).ok()?;
+    // Read only the small package manifest alongside the actual binary.
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct Manifest {
+        name: String,
+        version: String,
+    }
+    let manifest: Manifest = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+    if manifest.name == "agyrs"
+        && !manifest.version.is_empty()
+        && manifest
+            .version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
+    {
+        return Some(manifest.version);
     }
     None
 }
@@ -170,8 +165,7 @@ mod tests {
     #[test]
     fn identifies_installed_package_independently_of_binary_version() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let codex = root.join(".codex-plugin");
-        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
         let exe = root.join("bin/agyrs.exe");
         assert_eq!(installed_plugin_version(&exe), None);
         std::fs::write(
@@ -180,16 +174,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(installed_plugin_version(&exe).as_deref(), Some("1.2.3"));
-        std::fs::write(
-            codex.join("plugin.json"),
-            r#"{"name":"agyrs","version":"4.0.4"}"#,
-        )
-        .unwrap();
-        assert_eq!(installed_plugin_version(&exe).as_deref(), Some("4.0.4"));
         assert_eq!(
             installed_plugin_version(&root.join("debug/agyrs.exe")),
             None
         );
+        std::fs::write(
+            root.join("plugin.json"),
+            r#"{"name":"other","version":"4.0.4"}"#,
+        )
+        .unwrap();
+        assert_eq!(installed_plugin_version(&exe), None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

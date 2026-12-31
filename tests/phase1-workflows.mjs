@@ -15,7 +15,7 @@ const wireLimit = 9800
 const jsonBytes = value => Buffer.byteLength(JSON.stringify(value))
 const ratio = (part, whole) => whole ? part / whole : 0
 
-// The external repair runner appends these argv entries to codex exec or agy --print.
+// The external repair runner appends these argv entries to agy --print.
 // Approval is scoped to the agyrs plugin for this invocation in an isolated snapshot.
 function repairHostArgs() {
   const actions = ['checkpoint', 'apply_edits', 'exec']
@@ -23,19 +23,13 @@ function repairHostArgs() {
     'analyze', 'inspect', 'batch_search', 'quick_outline', 'read_slices', 'changes',
     'trace', 'log_read', 'verify_delta', ...actions,
   ]
-  const server = 'plugins.agyrs@agyrs-local.mcp_servers.agyrs'
-  // Antigravity's allow list only preapproves calls. Block the other default
-  // tools explicitly so both hosts can invoke the same agyrs operations.
+  // Antigravity's allow list only preapproves calls. Explicitly block the other default tools.
   const rule = name => 'mcp(agyrs_agyrs/' + name + ')'
   const permissions = {
     allow: tools.map(rule),
     deny: ['rename_symbol', 'code_actions', 'exec_batch'].map(rule),
   }
   return {
-    codex: [
-      '--sandbox', 'workspace-write', '-c', server + '.enabled_tools=' + JSON.stringify(tools),
-      ...actions.flatMap(name => ['-c', server + '.tools.' + name + '.approval_mode="approve"']),
-    ],
     agy: ['--mode', 'accept-edits', '--settings', JSON.stringify({ permissions })],
   }
 }
@@ -403,7 +397,7 @@ async function replaySlices() {
     writeFileSync(join(cwd, 'small.txt'), short)
     const samples = [ranges.map(([path, start_line]) => ({ path, start_line, end_line: start_line + 19 })),
       [{ path: 'small.txt', start_line: 1, end_line: 160 }]]
-    for (const host of ['Antigravity', 'codex']) {
+    for (const host of ['Antigravity', 'generic']) {
       for (const cap of [10200, 16384, 24576, 32768]) {
         const env = buildIsolatedEnv(state, {
           AGYRS_OUTPUT_PROFILE: 'adaptive', AGYRS_MAX_INLINE_BYTES: String(cap), AGYRS_LSP_DISABLE: '1',

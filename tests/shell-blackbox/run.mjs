@@ -178,6 +178,14 @@ test('2. Strict protocol validation rejects unknown/removed fields, oversized st
       assert.match(result.stderr, /--which/)
     }
 
+    for (const host of [['--host', 'codex'], ['--host=codex']]) {
+      const result = spawnSync(binPath, ['doctor', ...host, '--performance', '--json'], {
+        encoding: 'utf8', windowsHide: true, timeout: 5_000, env: buildIsolatedEnv(auditHome),
+      })
+      assert.equal(result.status, 1, result.stderr)
+      assert.match(JSON.parse(result.stdout).error, /retired.*antigravity/)
+    }
+
     const retiredHints = {
       doctor: /agyrs doctor --json/,
       port_listeners: /agyrs port-listeners/,
@@ -359,13 +367,13 @@ test('Running compact snapshot retains late stderr on cursor replay', async () =
   }
 })
 
-test('Codex compact snapshots replay fitted tail lines and bytes through the advertised cursor', async () => {
+test('Compact snapshots replay fitted tail lines and bytes through the advertised cursor', async () => {
   const env = {
-    AGYRS_HOST_PROFILE: 'codex',
+    AGYRS_HOST_PROFILE: 'antigravity',
     AGYRS_MAX_INLINE_BYTES: '4096',
     AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: '16384',
     AGYRS_SHELL_COMPACT_DEFAULT: '1',
-    AGYRS_SHELL_STRUCTURED_CONTENT: null,
+    AGYRS_SHELL_STRUCTURED_CONTENT: '0',
   }
   const session = await openClient(env)
   try {

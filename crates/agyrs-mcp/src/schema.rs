@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 /// A stateless request can supply clientInfo after an initial generic tools/list.
 #[derive(Default)]
-pub struct ToolListCache([OnceLock<(String, String)>; 3]);
+pub struct ToolListCache([OnceLock<(String, String)>; 2]);
 
 impl ToolListCache {
     pub fn get_or_init(
@@ -16,7 +16,6 @@ impl ToolListCache {
         let slot = match host.kind {
             HostKind::Generic => 0,
             HostKind::Antigravity => 1,
-            HostKind::Codex => 2,
         };
         self.0[slot].get_or_init(|| {
             let mut list = json!({"tools": build(host)});

@@ -418,7 +418,7 @@ async fn unified_session_caches_both_legacy_and_modern_2026_tools_list() {
 
 #[tokio::test]
 async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_cache() {
-    use agyrs_core::limits::{ANTIGRAVITY_INLINE_MAX_BYTES, CODEX_INLINE_MAX_BYTES, HostProfile};
+    use agyrs_core::limits::{ANTIGRAVITY_INLINE_MAX_BYTES, DEFAULT_INLINE_MAX_BYTES};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     if std::env::var_os("AGYRS_HOST_PROFILE").is_some()
@@ -468,70 +468,27 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
         assert_eq!(session.shell.host_profile().kind, HostKind::Generic);
     }
 
-    // Delayed clientInfo="codex" must lock Codex and refresh cached tools JSON (budget, eager, _meta).
+    // A former plugin client without an explicit host setting is now a generic MCP client.
     session.on_client_info("codex");
-    let expected_codex = HostProfile::resolve("codex");
-    assert_eq!(session.shell.host_profile().kind, expected_codex.kind);
+    let generic = session.shell.host_profile();
+    assert_eq!(generic.kind, HostKind::Generic);
+    assert_eq!(generic.inline_max_bytes, DEFAULT_INLINE_MAX_BYTES);
+    let generic_legacy: Value =
+        serde_json::from_str(session.list_tools_raw_json().expect("legacy tools"))
+            .expect("legacy tools JSON");
+    assert_eq!(initial_modern["tools"], generic_legacy["tools"]);
+    let tools = generic_legacy["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 15);
     assert_eq!(
-        session.shell.host_profile().inline_max_bytes,
-        expected_codex.inline_max_bytes
-    );
-    let codex_modern: Value = serde_json::from_str(
-        session
-            .list_tools_raw_json_2026()
-            .expect("refreshed codex 2026 tools json"),
-    )
-    .expect("valid codex 2026 json");
-    let codex_legacy: Value = serde_json::from_str(
-        session
-            .list_tools_raw_json()
-            .expect("refreshed codex legacy tools json"),
-    )
-    .expect("valid codex legacy json");
-    assert_eq!(codex_modern["tools"], codex_legacy["tools"]);
-
-    {
-        assert_ne!(initial_modern["tools"], codex_modern["tools"]);
-        let instructions = session.instructions().expect("Codex instructions");
-        let preview: String = instructions.chars().take(247).collect();
-        assert!(preview.starts_with("Deps: analyze(action=pack_context,"));
-        assert!(preview.contains("One small file: one read."));
-        assert!(preview.contains("Batch reads"));
-        assert!(instructions.contains("Promise.all for independent reads"));
-        assert!(instructions.contains("analyze(action=symbol_refs,symbol,def_file) for aliases"));
-        assert!(preview.contains("analyze(cwd,action=task_context,symbol[,def_file])"));
-        assert!(preview.contains("action=pack_context,paths,from_deps"));
-        assert!(preview.contains("absolute cwd"));
-        assert!(preview.contains("text(r.structuredContent?.text ?? r.content)"));
-        assert!(preview.contains("apply_edits"));
-        assert_eq!(instructions.matches("absolute cwd").count(), 1);
-        let tools = codex_modern["tools"].as_array().expect("tools array");
-        let mut eager: Vec<&str> = tools
+        tools
             .iter()
-            .filter(|t| t["_meta"]["anthropic/alwaysLoad"] == json!(true))
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        eager.sort_unstable();
-        assert_eq!(
-            eager,
-            vec!["apply_edits", "batch_search", "exec", "read_slices"]
-        );
-        {
-            assert_eq!(
-                session.shell.host_profile().inline_max_bytes,
-                CODEX_INLINE_MAX_BYTES
-            );
-            assert!(
-                tools.iter().all(|t| {
-                    t["_meta"]["anthropic/maxResultSizeChars"] == json!(CODEX_INLINE_MAX_BYTES)
-                }),
-                "expected Codex maxResultSizeChars on every tool"
-            );
-        }
-        // Once locked by the first non-empty clientInfo, subsequent clientInfo must not override it.
-        session.on_client_info("antigravity");
-        assert_eq!(session.shell.host_profile().kind, HostKind::Codex);
-    }
+            .filter(|tool| tool["_meta"]["anthropic/alwaysLoad"] == true)
+            .count(),
+        4
+    );
+    // The first non-empty clientInfo fixes the profile.
+    session.on_client_info("antigravity");
+    assert_eq!(session.shell.host_profile().kind, HostKind::Generic);
     session.shell.close().await;
 
     // 2. Delayed Antigravity clientInfo on a fresh session refreshes to Antigravity budget.
@@ -590,7 +547,7 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
     }
     agy_session.shell.close().await;
 
-    // 3. Wire-level Modern2026: server/discover + tools/list without clientInfo, then tools/list with codex clientInfo.
+    // 3. Wire-level Modern2026: server/discover + tools/list without clientInfo, then tools/list with Antigravity clientInfo.
     {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (server_read, server_write) = tokio::io::split(server_io);
@@ -631,7 +588,7 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
                 "params": {
                     "_meta": {
                         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                        "io.modelcontextprotocol/clientInfo": { "name": "codex", "version": "1.0" }
+                        "io.modelcontextprotocol/clientInfo": { "name": "Antigravity", "version": "1.0" }
                     }
                 }
             }),
@@ -677,12 +634,22 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
                 .all(|t| t["_meta"].get("anthropic/maxResultSizeChars").is_none()),
             "initial Generic tools/list must omit maxResultSizeChars"
         );
-        assert!(
-            after_tools.iter().all(|t| {
-                t["_meta"]["anthropic/maxResultSizeChars"] == json!(CODEX_INLINE_MAX_BYTES)
-            }),
-            "delayed Codex clientInfo must refresh tools/list maxResultSizeChars"
-        );
+        assert_eq!(before_tools.len(), 15);
+        assert_eq!(after_tools.len(), 15);
+        assert!(after_tools.iter().all(|tool| tool.get("_meta").is_none()));
+        for (tools, limit) in [
+            (before_tools, DEFAULT_INLINE_MAX_BYTES),
+            (after_tools, ANTIGRAVITY_INLINE_MAX_BYTES),
+        ] {
+            let read = tools
+                .iter()
+                .find(|tool| tool["name"] == "read_slices")
+                .unwrap();
+            assert_eq!(
+                read["inputSchema"]["properties"]["max_chars"]["maximum"],
+                limit
+            );
+        }
 
         drop(client_write);
         drop(client_reader);

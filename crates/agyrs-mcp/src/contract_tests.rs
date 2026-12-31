@@ -738,15 +738,13 @@ fn analyze_actions_match_the_static_dispatcher_and_lsp_adapters() {
 
 #[test]
 fn inline_semantic_tools_advertise_the_active_character_budget() {
-    use agyrs_core::limits::{
-        ANTIGRAVITY_INLINE_MAX_BYTES, CODEX_INLINE_MAX_BYTES, MAX_INLINE_MAX_BYTES,
-    };
+    use agyrs_core::limits::{ANTIGRAVITY_INLINE_MAX_BYTES, MAX_INLINE_MAX_BYTES};
 
     for name in ["inspect", "trace", "code_actions", "analyze"] {
         let spec = TOOL_SPECS.iter().find(|spec| spec.name == name).unwrap();
         for bytes in [
             ANTIGRAVITY_INLINE_MAX_BYTES,
-            CODEX_INLINE_MAX_BYTES,
+            16 * 1024,
             MAX_INLINE_MAX_BYTES,
         ] {
             let schema = spec.build_definition_for(bytes, true);
@@ -832,15 +830,16 @@ async fn semantic_cli_rejects_over_budget_flags_and_json_before_dispatch() {
 fn mcp_schema_byte_budgets_stay_bounded() {
     let tools = register_default_tools(None, None);
     assert_eq!(tools.len(), 12);
-    let eager_ceilings: &[(&str, usize)] = &[
+    // Keep the same schema budgets even when a tool moves to on-demand discovery.
+    let ceilings: &[(&str, usize)] = &[
         ("batch_search", 3_800),
         ("apply_edits", 4_700),
         ("quick_outline", 2_400),
         ("read_slices", 1_700),
     ];
 
-    let mut eager_total = 0usize;
-    for &(name, ceiling) in eager_ceilings {
+    let mut total_bytes = 0usize;
+    for &(name, ceiling) in ceilings {
         let tool = tools
             .iter()
             .find(|t| t.name == name)
@@ -851,12 +850,12 @@ fn mcp_schema_byte_budgets_stay_bounded() {
             bytes <= ceiling,
             "MCP tool '{name}' definition bloated to {bytes}B (ceiling {ceiling}B)"
         );
-        eager_total += bytes;
+        total_bytes += bytes;
     }
 
     assert!(
-        eager_total <= 11_500,
-        "Eager tools total schema bytes bloated to {eager_total}B (ceiling 11500B)"
+        total_bytes <= 11_500,
+        "Combined schema bytes bloated to {total_bytes}B (ceiling 11500B)"
     );
 }
 

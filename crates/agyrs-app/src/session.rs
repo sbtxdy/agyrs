@@ -230,21 +230,7 @@ impl McpHandler for UnifiedSession {
             return Some(Cow::Owned(hints));
         }
         let mut sections = Vec::new();
-        let has_code = self.registry.has_code();
-        let codex_code = host == HostKind::Codex && has_code;
-        if has_code {
-            if codex_code {
-                // The Code Mode namespace preview can cut off arguments and result handling.
-                if has_analyze {
-                    sections.push(
-                        "Deps: analyze(action=pack_context,paths,from_deps=2). Impact: analyze(cwd,action=task_context,symbol[,def_file])."
-                            .to_owned(),
-                    );
-                }
-                sections.push("One small file: one read.".to_owned());
-                sections.push("Batch reads per absolute cwd.".to_owned());
-                sections.push("text(r.structuredContent?.text ?? r.content).".to_owned());
-            }
+        if self.registry.has_code() {
             let tools = self
                 .registry
                 .tool_names()
@@ -252,51 +238,18 @@ impl McpHandler for UnifiedSession {
                 .filter(|name| !Registry::is_shell_name(name))
                 .collect::<Vec<_>>()
                 .join(", ");
-            sections.push(if codex_code {
-                let mode = if self.registry.can_edit() {
-                    "Edit"
-                } else {
-                    "Read-only"
-                };
-                format!("{mode}: {tools}.")
-            } else if self.registry.can_edit() {
+            sections.push(if self.registry.can_edit() {
                 format!("Inspect and edit workspace source (tools: {tools}).")
             } else {
                 format!("Inspect workspace source (read-only; tools: {tools}).")
             });
-            if codex_code {
-                if self.registry.find("batch_search").is_some() {
-                    sections.push(
-                        "Unknown path? Use batch_search for topic globs and literal text together. Test paths can reveal the module. Try plain words there before guessing identifiers. Batch exact callee names and missing details."
-                            .to_owned(),
-                    );
-                }
-                if has_analyze {
-                    sections.push(
-                        "Use analyze(action=symbol_refs,symbol,def_file) for aliases. For production only pass exclude_tests=true to analyze. Reuse inline calls and import hints. Check gaps and ambiguities. Fixes use query."
-                            .to_owned(),
-                    );
-                }
-                if self.registry.find("read_slices").is_some() {
-                    sections.push(
-                        "Use one read_slices for gaps across files. Group symbols per file, one slice per range. Prefer a hit line + small radius, including post-edit checks."
-                            .to_owned(),
-                    );
-                }
-                sections.push(
-                    "Discover tools together. Use Promise.all for independent reads across tools in one JS call. Long results: store(key,r) then load(key)."
-                        .to_owned(),
-                );
-            }
         }
         if self.registry.has_shell() {
             sections.push(crate::guides::shell_instructions_for(
                 &self.registry.shell_filter(),
             ));
         }
-        if !codex_code {
-            sections.push(CWD.to_string());
-        }
+        sections.push(CWD.to_string());
         let names = crate::guides::enabled_prompt_names(&self.registry, host);
         if !names.is_empty() {
             sections.push(format!("Guides (MCP prompts): {}.", names.join(", ")));
@@ -368,7 +321,7 @@ impl McpHandler for UnifiedSession {
                     result
                 }
                 Engine::Code(_) => {
-                    let host = self.shell.host_profile().for_tool(entry.name);
+                    let host = self.shell.host_profile();
                     let Value::Object(args) = args else {
                         return json!({"isError":true,"content":[{"type":"text","text":"Expected object arguments."}]});
                     };

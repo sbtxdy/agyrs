@@ -1190,7 +1190,7 @@ proptest! {
     }
 
     #[test]
-    fn codex_count_free_anchor_patch_with_ignore_indentation_updates_only_target_scope(
+    fn count_free_anchor_patch_with_ignore_indentation_updates_only_target_scope(
         file_uses_tabs in any::<bool>(),
         file_step in prop::sample::select(&[2usize, 4][..]),
         patch_uses_tabs in any::<bool>(),

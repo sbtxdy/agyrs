@@ -155,15 +155,9 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
             });
             emit_cli_outcome_sync(CliOutcome::ok(payload.to_string()));
         }
-        Some("hook-codex") => {
-            if let Some(outcome) = try_hook_help("hook-codex", &args) {
-                emit_cli_outcome_sync(outcome);
-            }
-            let rt = build_cli_runtime();
-            let event = args.get(1).map(String::as_str).filter(|s| !s.is_empty());
-            let out = rt.block_on(hooks::codex::run_cli(event));
-            emit_cli_outcome_sync(CliOutcome::ok(out));
-        }
+        Some("hook-codex") => emit_cli_outcome_sync(CliOutcome::usage_err(
+            "hook-codex is retired. Remove the old Codex plugin. Use agyrs mcp for a generic client.",
+        )),
         Some("hook-pre-tool") => {
             if let Some(outcome) = try_hook_help("hook-pre-tool", &args) {
                 emit_cli_outcome_sync(outcome);

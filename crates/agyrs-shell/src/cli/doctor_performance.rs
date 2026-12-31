@@ -4,7 +4,6 @@ use crate::diag::{BlockingOutcome, run_blocking_cancellable};
 use crate::shared::win_path::has_drive_root_prefix;
 use crate::win32::pin_directory;
 use agyrs_core::limits::{HostKind, HostProfile, validate_output_settings};
-use clap::ValueEnum;
 use serde::Serialize;
 use serde_json::json;
 use std::fs;
@@ -13,16 +12,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-pub(super) const USAGE: &str = "Use doctor --host codex|antigravity --performance [--json].";
+pub(super) const USAGE: &str = "Use doctor --host antigravity --performance [--json].";
 const SAMPLE_BUDGET: Duration = Duration::from_millis(250);
 const ENTRY_LIMIT: usize = 64;
 const OUTPUT_LIMIT: usize = 1024;
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub(super) enum PerformanceHost {
-    Codex,
-    Antigravity,
-}
 
 #[derive(Debug, Default, Serialize)]
 struct Discovery {
@@ -35,7 +28,6 @@ struct Discovery {
 // Count discovery files, never open their contents or infer liveness from them.
 fn scan_default_ipc(
     local: &Path,
-    namespace: &str,
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> io::Result<Discovery> {
@@ -49,7 +41,7 @@ fn scan_default_ipc(
         }
         Ok(())
     };
-    let root = local.join(namespace);
+    let root = local.join("agyrs");
     let ipc = root.join("ipc");
     // Pin each parent before resolving the next component. Keep the guards until enumeration ends.
     let mut guards = Vec::with_capacity(3);
@@ -89,37 +81,28 @@ fn scan_default_ipc(
     Ok(sample)
 }
 
-pub(super) async fn run(
-    host: PerformanceHost,
-    as_json: bool,
-    cancel: CancellationToken,
-) -> Result<(String, i32), String> {
+pub(super) async fn run(as_json: bool, cancel: CancellationToken) -> Result<(String, i32), String> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    sample(host, local, as_json, cancel).await
+    sample(local, as_json, cancel).await
 }
 
 async fn sample(
-    host: PerformanceHost,
     local: Option<PathBuf>,
     as_json: bool,
     cancel: CancellationToken,
 ) -> Result<(String, i32), String> {
     let start = Instant::now();
-    let (name, kind, namespace) = match host {
-        PerformanceHost::Codex => ("codex", HostKind::Codex, "agyrs-codex"),
-        PerformanceHost::Antigravity => ("antigravity", HostKind::Antigravity, "agyrs"),
-    };
-    let inline = HostProfile::for_plugin_tool(kind, "batch_search").inline_max_bytes;
-    let read = HostProfile::for_plugin_tool(kind, "read_slices").inline_max_bytes;
+    let name = "antigravity";
+    let inline = HostProfile::for_plugin(HostKind::Antigravity).inline_max_bytes;
     let settings_valid = validate_output_settings().is_ok();
     let parallelism = std::thread::available_parallelism().ok().map(usize::from);
-    // An inherited override may belong to the other host. Only inspect the selected default.
+    // Report overrides without probing caller-supplied paths.
     let override_set = std::env::var_os("AGYRS_IPC_DIR").is_some_and(|s| !s.is_empty());
     let remaining = SAMPLE_BUDGET.saturating_sub(start.elapsed());
     let worker_cancel = cancel.clone();
     let outcome = run_blocking_cancellable(&cancel, Some(remaining), move || {
         let local = local.as_deref().ok_or(ErrorKind::Unsupported)?;
-        scan_default_ipc(local, namespace, start + SAMPLE_BUDGET, &worker_cancel)
+        scan_default_ipc(local, start + SAMPLE_BUDGET, &worker_cancel)
     })
     .await;
     let (status, discovery) = match outcome {
@@ -148,7 +131,7 @@ async fn sample(
                 "available_parallelism": parallelism,
                 "output_settings_valid": settings_valid,
                 "plugin_inline_max_bytes": inline,
-                "read_slices_max_bytes": read,
+                "read_slices_max_bytes": inline,
                 "ipc_dir_override_set": override_set,
                 "default_ipc_status": status,
                 "default_ipc": discovery,
@@ -161,7 +144,7 @@ async fn sample(
         let mut text = format!(
             "{name} performance sample  {elapsed} us (budget {budget} ms)\n\
              Available parallelism  {cpus}\n\
-             Plugin limits  inline {inline} B, read_slices {read} B, output settings valid={settings_valid}\n\
+             Plugin limits  inline {inline} B, read_slices {inline} B, output settings valid={settings_valid}\n\
              Default IPC directory  {status} (AGYRS_IPC_DIR set={override_set})"
         );
         if let Some(d) = discovery {
@@ -188,14 +171,10 @@ mod tests {
     #[tokio::test]
     async fn samples_only_selected_default_without_exposing_or_changing_files() {
         let local = std::env::temp_dir().join(format!("private-doctor-{}", Uuid::new_v4()));
-        let codex = local.join("agyrs-codex/ipc");
         let antigravity = local.join("agyrs/ipc");
-        fs::create_dir_all(&codex).unwrap();
-        fs::write(codex.join("session-12345.json"), "private contents").unwrap();
-        fs::write(codex.join("session-private.json"), "private").unwrap();
-        fs::create_dir(codex.join("session-456.json")).unwrap();
-        let probe = |host, json| sample(host, Some(local.clone()), json, CancellationToken::new());
-        let (missing, _) = probe(PerformanceHost::Antigravity, true).await.unwrap();
+        fs::create_dir_all(&local).unwrap();
+        let probe = |json| sample(Some(local.clone()), json, CancellationToken::new());
+        let (missing, _) = probe(true).await.unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&missing).unwrap()["performance"]["default_ipc_status"],
             "missing"
@@ -203,17 +182,14 @@ mod tests {
         assert!(!antigravity.exists());
         fs::create_dir_all(&antigravity).unwrap();
         fs::write(antigravity.join("supervisor-12345.json"), "private").unwrap();
-        for (host, name, kind, sessions) in [
-            (PerformanceHost::Codex, "codex", HostKind::Codex, 1),
-            (
-                PerformanceHost::Antigravity,
-                "antigravity",
-                HostKind::Antigravity,
-                0,
-            ),
-        ] {
-            let (json, exit) = probe(host, true).await.unwrap();
-            let (plain, plain_exit) = probe(host, false).await.unwrap();
+        fs::write(antigravity.join("session-private.json"), "private").unwrap();
+        fs::create_dir(antigravity.join("session-456.json")).unwrap();
+        for sessions in [0, 1] {
+            if sessions == 1 {
+                fs::write(antigravity.join("session-12345.json"), "private contents").unwrap();
+            }
+            let (json, exit) = probe(true).await.unwrap();
+            let (plain, plain_exit) = probe(false).await.unwrap();
             for output in [&json, &plain] {
                 assert!(output.len() < OUTPUT_LIMIT);
                 assert!(!output.contains("private"));
@@ -221,28 +197,28 @@ mod tests {
                 assert!(!output.contains('\\'));
             }
             let doc: Value = serde_json::from_str(&json).unwrap();
-            assert_eq!(doc["host"], name);
+            assert_eq!(doc["host"], "antigravity");
             assert_eq!(doc["ok"], validate_output_settings().is_ok());
             assert_eq!(exit, i32::from(!validate_output_settings().is_ok()));
             assert_eq!(exit, plain_exit);
             let perf = &doc["performance"];
             assert_eq!(
                 perf["read_slices_max_bytes"],
-                HostProfile::for_plugin_tool(kind, "read_slices").inline_max_bytes
+                HostProfile::for_plugin(HostKind::Antigravity).inline_max_bytes
             );
             assert!(perf["elapsed_us"].is_u64());
             assert_eq!(perf["default_ipc"]["session_files"], sessions);
-            assert!(plain.contains(name));
+            assert!(plain.contains("antigravity"));
             assert!(plain.contains(&format!("{sessions} session")));
         }
         assert_eq!(
-            fs::read_to_string(codex.join("session-12345.json")).unwrap(),
+            fs::read_to_string(antigravity.join("session-12345.json")).unwrap(),
             "private contents"
         );
         for i in 0..=ENTRY_LIMIT {
             fs::write(antigravity.join(format!("session-{i}.json")), "").unwrap();
         }
-        let (bounded, _) = probe(PerformanceHost::Antigravity, true).await.unwrap();
+        let (bounded, _) = probe(true).await.unwrap();
         let doc: Value = serde_json::from_str(&bounded).unwrap();
         let ipc = &doc["performance"]["default_ipc"];
         assert_eq!(ipc["entries_scanned"], ENTRY_LIMIT);
@@ -253,12 +229,10 @@ mod tests {
     #[tokio::test]
     async fn cancellation_deadline_and_nonlocal_paths_fail_closed() {
         let cancel = CancellationToken::new();
-        let expired = scan_default_ipc(Path::new(r"C:\private"), "agyrs", Instant::now(), &cancel);
+        let expired = scan_default_ipc(Path::new(r"C:\private"), Instant::now(), &cancel);
         assert_eq!(expired.unwrap_err().kind(), ErrorKind::TimedOut);
         let remote = PathBuf::from(r"\\private\share");
-        let (output, code) = sample(PerformanceHost::Codex, Some(remote), true, cancel.clone())
-            .await
-            .unwrap();
+        let (output, code) = sample(Some(remote), true, cancel.clone()).await.unwrap();
         assert_eq!(code, 1);
         assert!(!output.contains("private"));
         assert_eq!(
@@ -266,9 +240,7 @@ mod tests {
             "skipped"
         );
         cancel.cancel();
-        let (output, code) = sample(PerformanceHost::Codex, None, true, cancel)
-            .await
-            .unwrap();
+        let (output, code) = sample(None, true, cancel).await.unwrap();
         assert_eq!(code, 1);
         assert_eq!(
             serde_json::from_str::<Value>(&output).unwrap()["performance"]["default_ipc_status"],

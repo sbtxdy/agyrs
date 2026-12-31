@@ -10,9 +10,7 @@ mod tree;
 mod workspace;
 
 use agyrs_core::budget::{slice_utf8_bytes, truncate_with_byte_marker, truncate_with_byte_notice};
-use agyrs_core::limits::{
-    DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS, HostKind, HostProfile, MAX_SNAPSHOT_BYTES,
-};
+use agyrs_core::limits::{DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS, MAX_SNAPSHOT_BYTES};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -123,7 +121,6 @@ struct ProjectScan {
 async fn collect_project_and_tree(
     workspace_dir: &Path,
     timeout_ms: u64,
-    host: HostKind,
     filter_lsp: bool,
 ) -> ProjectScan {
     let budget = Duration::from_millis(timeout_ms.max(1));
@@ -140,7 +137,7 @@ async fn collect_project_and_tree(
                 subdirs.extend(tree::tree_subdir_names(&entries));
                 tree::prefetch_subdirs_parallel(&dir, &mut scan, subdirs, deadline);
             }
-            let rule_warning = rules_limit::workspace_rule_notice(host, &dir, &scan, deadline);
+            let rule_warning = rules_limit::workspace_rule_notice(&dir, &scan, deadline);
             let project = manifest::build_manifest_summary_from_scan(&dir, &mut scan, deadline);
             let layout = tree::format_two_level_tree_from_scan(&dir, &scan, &entries, deadline);
             let languages = if filter_lsp {
@@ -177,16 +174,8 @@ pub async fn build_workspace_snapshot_with_options(
     git_timeout_ms: u64,
     options: SnapshotOptions,
 ) -> Option<String> {
-    build_workspace_snapshot_inner(
-        workspace_dir,
-        &[],
-        max_bytes,
-        git_timeout_ms,
-        options,
-        None,
-        None,
-    )
-    .await
+    build_workspace_snapshot_inner(workspace_dir, &[], max_bytes, git_timeout_ms, options, None)
+        .await
 }
 
 fn resolve_cli_path() -> Option<String> {
@@ -308,7 +297,6 @@ async fn build_workspace_snapshot_inner(
     git_timeout_ms: u64,
     options: SnapshotOptions,
     lsp_summary: Option<&str>,
-    hook_host: Option<HostKind>,
 ) -> Option<String> {
     if max_bytes == 0 {
         return None;
@@ -326,11 +314,9 @@ async fn build_workspace_snapshot_inner(
         return None;
     }
 
-    let host = hook_host.unwrap_or_else(|| HostProfile::resolve("").kind);
     let collect = collect_project_and_tree(
         workspace_dir,
         scan_timeout_ms,
-        host,
         lsp_summary.is_some_and(languages::needs_filter),
     );
     let (git_summary, scan) = if options.stable_prefix_only {
@@ -377,13 +363,6 @@ async fn build_workspace_snapshot_inner(
         header.push_str("\nCLI: ");
         header.push_str(&cli_path);
     }
-    if hook_host == Some(HostKind::Codex) {
-        header.push_str(
-            "\nCode Mode: text(r.structuredContent?.text ?? r.content). Long: store(key,r) then load(key).\n\
-             Failed checks: separate disk state, diagnostic and cause. Receipt alone: say 'root cause unknown' and name missing evidence. Check diff and baseline before fixes.",
-        );
-    }
-
     // Emit static, high-reuse sections first and volatile Git state last to preserve KV-cache prefix.
     // Size the static prefix strictly from `max_bytes` alone (never inspecting `git_summary`) so
     // `full.starts_with(&stable)` always holds for any budget ceiling.
@@ -462,12 +441,6 @@ async fn run_session_start_with_env(
     };
 
     let options = resolve_snapshot_options(&payload, stable_env, subagent_env);
-    let host = if payload.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart") {
-        HostKind::Codex
-    } else {
-        HostKind::Antigravity
-    };
-
     let Some(mut snapshot) = build_workspace_snapshot_inner(
         &resolved.primary,
         &resolved.additional,
@@ -475,7 +448,6 @@ async fn run_session_start_with_env(
         DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS,
         options,
         lsp_summary,
-        Some(host),
     )
     .await
     else {
@@ -919,7 +891,6 @@ mod tests {
             500,
             SnapshotOptions::default(),
             None,
-            Some(HostKind::Antigravity),
         )
         .await
         .expect("snapshot at exact cap");
@@ -939,7 +910,6 @@ mod tests {
             500,
             SnapshotOptions::default(),
             None,
-            Some(HostKind::Antigravity),
         )
         .await
         .expect("snapshot above cap");
@@ -1228,17 +1198,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn codex_guidance_is_part_of_the_stable_prefix() {
-        let ws = TempDirGuard::new("codex-guidance");
+    async fn stable_prefix_omits_client_specific_tool_instructions() {
+        let ws = TempDirGuard::new("guidance");
         std::fs::write(ws.path().join("README.md"), "# Sample").unwrap();
-        let input = json!({"cwd": ws.path(), "hook_event_name": "SessionStart"}).to_string();
-        let stable = run_session_start_with_env(&input, Some("1"), false, None).await;
-        let full = run_session_start_with_env(&input, Some("0"), false, None).await;
-        let prefix = extract_system_message(&stable).unwrap();
-        assert!(prefix.contains("text(r.structuredContent?.text ?? r.content)"));
-        assert!(prefix.contains("root cause unknown"));
-        assert!(extract_system_message(&full).unwrap().starts_with(&prefix));
-
         let other = json!({"workspacePaths": [ws.path()]}).to_string();
         let raw = run_session_start_from_stdin(&other).await;
         let other_prefix = extract_system_message(&raw).unwrap();

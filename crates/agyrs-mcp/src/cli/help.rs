@@ -60,12 +60,6 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              \n\
              Reads SessionStart hook JSON from stdin and writes fail-open Antigravity (`injectSteps`) JSON to stdout.",
         ),
-        "hook-codex" => Some(
-            "Usage: agyrs hook-codex [EVENT]\n\
-             Reads a Codex SessionStart, UserPromptSubmit, PreToolUse or PostToolUse event from stdin.\n\
-             Pass the registered EVENT to identify the phase even if stdin is truncated.\n\
-             Records one apply_patch transaction per workspace root; returns Codex hook JSON.",
-        ),
         "hook-pre-tool" => Some(
             "Usage: agyrs hook-pre-tool\n\
              \n\
@@ -581,19 +575,19 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
             "Usage: agyrs schema [TOOL|--skills|--manifest] [--host HOST] [--pretty[=true|false]]\n\
              \n\
              Prints single-source MCP tool JSON schemas without starting Tokio.\n\
-             Accepts a bare or host-qualified MCP name (agyrs_agyrs_batch_search, mcp__agyrs__inspect) or a CLI subcommand (search).\n\
+             Accepts a bare or host-qualified MCP name (agyrs_agyrs_batch_search) or a CLI subcommand (search).\n\
              With no [TOOL], prints {\"tools\":[...]} for all enabled tools in registration order.\n\
              \n\
              Options:\n\
                --skills/--manifest       Print skill content or compiled registry metadata as JSON\n\
-               --host <HOST>            Preview codex, antigravity or generic. A mcp__agyrs__ name implies codex unless overridden.\n\
+               --host <HOST>            Preview antigravity or generic.\n\
                --pretty[=true|false]    Pretty-print indented JSON (default: compact single-line JSON)\n\
                -h, --help               Show this help\n\
              \n\
              Examples:\n\
                agyrs schema\n\
                agyrs schema batch_search\n\
-               agyrs schema --host codex job_wait\n\
+               agyrs schema --host antigravity inspect\n\
                agyrs schema agyrs_agyrs_batch_search --pretty=true\n\
                agyrs schema search --pretty",
         ),

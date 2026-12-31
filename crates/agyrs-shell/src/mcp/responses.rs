@@ -7,12 +7,12 @@ use crate::jobs::StreamSelection;
 use crate::shared::error_code::{ErrorCode, all_batch_items_rejected};
 use crate::shared::present::{PresentOptions, present_value, wrap_tool_result};
 use crate::shared::settings::{
-    configured_preview_bytes, configured_structured_content, use_compact,
+    configured_preview_bytes, is_structured_content_enabled, use_compact,
 };
 use agyrs_core::budget::{
     json_string_encoded_len, mcp_result_wire_len, slice_prefix_for_json_budget,
 };
-use agyrs_core::limits::{HostKind, HostProfile};
+use agyrs_core::limits::HostProfile;
 use serde_json::{Map, Value, json};
 
 mod batch;
@@ -26,14 +26,10 @@ pub(crate) fn resolve_compact_text_budget(
     (compact_enabled && !structured_enabled).then_some(preview_bytes.min(inline_max_bytes))
 }
 
-fn include_structured(host: HostProfile) -> bool {
-    configured_structured_content().unwrap_or(host.kind != HostKind::Codex)
-}
-
 pub fn compact_text_budget(host: HostProfile) -> Option<usize> {
     resolve_compact_text_budget(
         use_compact(None),
-        include_structured(host),
+        is_structured_content_enabled(),
         configured_preview_bytes(),
         host.inline_max_bytes,
     )
@@ -490,7 +486,7 @@ pub(crate) fn tool_read_ok_json(
     wrap_tool_result_for_host(
         presented,
         false,
-        include_structured(host),
+        is_structured_content_enabled(),
         host,
         forward_paged,
     )
@@ -600,6 +596,7 @@ pub(crate) fn tool_error_json_for_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agyrs_core::limits::HostKind;
 
     #[test]
     fn tool_invalid_params_matches_sdk_format_without_structured_content() {
@@ -716,7 +713,7 @@ mod tests {
     #[test]
     fn host_wrapper_fits_dense_content_and_preserves_log_continuation() {
         let host = HostProfile {
-            kind: HostKind::Codex,
+            kind: HostKind::Antigravity,
             inline_max_bytes: 4_096,
         };
         let presented = present_mcp_payload(

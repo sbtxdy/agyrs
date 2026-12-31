@@ -13,13 +13,15 @@ import {
 } from './support.mjs'
 
 test('host profile aligns advertised and actual code and compact shell budgets', options, async t => {
-  for (const [name, limit, eager] of [
-    ['codex-mcp-client', 16384, ['batch_search', 'apply_edits', 'read_slices', 'exec']],
+  const genericEager = ['batch_search', 'apply_edits', 'read_slices', 'exec']
+  for (const [name, limit, eager, override = null] of [
+    ['codex-mcp-client', 9800, genericEager],
     ['Antigravity', 10200, []],
-    ['other', 9800, ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'exec']],
+    ['other', 9800, genericEager],
+    ['other', 16384, genericEager, '16384'],
   ]) {
     const { client, dir } = await connect(t, [], tmpdir(), {
-      AGYRS_MAX_INLINE_BYTES: null, AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: null,
+      AGYRS_MAX_INLINE_BYTES: override, AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: null,
       AGYRS_SHELL_STRUCTURED_CONTENT: '0', AGYRS_SHELL_COMPACT_DEFAULT: '1',
     }, name)
     const { tools } = await client.listTools()
@@ -38,14 +40,9 @@ test('host profile aligns advertised and actual code and compact shell budgets',
     writeFileSync(join(dir, 'budget.txt'), lines)
     const read = await call(client, 'read_slices', { cwd: dir, slices: [{ path: 'budget.txt' }] })
     assert.equal(read.isError, undefined, text(read))
-    if (name === 'codex-mcp-client') {
-      assert.match(read.structuredContent.text, /405:abc/)
-      assert.equal(read.structuredContent.complete, true)
-      assert.match(text(read), /structuredContent\.text/)
-    } else {
-      assert.equal(read.structuredContent.text, undefined)
-      assert.equal(text(read).includes('405:abc'), false, name)
-    }
+    assert.equal(read.structuredContent.text, undefined)
+    assert.equal(text(read).includes('405:abc'), limit > 12000, name)
+    assert.equal(read.structuredContent.complete, limit > 12000, name)
     assert.ok(Buffer.byteLength(JSON.stringify(read)) <= limit)
     const result = await call(client, 'exec', { cwd: dir, command: "printf '%012000d' 0" })
     const payload = JSON.parse(text(result))
@@ -56,15 +53,17 @@ test('host profile aligns advertised and actual code and compact shell budgets',
     const blocked = await call(client, 'exec', { cwd: dir, command: 'git push origin main' })
     const approval = JSON.parse(text(blocked))
     assert.equal(approval.error_code, 'HOST_APPROVAL_REQUIRED')
-    const expected = { 'codex-mcp-client': 'exec_command', Antigravity: 'run_command', other: 'host approval flow' }
-    assert.ok(approval.hint.includes(expected[name]), approval.hint)
+    const expected = name === 'Antigravity' ? 'run_command' : 'host approval flow'
+    assert.ok(approval.hint.includes(expected), approval.hint)
   }
 })
 
 test('MCP limits a bare source page only when the file already needs pagination', options, async t => {
-  for (const host of ['codex', 'Antigravity']) {
+  for (const [host, cap, firstPage] of [
+    ['generic', null, 4096], ['Antigravity', null, 4096], ['Antigravity', '32768', 2560],
+  ]) {
     const { client, dir } = await connect(t, [], tmpdir(), {
-      AGYRS_MAX_INLINE_BYTES: null, AGYRS_OUTPUT_PROFILE: host === 'codex' ? 'adaptive' : null,
+      AGYRS_MAX_INLINE_BYTES: cap, AGYRS_OUTPUT_PROFILE: 'adaptive',
     }, host)
     const path = 'source.rs'
     const lines = Array.from({ length: 1000 }, (_, i) => '// row ' + (i + 1) + ' ' + 'x'.repeat(40))
@@ -80,8 +79,7 @@ test('MCP limits a bare source page only when the file already needs pagination'
     writeFileSync(join(dir, path), lines.join('\n'))
     const first = await read({ path })
     assert.equal(first.complete, false)
-    assert.ok(Buffer.byteLength(first.body) <= 4096)
-    if (host === 'codex') assert.ok(Buffer.byteLength(first.body) <= 2560)
+    assert.ok(Buffer.byteLength(first.body) <= firstPage)
     const shown = first.body.match(/^\d+:\/\/ row /gm).length
     const next = first.cursor.arguments.slices[0]
     assert.equal(next.start_line, shown + 1)
@@ -99,15 +97,14 @@ test('MCP limits a bare source page only when the file already needs pagination'
 })
 
 test('opt-in read budget keeps short slices, extends only for a complete page and respects overrides', options, async t => {
-  for (const name of ['codex-mcp-client', 'Antigravity']) {
+  for (const settings of [{ AGYRS_OUTPUT_PROFILE: 'adaptive' }, { AGYRS_READ_EXPAND: '1' }]) {
     const { client, dir } = await connect(t, [], tmpdir(), {
-      AGYRS_MAX_INLINE_BYTES: name === 'Antigravity' ? '32768' : null,
-      AGYRS_OUTPUT_PROFILE: 'adaptive', AGYRS_LSP_DISABLE: '1',
-    }, name)
+      AGYRS_MAX_INLINE_BYTES: '32768', AGYRS_LSP_DISABLE: '1', ...settings,
+    }, 'Antigravity')
     const { tools } = await client.listTools()
     const max = tool => tools.find(entry => entry.name === tool).inputSchema.properties.max_chars.maximum
     assert.equal(max('read_slices'), 32768)
-    assert.equal(max('batch_search'), name === 'Antigravity' ? 32768 : 16384)
+    assert.equal(max('batch_search'), 32768)
     const slices = []
     for (let i = 0; i < 12; i++) {
       const path = `片段${i}.rs`
@@ -120,8 +117,7 @@ test('opt-in read budget keeps short slices, extends only for a complete page an
       assert.equal(result.isError, undefined, text(result))
       const body = toolText(result)
       const bytes = Buffer.byteLength(JSON.stringify(result))
-      if (name === 'codex-mcp-client') assert.doesNotMatch(text(result), /sample-|padding/)
-      else assert.equal(result.structuredContent.text, undefined)
+      assert.equal(result.structuredContent.text, undefined)
       return { body, bytes, ...result.structuredContent }
     }
     const first = await read({ slices })
@@ -136,15 +132,13 @@ test('opt-in read budget keeps short slices, extends only for a complete page an
     assert.ok(!paged.complete && paged.cursor && paged.bytes <= 24576)
     const capped = await read({ slices: [{ path }], max_chars: 900 })
     assert.ok(!capped.complete && capped.cursor && Array.from(capped.body).length <= 900)
-    if (name === 'codex-mcp-client') {
-      const preview = await call(client, 'apply_edits', editRequest(dir, { dry_run: true }))
-      assert.equal(preview.structuredContent.write, 'preview')
-      assert.match(preview.structuredContent.text, /subject\.txt/)
-      assert.doesNotMatch(text(preview), /subject\.txt/)
-    }
+    const preview = await call(client, 'apply_edits', editRequest(dir, { dry_run: true }))
+    assert.equal(preview.structuredContent.write, 'preview')
+    assert.match(text(preview), /subject\.txt/)
+    assert.equal(preview.structuredContent.text, undefined)
   }
   for (const [host, cap, expected] of [
-    ['Antigravity', '4096', 4096], ['Antigravity', null, 10200], ['codex', '65536', 65536],
+    ['Antigravity', '4096', 4096], ['Antigravity', null, 10200], ['generic', '65536', 65536],
   ]) {
     const { client } = await connect(t, [], tmpdir(), {
       AGYRS_MAX_INLINE_BYTES: cap, AGYRS_OUTPUT_PROFILE: 'adaptive',
@@ -156,8 +150,8 @@ test('opt-in read budget keeps short slices, extends only for a complete page an
   }
 })
 
-test('both hosts can replay discovery and recovery examples against real files', options, async t => {
-  for (const host of ['codex', 'Antigravity']) {
+test('Generic and Antigravity can replay discovery and recovery examples against real files', options, async t => {
+  for (const host of ['generic', 'Antigravity']) {
     const { client, dir } = await connect(t, ['--read-only'], tmpdir(), {}, host)
     mkdirSync(join(dir, 'src'))
     writeFileSync(join(dir, 'src/main.ts'), "import { value } from './lib'\nexport const result = value\n")
@@ -172,19 +166,13 @@ test('both hosts can replay discovery and recovery examples against real files',
     assert.match(searchProps.queries.items.properties.exclude_tests.description, /Omit for renames or all references/)
     assert.match(descriptionOf('batch_search'), /topic glob.*literal text.*old and new names.*\[scope L/)
     assert.match(descriptionOf('batch_search'), /queries\[\]\.enclosing:true.*[Oo]mit definition_body/)
-    if (host === 'codex') {
-      assert.match(client.instructions, /topic globs and literal text together/)
-      assert.match(descriptionOf('batch_search'), /topic globs.*queries\[\]\.path.*production-only call chains/)
-    } else {
-      assert.doesNotMatch(descriptionOf('batch_search'), /topic globs.*production-only call chains/)
-    }
+    assert.doesNotMatch(descriptionOf('batch_search'), /topic globs.*production-only call chains/)
     assert.match(descriptionOf('batch_search'), /broad text\/regex.*repo or directory.*queries\[\]\.context_lines:0.*missing symbols\/ranges/)
     assert.match(descriptionOf('batch_search'), /Batch independent queries.*change terms or scope.*definition_body:true/)
     assert.match(descriptionOf('batch_search'), /queries\[\]\.definition_body:true.*queries\[\]\.enclosing_role:"def"/)
     assert.match(descriptionOf('batch_search'), /queries\[\]\.definition_body:true.*\[def\].*\[ref in /)
     assert.match(descriptionOf('read_slices'), /Batch symbols\/ranges.*Fill gaps only/)
     assert.match(descriptionOf('read_slices'), /[Oo]ne call across files/)
-    if (host === 'codex') assert.match(client.instructions, /one read_slices.*symbols per file.*slice per range/)
     assert.match(descriptionOf('quick_outline'), /Skip if source suffices.*one turn/)
     for (const [name, expected] of [
       ['batch_search', /src\/config\.ts/],
@@ -202,8 +190,7 @@ test('both hosts can replay discovery and recovery examples against real files',
         const search = tools.find(tool => tool.name === 'batch_search')
         assert.ok(search.description.includes(JSON.stringify(example)))
         assert.match(search.description, /All calls: check aliases/)
-        if (host === 'codex') assert.match(search.description, /analyze\(action=symbol_refs,symbol,def_file\)/)
-        else assert.doesNotMatch(search.description, /symbol_refs/)
+        assert.doesNotMatch(search.description, /symbol_refs/)
       }
       const result = await call(client, name, { ...example, cwd: dir })
       assert.equal(result.isError, undefined, toolText(result))
@@ -226,8 +213,8 @@ test('both hosts can replay discovery and recovery examples against real files',
   }
 })
 
-test('search and outline omit unavailable analyze routes on both hosts', options, async t => {
-  for (const host of ['codex', 'Antigravity']) {
+test('search and outline omit unavailable analyze routes on Generic and Antigravity', options, async t => {
+  for (const host of ['generic', 'Antigravity']) {
     const { client } = await connect(t, ['--tools', 'batch_search,quick_outline'], tmpdir(), {}, host)
     const { tools } = await client.listTools()
     assert.doesNotMatch(client.instructions ?? '', /analyze|symbol_refs|task_context|pack_context/)
@@ -240,9 +227,8 @@ test('search and outline omit unavailable analyze routes on both hosts', options
   }
 })
 
-test('Codex pinned references show distant aliases and separate namesakes in one call', options, async t => {
-  const { client, dir } = await connect(t, ['--read-only'], tmpdir(), {}, 'codex')
-  assert.match(client.instructions, /analyze\(action=symbol_refs,symbol,def_file\).*exclude_tests=true/)
+test('pinned references show distant aliases and separate namesakes in one call', options, async t => {
+  const { client, dir } = await connect(t, ['--read-only'])
   writeFileSync(join(dir, 'maths.py'), 'def compute(x): return x\n')
   writeFileSync(join(dir, 'remote.py'), 'from maths import compute as calc\n' + '\n'.repeat(40) + 'print(calc(1))\n')
   writeFileSync(join(dir, 'module.py'), 'import maths as m\nprint(m.compute(2))\n')
@@ -262,67 +248,58 @@ test('Codex pinned references show distant aliases and separate namesakes in one
   assert.equal(body.match(/remote\.py:1\b/g)?.length, 1)
 })
 
-test('paired repair runs share scoped tools and deliver the first deduplicated reply', options, async t => {
+test('Antigravity repair runs scope tools and deliver the first deduplicated reply', options, async t => {
   const launch = spawnSync(process.execPath, ['tests/phase1-workflows.mjs', '--host-args'], {
     cwd: root, encoding: 'utf8', windowsHide: true,
   })
   assert.equal(launch.status, 0, launch.stderr)
-  const { codex, agy } = JSON.parse(launch.stdout)
-  const server = 'plugins.agyrs@agyrs-local.mcp_servers.agyrs'
   const actions = ['checkpoint', 'apply_edits', 'exec']
-  const tools = JSON.parse(codex[3].split('=')[1])
-  assert.deepEqual(codex, [
-    '--sandbox', 'workspace-write', '-c', server + '.enabled_tools=' + JSON.stringify(tools),
-    ...actions.flatMap(name => ['-c', server + '.tools.' + name + '.approval_mode="approve"']),
-  ])
+  const tools = [
+    'analyze', 'inspect', 'batch_search', 'quick_outline', 'read_slices', 'changes',
+    'trace', 'log_read', 'verify_delta', ...actions,
+  ]
   const denied = ['rename_symbol', 'code_actions', 'exec_batch']
   const rule = name => 'mcp(agyrs_agyrs/' + name + ')'
   const permissions = { allow: tools.map(rule), deny: denied.map(rule) }
-  assert.deepEqual(agy, ['--mode', 'accept-edits', '--settings', JSON.stringify({ permissions })])
-  for (const host of ['codex', 'Antigravity']) {
-    const { client, dir } = await connect(t, host === 'codex' ? FULL_TOOLS_ARG : [], tmpdir(), {
-      AGYRS_OUTPUT_PROFILE: host === 'codex' ? 'adaptive' : null, AGYRS_SHELL_STRUCTURED_CONTENT: '0',
-    }, host)
-    const listed = (await client.listTools()).tools
-    if (host === 'Antigravity') {
-      assert.deepEqual(listed.map(tool => tool.name).sort(), [...tools, ...denied].sort())
-      const description = name => listed.find(tool => tool.name === name).description
-      assert.match(description('batch_search'), /analyze.*task_context.*query.*first/)
-      assert.match(description('read_slices'), /cursor\.arguments.*resume request/)
-    } else {
-      assert.ok(client.instructions.includes('text(r.structuredContent?.text ?? r.content)'))
-    }
-    const enabled = listed.filter(tool => tools.includes(tool.name))
-    assert.deepEqual(enabled.map(tool => tool.name).sort(), [...tools].sort())
-    assert.deepEqual(enabled.filter(tool => !tool.annotations.readOnlyHint).map(tool => tool.name).sort(), [...actions].sort())
-    const path = 'lib.rs'
-    const lines = Array.from({ length: 380 }, (_, i) => '// line ' + (i + 1))
-    lines[0] = 'fn read_header() {}'
-    writeFileSync(join(dir, path), lines.join('\n'))
-    const run = async (name, args) => {
-      const result = await call(client, name, { cwd: dir, ...args })
-      const body = toolText(result)
-      assert.equal(result.isError, undefined, body)
-      return body
-    }
-    assert.match(await run('analyze', { action: 'task_context', query: 'read_header' }), /lib\.rs:1/)
-    const request = { dedup: true, slices: [{ path, start_line: 1, end_line: 380 }] }
-    const first = await run('read_slices', request)
-    assert.deepEqual(first.match(/^\d+:.*$/gm), lines.map((line, i) => (i + 1) + ':' + line))
-    assert.match(await run('read_slices', request), /Unchanged/)
-    assert.match(await run('checkpoint', { action: 'list' }), /Checkpoints/)
-    assert.match(await run('apply_edits', editRequest(dir, { dry_run: true })), /0 files modified/)
-    const check = await shell(client, 'exec', { cwd: dir, command: 'echo agyrs-ok' })
-    assert.equal(check.exit_code, 0)
-    assert.equal(check.stdout.trim(), 'agyrs-ok')
+  assert.deepEqual(JSON.parse(launch.stdout), {
+    agy: ['--mode', 'accept-edits', '--settings', JSON.stringify({ permissions })],
+  })
+  const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_SHELL_STRUCTURED_CONTENT: '0' }, 'Antigravity')
+  const listed = (await client.listTools()).tools
+  assert.deepEqual(listed.map(tool => tool.name).sort(), [...tools, ...denied].sort())
+  const description = name => listed.find(tool => tool.name === name).description
+  assert.match(description('batch_search'), /analyze.*task_context.*query.*first/)
+  assert.match(description('read_slices'), /cursor\.arguments.*resume request/)
+  const enabled = listed.filter(tool => tools.includes(tool.name))
+  assert.deepEqual(enabled.map(tool => tool.name).sort(), [...tools].sort())
+  assert.deepEqual(enabled.filter(tool => !tool.annotations.readOnlyHint).map(tool => tool.name).sort(), [...actions].sort())
+  const path = 'lib.rs'
+  const lines = Array.from({ length: 380 }, (_, i) => '// line ' + (i + 1))
+  lines[0] = 'fn read_header() {}'
+  writeFileSync(join(dir, path), lines.join('\n'))
+  const run = async (name, args) => {
+    const result = await call(client, name, { cwd: dir, ...args })
+    const body = toolText(result)
+    assert.equal(result.isError, undefined, body)
+    return body
   }
+  assert.match(await run('analyze', { action: 'task_context', query: 'read_header' }), /lib\.rs:1/)
+  const request = { dedup: true, slices: [{ path, start_line: 1, end_line: 380 }] }
+  const first = await run('read_slices', request)
+  assert.deepEqual(first.match(/^\d+:.*$/gm), lines.map((line, i) => (i + 1) + ':' + line))
+  assert.match(await run('read_slices', request), /Unchanged/)
+  assert.match(await run('checkpoint', { action: 'list' }), /Checkpoints/)
+  assert.match(await run('apply_edits', editRequest(dir, { dry_run: true })), /0 files modified/)
+  const check = await shell(client, 'exec', { cwd: dir, command: 'echo agyrs-ok' })
+  assert.equal(check.exit_code, 0)
+  assert.equal(check.stdout.trim(), 'agyrs-ok')
 })
 
-test('Codex adaptive errors keep the message and edit receipt within the response budget', options, async t => {
+test('Antigravity adaptive errors keep the message and edit receipt within the response budget', options, async t => {
   for (const limit of [1024, 16384]) {
     const { client, dir } = await connect(t, ['--profile', 'code'], tmpdir(), {
       AGYRS_OUTPUT_PROFILE: 'adaptive', AGYRS_MAX_INLINE_BYTES: String(limit),
-    }, 'codex')
+    }, 'Antigravity')
     const error = await call(client, 'apply_edits', editRequest(dir, { verify: 'echo unavailable' }))
     assert.equal(error.isError, true)
     assert.match(text(error), /Command execution is disabled/)
@@ -344,17 +321,17 @@ test('invalid output profiles stop schema and MCP startup with a usage error', o
   }
 })
 
-test('Codex receives code text alongside cursors, trace evidence and edit receipts', options, async t => {
+test('MCP returns code text alongside cursors, trace evidence and edit receipts', options, async t => {
   const { client, dir } = await connect(t, ['--profile', 'code'], tmpdir(), {
-    AGYRS_HOST_PROFILE: 'codex', AGYRS_LSP_DISABLE: '1',
+    AGYRS_HOST_PROFILE: 'antigravity', AGYRS_LSP_DISABLE: '1',
   })
   const path = 'entry.rs'
   writeFileSync(join(dir, path), 'fn start() { mid(); mid(); }\nfn mid() { end(); }\nfn end() {}\n')
   const read = async (name, args) => {
     const result = await call(client, name, { cwd: dir, ...args })
     assert.equal(result.isError, undefined, text(result))
-    assert.equal(result.structuredContent.text, text(result), name)
-    return result.structuredContent
+    assert.equal(result.structuredContent.text, undefined, name)
+    return { ...result.structuredContent, text: text(result) }
   }
   const slices = [{ path }]
   const initial = await read('read_slices', { slices })
@@ -374,13 +351,13 @@ test('Codex receives code text alongside cursors, trace evidence and edit receip
   const denied = await call(client, 'apply_edits', editRequest(dir, { format: true }))
   assert.equal(denied.isError, true)
   assert.equal(denied.structuredContent.write, 'none')
-  assert.equal(denied.structuredContent.text, text(denied))
-  assert.match(denied.structuredContent.text, /format/i)
+  assert.equal(denied.structuredContent.text, undefined)
+  assert.match(text(denied), /format/i)
 })
 
-test('Codex dense pages preserve every line across the wire limit', options, async t => {
+test('MCP dense pages preserve every line across the wire limit', options, async t => {
   const limit = 4096
-  const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_MAX_INLINE_BYTES: String(limit) }, 'codex')
+  const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_MAX_INLINE_BYTES: String(limit) }, 'Antigravity')
   const path = 'dense.txt'
   const lines = Array.from({ length: 170 }, (_, index) => `line-${index} 猫🐾 "\\quoted\\"`)
   writeFileSync(join(dir, path), lines.join('\n') + '\n')
@@ -390,7 +367,8 @@ test('Codex dense pages preserve every line across the wire limit', options, asy
     const result = await call(client, 'read_slices', { cwd: dir, ...args })
     assert.equal(result.isError, undefined, text(result))
     assert.ok(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: page, result })) <= limit)
-    const { text: body, cursor, complete } = result.structuredContent
+    const { cursor, complete } = result.structuredContent
+    const body = text(result)
     for (const match of body.matchAll(/^\d+:(.+)$/gmu)) seen.push(match[1])
     if (complete) break
     assert.equal(cursor.tool, 'read_slices')
@@ -400,9 +378,9 @@ test('Codex dense pages preserve every line across the wire limit', options, asy
   assert.deepEqual(seen, lines)
 })
 
-test('Codex replays spilled search pages and next_results without losing or repeating hits', options, async t => {
+test('MCP replays spilled search pages and next_results without losing or repeating hits', options, async t => {
   const limit = 4096
-  const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_MAX_INLINE_BYTES: String(limit) }, 'codex')
+  const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_MAX_INLINE_BYTES: String(limit) }, 'Antigravity')
   const path = 'dense.rs'
   const lines = Array.from({ length: 96 }, (_, i) =>
     `pub fn search_item_${i}() -> &'static str { "中文 🐾 C:\\\\src\\\\quoted\\\\example.rs" }`,
@@ -416,7 +394,7 @@ test('Codex replays spilled search pages and next_results without losing or repe
     assert.ok(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result })) <= limit)
     const page = result.structuredContent
     // A spill read prefixes each search row with its line number in the spill file.
-    for (const [, number, code] of page.text.matchAll(/^(?:\d+:)?[ \t]*(\d+): (.+)$/gmu)) {
+    for (const [, number, code] of text(result).matchAll(/^(?:\d+:)?[ \t]*(\d+): (.+)$/gmu)) {
       assert.equal(Number(number), seen.length + 1)
       seen.push(code)
     }
@@ -447,7 +425,7 @@ test('Codex replays spilled search pages and next_results without losing or repe
 test('explicit host, budget, eager and code permissions take precedence over client identity', options, async t => {
   const { client, dir } = await connect(t, ['--profile', 'code', '--eager-tools', 'analyze'], tmpdir(), {
     AGYRS_HOST_PROFILE: 'generic', AGYRS_MAX_INLINE_BYTES: '4096',
-  }, 'codex')
+  }, 'Antigravity')
   const { tools } = await client.listTools()
   assert.equal(tools.find(tool => tool.name === 'read_slices').inputSchema.properties.max_chars.maximum, 4096)
   assert.deepEqual(tools.filter(tool => tool._meta?.['anthropic/alwaysLoad']).map(tool => tool.name), ['analyze'])
@@ -465,8 +443,8 @@ test('explicit host, budget, eager and code permissions take precedence over cli
   assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
 })
 
-test('both hosts return short definitions and fill the remaining gaps in one mixed read', options, async t => {
-  for (const host of ['codex', 'Antigravity']) {
+test('Generic and Antigravity return short definitions and fill the remaining gaps in one mixed read', options, async t => {
+  for (const host of ['generic', 'Antigravity']) {
     const { client, dir } = await connect(t, ['--read-only'], tmpdir(), {}, host)
     writeFileSync(join(dir, 'values.rs'), [
       'fn scale(x: u8) -> u8 {', '    x * 3', '}',
@@ -511,8 +489,8 @@ test('both hosts return short definitions and fill the remaining gaps in one mix
   }
 })
 
-test('both hosts identify same-named Rust methods without dropping references', options, async t => {
-  for (const host of ['codex', 'Antigravity']) {
+test('Generic and Antigravity identify same-named Rust methods without dropping references', options, async t => {
+  for (const host of ['generic', 'Antigravity']) {
     const { client, dir } = await connect(t, ['--read-only'], tmpdir(), {}, host)
     writeFileSync(join(dir, 'queue.rs'), [
       'impl Queue {', '    fn push(&self) {}', '}',
@@ -536,8 +514,8 @@ test('both hosts identify same-named Rust methods without dropping references', 
   }
 })
 
-test('both hosts show a shared Rust parameter list once and keep call sites intact', options, async t => {
-  for (const host of ['codex', 'Antigravity']) {
+test('Generic and Antigravity show a shared Rust parameter list once and keep call sites intact', options, async t => {
+  for (const host of ['generic', 'Antigravity']) {
     const { client, dir } = await connect(t, ['--read-only'], tmpdir(), {}, host)
     const path = 'worker.rs'
     writeFileSync(join(dir, path), [
@@ -563,8 +541,8 @@ test('both hosts show a shared Rust parameter list once and keep call sites inta
   }
 })
 
-test('contextual hits supply file revisions for strict edits on both hosts', options, async t => {
-  for (const host of ['codex', 'Antigravity']) {
+test('contextual hits supply file revisions for strict edits on Generic and Antigravity', options, async t => {
+  for (const host of ['generic', 'Antigravity']) {
     const { client, dir } = await connect(t, [], tmpdir(), {}, host)
     const path = 'feature.rs'
     const source = '\uFEFF// 示例\r\nfn before() {}\r\n'
@@ -620,7 +598,7 @@ test('search and analysis distinguish lexical, static and partial results', opti
 })
 
 test('stateless MCP 2026 negotiates host from the first tools/list and keeps it stable', options, t => {
-  const frames = ['codex', 'other'].map((name, index) => JSON.stringify({
+  const frames = ['Antigravity', 'other'].map((name, index) => JSON.stringify({
     jsonrpc: '2.0', id: index + 1, method: 'tools/list', params: { _meta: {
       'io.modelcontextprotocol/protocolVersion': '2026-07-28',
       'io.modelcontextprotocol/clientInfo': { name, version: '1' },
@@ -628,7 +606,7 @@ test('stateless MCP 2026 negotiates host from the first tools/list and keeps it 
   }))
   const state = mkdtempSync(join(tmpdir(), 'agyrs-stateless-'))
   t.after(() => rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }))
-  for (const [profile, limit] of [[null, 16384], ['adaptive', 32768]]) {
+  for (const profile of [null, 'adaptive']) {
     const env = buildIsolatedEnv(state, {
       AGYRS_SESSION_IPC: '0', AGYRS_OUTPUT_PROFILE: profile,
     })
@@ -638,7 +616,7 @@ test('stateless MCP 2026 negotiates host from the first tools/list and keeps it 
     assert.equal(child.status, 0, child.stderr)
     const replies = child.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line))
     assert.equal(replies.length, 2)
-    for (const { result } of replies) assert.equal(result.tools[0].inputSchema.properties.max_chars.maximum, limit)
+    for (const { result } of replies) assert.equal(result.tools[0].inputSchema.properties.max_chars.maximum, 10200)
   }
 })
 
@@ -712,30 +690,28 @@ test('prefix budget counts rendered headers and instructions but excludes on-dem
   assert.equal(result.status, 0, result.stderr)
   const { report } = JSON.parse(result.stdout)
   assert.deepEqual(report.turn0Summary, report.profiles.antigravity.turn0Summary)
-  for (const [name, count, rule] of [
-    ['antigravity', 15, 'plugin/rules/AGENTS.windows.md'],
-    ['antigravity-code', 11, 'plugin/rules/AGENTS.windows-code.md'],
-    ['codex', 19, null],
+  for (const [name, count, rule, eager] of [
+    ['antigravity', 15, 'plugin/rules/AGENTS.windows.md', ['apply_edits', 'batch_search', 'exec', 'read_slices']],
+    ['antigravity-code', 11, 'plugin/rules/AGENTS.windows-code.md', ['apply_edits', 'batch_search', 'read_slices']],
   ]) {
     const { mcp, skills, sessionStart, turn0Summary } = report.profiles[name]
     assert.equal(mcp.toolCount, count)
-    assert.equal(sessionStart.hook, name === 'codex' ? 'hook-codex SessionStart' : 'session-start')
-    assert.ok(mcp.allBytes > mcp.eagerBytes && mcp.eagerBytes > 0)
+    assert.equal(sessionStart.hook, 'session-start')
+    assert.deepEqual(mcp.eagerTools.sort(), eager)
+    assert.ok(mcp.allBytes > mcp.eagerBytes)
+    assert.ok(mcp.eagerBytes > 0)
     assert.equal(mcp.hostMeasuredBytes, null)
+    assert.equal(turn0Summary.eagerToolsBytes, mcp.eagerBytes)
     assert.equal(turn0Summary.budgetedSchemaBytes, mcp.eagerBytes)
-    const expected = ['apply_edits', 'batch_search', 'read_slices']
-    if (name !== 'codex') expected.push('quick_outline')
-    if (name !== 'antigravity-code') expected.push('exec')
-    assert.deepEqual(mcp.eagerTools.sort(), expected.sort())
     assert.ok(mcp.deterministic && sessionStart.deterministic && mcp.instructionsBytes > 0)
     const headers = Object.values(skills.files).reduce((sum, file) => sum + file.frontmatterBytes, 0)
     assert.ok(headers > 0 && skills.bodyBytes > headers)
     assert.equal(turn0Summary.skillFrontmatterBytes, headers)
-    assert.equal(turn0Summary.totalBytes, (rule ? report.rules[rule].bytes : 0) + headers +
+    assert.equal(turn0Summary.totalBytes, report.rules[rule].bytes + headers +
       mcp.instructionsBytes + mcp.eagerBytes + sessionStart.stableBytes)
   }
   for (const [name, count, eager] of [
-    ['antigravity-read-only', 9, ['batch_search', 'quick_outline', 'read_slices']],
+    ['antigravity-read-only', 9, ['batch_search', 'read_slices']],
     ['antigravity-filtered', 3, ['apply_edits', 'batch_search']],
   ]) {
     const { mcp, turn0Summary } = report.profiles[name]
@@ -798,8 +774,8 @@ test('host profile scopes skill guides across CLI export, prompts and resources'
   for (const [clientName, hostEnv, args, required, forbidden] of [
     ['Antigravity', 'antigravity', ['--profile', 'code'], [/## Read-only CLI fallbacks/, /`edit_file` \/ `write_file`/], [/Codex/, /agyrs-codex/, /apply_patch/, /exec_command/, /tests: "zero"/]],
     ['Antigravity', 'antigravity', [], [/`run_command`/, /AGYRS_SHELL_SCRUB_ENV=0/, /tests: "zero"/], [/Codex/, /apply_patch/, /exec_command/]],
-    ['codex-mcp-client', 'codex', FULL_TOOLS_ARG, [/In Codex, discover deferred tools/, /`exec_command`/, /`apply_patch`/, /AGYRS_SHELL_SCRUB_ENV=1/, /`job_wait`/,
-      /`agyrs inspect`/, /`agyrs exec_batch`/, /`agyrs job_wait`/, /`720:`/, /structuredContent\.text/], [/Antigravity/, /`run_command`/, /`manage_task`/, /`read_file`/]],
+    ['generic', 'generic', FULL_TOOLS_ARG, [/`job_wait`/, /HOST_APPROVAL_REQUIRED/],
+      [/Antigravity/, /Codex/, /exec_command/, /run_command/, /manage_task/, /read_file/]],
   ]) {
     const { client, dir, state } = await connect(t, args, tmpdir(), {}, clientName)
     const exported = spawnSync(executable, ['schema', '--skills', ...args], {
@@ -815,7 +791,7 @@ test('host profile scopes skill guides across CLI export, prompts and resources'
       assert.doesNotMatch(codeGuide, /symbol_refs/)
       assert.match(codeGuide, /search for the symbol and its aliases/)
     } else {
-      assert.match(codeGuide, /All calls: .*symbol_refs.*def_file.*exclude_tests:true/)
+      assert.match(codeGuide, /All calls: .*aliases.*symbol_refs.*def_file/)
     }
     const hasGuides = hostEnv !== 'antigravity'
     assert.equal('prompts' in client.serverCapabilities, hasGuides)
@@ -896,7 +872,7 @@ test('retired job_write returns a migration hint', options, async t => {
   assert.match(text(retired), /job_start|exec/)
 })
 
-test('default profile exposes 15 model tools, 5 eager, and 2 guides; --profile code --read-only drops edit-shell guide', options, async t => {
+test('default profile exposes 15 model tools, 4 eager, and 2 guides; --profile code --read-only drops edit-shell guide', options, async t => {
   const { client: defaultClient } = await connect(t)
   const listed = (await defaultClient.listTools()).tools
   assert.deepEqual(
@@ -905,7 +881,7 @@ test('default profile exposes 15 model tools, 5 eager, and 2 guides; --profile c
   )
   assert.deepEqual(
     listed.filter(tool => tool._meta?.['anthropic/alwaysLoad'] === true).map(tool => tool.name),
-    ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'exec'],
+    ['batch_search', 'apply_edits', 'read_slices', 'exec'],
   )
   assert.deepEqual(
     (await defaultClient.listPrompts()).prompts.map(p => p.name),

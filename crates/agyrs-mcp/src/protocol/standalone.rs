@@ -287,7 +287,7 @@ impl McpHandler for McpServer {
             } else {
                 Vec::new()
             };
-            let host = self.host_profile().for_tool(&name);
+            let host = self.host_profile();
             let overrides = ToolCallOverrides {
                 inline_max_bytes: Some(host.inline_max_bytes),
                 read_soft_bytes: host.read_soft_bytes(&name),
@@ -342,7 +342,7 @@ mod tests {
             "anthropic/alwaysLoad":true, "anthropic/other":1, "example/keep":true
         }});
         let server = McpServer::new(tools);
-        for kind in [HostKind::Generic, HostKind::Codex, HostKind::Antigravity] {
+        for kind in [HostKind::Generic, HostKind::Antigravity] {
             let host = HostProfile {
                 kind,
                 inline_max_bytes: kind.inline_default(),
@@ -362,10 +362,9 @@ mod tests {
                     .find(|item| item["name"] == name)
                     .expect("tool")
             };
-            let read = host.for_tool("read_slices");
             assert_eq!(
                 tool("read_slices")["inputSchema"]["properties"]["max_chars"]["maximum"],
-                read.inline_max_bytes
+                host.inline_max_bytes
             );
             let edit = &tool("apply_edits")["inputSchema"]["properties"];
             assert!(edit.get("verify").is_none() && edit.get("format").is_none());
@@ -389,9 +388,9 @@ mod tests {
         server.on_client_info("");
         server.on_client_info("   ");
         assert_eq!(server.host_profile().kind, HostKind::Generic);
-        server.on_client_info("codex-mcp-client");
-        assert_eq!(server.host_profile().kind, HostKind::Codex);
         server.on_client_info("antigravity");
-        assert_eq!(server.host_profile().kind, HostKind::Codex);
+        assert_eq!(server.host_profile().kind, HostKind::Antigravity);
+        server.on_client_info("other");
+        assert_eq!(server.host_profile().kind, HostKind::Antigravity);
     }
 }
