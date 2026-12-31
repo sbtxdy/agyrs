@@ -1141,14 +1141,13 @@ test("derived IPC/file-write catalogs and WRITE_TOOL_SSOT_LOCKSTEP catch missing
   const goodTools = `fn rejected_before_dispatch(name: &str) { if crate::protocol::is_file_write_tool(name) {} }`;
   const goodConn = `let can_apply = match requested_tool { Some(t) if crate::protocol::is_file_write_tool(t) => true, _ => false };`;
   const goodClient = `if crate::protocol::is_file_write_tool(req.tool_name) {}`;
-  const goodSupervisor = `let ok = agyrs_mcp::protocol::is_file_write_tool(bare) || bare == "checkpoint";`;
   const goodCli = [
     { tool: "apply_edits", rel: "cli/apply.rs", text: "let b = super::options::has_env_write_dir_policy();" },
     { tool: "rename_symbol", rel: "cli/rename_symbol.rs", text: "let b = super::options::has_env_write_dir_policy();" },
     { tool: "code_actions", rel: "cli/semantic.rs", text: "let b = !inspect && super::options::has_env_write_dir_policy();" },
   ];
   assert.deepEqual(
-    checkIpcAndWriteToolsLockstep(ssot, goodConn, goodClient, goodProto, goodTools, goodCli, goodSupervisor),
+    checkIpcAndWriteToolsLockstep(ssot, goodConn, goodClient, goodProto, goodTools, goodCli),
     []
   );
 
@@ -1159,30 +1158,24 @@ test("derived IPC/file-write catalogs and WRITE_TOOL_SSOT_LOCKSTEP catch missing
     goodClient,
     goodProto,
     goodTools,
-    goodCli,
-    goodSupervisor
+    goodCli
   );
   assert.ok(
     missingIpc.some((i) => i.rule === "IPC_FORWARDABLE_LOCKSTEP" && i.location.includes("lsp_status")),
     JSON.stringify(missingIpc)
   );
 
-  // Reordered hardcoded write-tool slice or supervisor cancellation drift
+  // Reordered hardcoded write-tool slice drift
   const reorderedSliceClient = checkIpcAndWriteToolsLockstep(
     ssot,
     goodConn,
     `let ok = &["code_actions", "apply_edits", "rename_symbol"].contains(&req.tool_name);`,
     goodProto,
     goodTools,
-    goodCli,
-    `let ok = matches!(bare, "apply_edits" | "checkpoint" | "rename_symbol");`
+    goodCli
   );
   assert.ok(
     reorderedSliceClient.some((i) => i.rule === "WRITE_TOOL_SSOT_LOCKSTEP" && i.location.includes("client.rs")),
-    JSON.stringify(reorderedSliceClient)
-  );
-  assert.ok(
-    reorderedSliceClient.some((i) => i.rule === "WRITE_TOOL_SSOT_LOCKSTEP" && i.location.includes("supervisor/protocol.rs")),
     JSON.stringify(reorderedSliceClient)
   );
 
@@ -1197,8 +1190,7 @@ test("derived IPC/file-write catalogs and WRITE_TOOL_SSOT_LOCKSTEP catch missing
       goodCli[0],
       { tool: "rename_symbol", rel: "cli/rename_symbol.rs", text: "let b = std::env::var_os(ENV_READ_ONLY_DIRS).is_some();" },
       goodCli[2],
-    ],
-    goodSupervisor
+    ]
   );
   assert.ok(
     rawBypassCli.some((i) => i.rule === "WRITE_CLI_POLICY_BYPASS" && i.location.includes("rename_symbol.rs")),
@@ -1212,8 +1204,7 @@ test("derived IPC/file-write catalogs and WRITE_TOOL_SSOT_LOCKSTEP catch missing
     goodClient,
     goodProto,
     goodTools,
-    goodCli,
-    goodSupervisor
+    goodCli
   );
   assert.ok(
     missingNewWriteCli.some((i) => i.rule === "WRITE_TOOL_SSOT_LOCKSTEP" && i.location.includes("format_file")),

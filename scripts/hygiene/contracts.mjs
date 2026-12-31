@@ -327,7 +327,6 @@ export function checkIpcAndWriteToolsLockstep(
   protocolSrc,
   codeToolsSrc,
   writeCliSources,
-  supervisorProtoSrc = null,
   standaloneSrc = null
 ) {
   const issues = [];
@@ -431,9 +430,6 @@ export function checkIpcAndWriteToolsLockstep(
   ];
   if (standaloneSrc !== null) {
     checkedModules.push(["crates/agyrs-mcp/src/protocol/standalone.rs", prodOf(standaloneSrc)]);
-  }
-  if (supervisorProtoSrc !== null) {
-    checkedModules.push(["crates/agyrs-app/src/supervisor/protocol.rs", prodOf(supervisorProtoSrc)]);
   }
   for (const [rel, prod] of checkedModules) {
     if (!/\bis_file_write_tool\s*\(/.test(prod)) {

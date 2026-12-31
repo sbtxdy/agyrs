@@ -447,20 +447,20 @@ export function checkDocDriftAndOrphans(managedDocFiles) {
 const STALE_DOC_PATTERNS = [
   {
     // Retired supervisor settings and commands must not reappear as active
-    // configuration examples. Migration notes in the contract, changelog and
-    // configuration reference are intentionally allowed to mention them.
+    // configuration examples. Migration notes in the changelog, configuration
+    // reference and plugin guide are intentionally allowed to mention them.
     re: /\bAGYRS_HOT_RELOAD\s*=\s*[01]\b|`(?:agyrs(?:\.exe)?\s+reload(?:\s+[^`]*)?)`/i,
-    exclude: new Set(["specs/REFACTOR_V6.md", "CHANGELOG.md", "docs/configuration.md", "plugin/README.md"]),
+    exclude: new Set(["CHANGELOG.md", "docs/configuration.md", "plugin/README.md"]),
     fix: "Remove retired hot-reload configuration and `agyrs reload` examples. Start a new session after plugin sync finishes to load the replacement binary.",
   },
   {
     re: /Manage jobs[^\n]*`job_write`|在同一连接上管理作业[^\n]*`job_write`/i,
-    exclude: new Set(["specs/REFACTOR_V6.md", "CHANGELOG.md", "docs/configuration.md"]),
+    exclude: new Set(["CHANGELOG.md", "docs/configuration.md"]),
     fix: "Remove `job_write` from active tool lists. Use `job_start`, `job_wait`, `job_list`, `job_kill` and `log_read`.",
   },
   {
     re: /\b`?dep_graph`? maps imports,\s*`?repo_map`? ranks files\b/i,
-    exclude: new Set(["specs/REFACTOR_V6.md", "CHANGELOG.md"]),
+    exclude: new Set(["CHANGELOG.md"]),
     fix: "Remove the retired `repo_map` action from active skill guidance. Use `task_context`, `dep_graph`, `quick_outline` and `pack_context`.",
   },
   {

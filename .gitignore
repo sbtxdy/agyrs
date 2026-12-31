@@ -1,5 +1,4 @@
 /target/
-/target-wave4-slim/
 **/*.rs.bk
 .DS_Store
 Thumbs.db

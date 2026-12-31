@@ -163,7 +163,6 @@ async function runCli() {
           text: getRsFile(path.join(ROOT, "crates", "agyrs-mcp", "src", "cli", "semantic.rs")).raw,
         },
       ],
-      null,
       getRsFile(path.join(ROOT, "crates", "agyrs-mcp", "src", "protocol", "standalone.rs")).raw
     )
   );
