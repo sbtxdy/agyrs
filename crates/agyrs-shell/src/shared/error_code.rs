@@ -43,19 +43,12 @@ define_error_codes! {
     CwdRequired => "CWD_REQUIRED",
     SpawnFailed => "SPAWN_FAILED",
     BatchFailFast => "BATCH_FAIL_FAST",
-    BatchDepFailed => "BATCH_DEP_FAILED",
     BatchDeadline => "BATCH_DEADLINE",
     ExecFailed => "EXEC_FAILED",
     ExecQueueTimeout => "EXEC_QUEUE_TIMEOUT",
     ExecCancelled => "EXEC_CANCELLED",
     TooManyJobs => "TOO_MANY_JOBS",
-    ProcessReadyTimeout => "PROCESS_READY_TIMEOUT",
     JobNotFound => "JOB_NOT_FOUND",
-    JobNotInteractive => "JOB_NOT_INTERACTIVE",
-    JobStdinClosed => "JOB_STDIN_CLOSED",
-    JobWriteTimeout => "JOB_WRITE_TIMEOUT",
-    JobWriteQueueFull => "JOB_WRITE_QUEUE_FULL",
-    JobWriteFailed => "JOB_WRITE_FAILED",
     LogNotFound => "LOG_NOT_FOUND",
     ServerClosed => "SERVER_CLOSED",
     Cancelled => "CANCELLED",
@@ -83,11 +76,6 @@ impl ErrorCode {
     pub const fn is_tool_level_error(self) -> bool {
         match self {
             Self::JobNotFound
-            | Self::JobNotInteractive
-            | Self::JobStdinClosed
-            | Self::JobWriteTimeout
-            | Self::JobWriteQueueFull
-            | Self::JobWriteFailed
             | Self::LogNotFound
             | Self::CwdRequired
             | Self::InvalidCwd
@@ -109,9 +97,7 @@ impl ErrorCode {
             | Self::ServerClosed
             | Self::HostApprovalRequired => true,
             Self::BatchFailFast
-            | Self::BatchDepFailed
             | Self::BatchDeadline
-            | Self::ProcessReadyTimeout
             | Self::Cancelled
             | Self::FileLockQueryFailed => false,
         }

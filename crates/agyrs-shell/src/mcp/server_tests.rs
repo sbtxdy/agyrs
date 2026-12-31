@@ -1786,7 +1786,7 @@ async fn tool_level_errors_return_is_error_true_while_nonzero_exit_stays_false()
                 .await;
             assert!(
                 timeout_res.get("isError").is_none(),
-                "ProcessReadyTimeout must not set isError: {timeout_res}"
+                "a readiness wait timeout must not set isError: {timeout_res}"
             );
             let timeout_body: Value =
                 serde_json::from_str(timeout_res["content"][0]["text"].as_str().unwrap()).unwrap();
