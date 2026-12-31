@@ -1,12 +1,13 @@
 <#
 .SYNOPSIS
-    Build once, install and verify Antigravity and Codex by default.
+    Build, install and verify the Antigravity plugin by default.
 .DESCRIPTION
     Stage and replace bin/agyrs.exe, render mcp_config.json and hooks.json, and sync skills and routing rules.
-    -HostTarget selects a single host. -InstallCodex:$false limits Codex to the marketplace.
-    -SkipShell selects Antigravity code-only. -Verify checks existing installs without writing.
+    Explicit -HostTarget Antigravity, -SkipShell, -SkipSkills or -ReadPreviewLines keeps
+    the basic installation checks without running the full Node.js verification.
+    -SkipShell selects Antigravity code-only. -Verify checks the existing installation without writing.
     -ReadPreviewLines N opts Antigravity read_file into previews. Use 0 to disable.
-    This option selects Antigravity unless -HostTarget All is explicit. Custom hooks stay untouched.
+    Custom hooks stay untouched.
     -BinaryPath selects an existing engine. With -Verify its SHA-256 must match the selected installation.
     -ToolLoading lazy removes per-tool eager settings; -ToolLoading eager enables preloading.
 #>
@@ -30,7 +31,7 @@ param(
     [switch]$DryRun,
     [switch]$Verify,
     [ValidateSet("Antigravity", "Codex", "All")]
-    [string]$HostTarget = "All",
+    [string]$HostTarget = "Antigravity",
     [string]$CodexDir = "",
     [switch]$InstallCodex,
     [string]$ReadPreviewLines
@@ -38,6 +39,9 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+if ($HostTarget -ne 'Antigravity' -or $PSBoundParameters.ContainsKey('CodexDir') -or $PSBoundParameters.ContainsKey('InstallCodex')) {
+    throw 'Codex plugin support has been retired. Remove -HostTarget Codex/All, -CodexDir and -InstallCodex to sync Antigravity.'
+}
 . (Join-Path $PSScriptRoot "build-snapshot.ps1")
 . (Join-Path $PSScriptRoot "test-guards.ps1")
 . (Join-Path $PSScriptRoot "sync-destination.ps1")
@@ -49,14 +53,8 @@ if ($ExplicitReadPreview) {
     if ($ReadPreviewLines -cnotmatch '\A(?:0|[1-9][0-9]{0,19})\z' -or -not [uint64]::TryParse($ReadPreviewLines, [ref]$count)) {
         throw '-ReadPreviewLines requires a positive decimal integer, or 0 to disable.'
     }
-    if ($HostTarget -eq 'Codex') { throw '-ReadPreviewLines applies only to Antigravity.' }
 }
-if (-not $PSBoundParameters.ContainsKey('HostTarget') -and ($SkipShell -or $SkipSkills -or $ExplicitReadPreview)) {
-    $HostTarget = 'Antigravity'
-}
-if (-not $PSBoundParameters.ContainsKey('InstallCodex')) {
-    $InstallCodex = $HostTarget -ne 'Antigravity'
-}
+$VerifyAfterSync = -not ($PSBoundParameters.ContainsKey('HostTarget') -or $SkipShell -or $SkipSkills -or $ExplicitReadPreview)
 
 $RetiredSkillDirs = @("agyrs-recon", "agyrs-atomic-refactor", "agyrs-cli", "agyrs-shell")
 
@@ -235,7 +233,7 @@ function Invoke-PluginEngine {
             '"' + ($_ -replace '(\\+)$', '$1$1') + '"'
         }) -join ' '
     }
-    # Use the target registration or the engine defaults, even in a Codex terminal.
+    # Isolate probes from the caller session, including when testing a v1 engine.
     $childEnv = $start.EnvironmentVariables
     foreach ($key in @('AGYRS_IPC_ENDPOINT', 'AGYRS_IPC_TOKEN', 'CODEX_THREAD_ID', 'AGYRS_SESSION_ID')) {
         $childEnv.Remove($key)
@@ -276,24 +274,14 @@ function Read-ToolManifest {
         throw "Cannot read schema --manifest from $Image. Rebuild agyrs or pass -BinaryPath with a compatible engine."
     }
     $catalog = $probe.Stdout | ConvertFrom-Json
-    if ($catalog.schema_version -ne 1 -or -not $catalog.tools.Count) { throw 'Unsupported agyrs schema --manifest.' }
+    if ($catalog.schema_version -notin 1, 2 -or -not $catalog.tools.Count) { throw 'Unsupported agyrs schema --manifest.' }
     if ($catalog.inline_max_bytes.antigravity -notmatch '^[1-9][0-9]*$') {
         throw 'Invalid Antigravity inline byte limit in agyrs schema --manifest.'
     }
     if (@($catalog.tools | Where-Object {
-        $_.default_eager -isnot [bool] -or $_.codex_eager -isnot [bool]
+        $_.default_eager -isnot [bool]
     }).Count) { throw 'Invalid eager flags in agyrs schema --manifest.' }
     $names = @($catalog.tools.name)
-    # Earlier v1 engines used the full catalog for Codex. Never broaden an explicit list.
-    if (-not $catalog.PSObject.Properties['codex_default_tools']) {
-        $catalog | Add-Member -NotePropertyName codex_default_tools -NotePropertyValue $names
-    }
-    $codexDefaults = $catalog.codex_default_tools
-    if ($codexDefaults -isnot [array] -or -not $codexDefaults.Count -or
-        $codexDefaults.Count -ne @($codexDefaults | Select-Object -Unique).Count -or
-        @($codexDefaults | Where-Object { $_ -isnot [string] -or $names -cnotcontains $_ }).Count) {
-        throw 'Invalid codex_default_tools in agyrs schema --manifest.'
-    }
     $code = @($catalog.tools | Where-Object engine -eq 'code' | ForEach-Object name)
     $shell = @($catalog.tools | Where-Object engine -eq 'shell' | ForEach-Object name)
     $denied = @($catalog.tools | Where-Object { -not $_.read_only } | ForEach-Object name)
@@ -308,17 +296,17 @@ function Read-ToolManifest {
         @($catalog.ipc_only_code_tools | Where-Object { $_ -notin $catalog.cli_only_tools }).Count) {
         throw 'Inconsistent tool profiles or permissions in agyrs schema --manifest.'
     }
-    # Check the lists against individual flags before the installer uses either host's defaults.
+    # Check the lists against individual flags before the installer uses the defaults.
     $eager = @($catalog.tools | Where-Object default_eager | ForEach-Object name)
     $expected = [ordered]@{
         default_eager_tools = @($eager | Where-Object { $catalog.profiles.all -ccontains $_ })
         code_eager_tools = @($eager | Where-Object { $catalog.profiles.code -ccontains $_ })
         shell_eager_tools = @($eager | Where-Object { $shell -ccontains $_ })
-        codex_eager_tools = @($catalog.tools | Where-Object { $_.codex_eager -and $codexDefaults -ccontains $_.name } | ForEach-Object name)
     }
     foreach ($field in $expected.Keys) {
         $list = $catalog.PSObject.Properties[$field]
-        if ($null -eq $list -or $list.Name -cne $field -or $list.Value -isnot [array] -or -not $list.Value.Count -or
+        if ($null -eq $list -or $list.Name -cne $field -or $list.Value -isnot [array] -or
+            -not $list.Value.Count -or
             @($list.Value | Where-Object { $_ -isnot [string] }).Count -or
             -not (Test-SameStringSet $list.Value $expected[$field])) {
             throw "Inconsistent $field in agyrs schema --manifest."
@@ -396,17 +384,6 @@ function Test-ReadPreviewEngine {
 
 function Assert-AntigravityVerifyTarget {
     if ($agPlan.Kind -eq 'New') { throw "Antigravity plugin not installed at $PluginDir" }
-    if ($HostTarget -eq 'All') {
-        # Keep the legacy engine mismatch diagnostic without launching either
-        # binary before both targets are known to be complete installations.
-        $codexEngine = Join-Path $CodexDir 'plugins\agyrs\bin\agyrs.exe'
-        Watch-SyncPath $agPlan $TargetExe
-        Watch-SyncPath $marketPlan $codexEngine
-        if ([IO.File]::Exists($TargetExe) -and [IO.File]::Exists($codexEngine) -and
-            $agPlan.Expected[$TargetExe] -ne $marketPlan.Expected[$codexEngine]) {
-            throw 'Antigravity and Codex have different engine binaries. Run sync-plugin.ps1 to update both.'
-        }
-    }
     if ($agPlan.Kind -ne 'Antigravity') {
         throw "Missing Antigravity plugin manifest at $PluginDir. Complete the upgrade before verification."
     }
@@ -415,51 +392,16 @@ function Assert-AntigravityVerifyTarget {
 
 # Identity and containment are prerequisites in every mode. No installation
 # directory, sync lock or recovery area has been created at this point.
-if ($HostTarget -ne 'Codex') {
-    $agPlan = New-SyncPlan $PluginDir 'Antigravity local'
-    foreach ($path in @($TargetManifestPath, $TargetHooksConfig, $TargetMcpConfig, $TargetInstallManifest)) {
-        Watch-SyncPath $agPlan $path
-    }
+$agPlan = New-SyncPlan $PluginDir 'Antigravity local'
+foreach ($path in @($TargetManifestPath, $TargetHooksConfig, $TargetMcpConfig, $TargetInstallManifest)) {
+    Watch-SyncPath $agPlan $path
 }
-if ($HostTarget -ne "Antigravity") {
-    if (-not $CodexDir) {
-        if ($env:LOCALAPPDATA -notmatch '^(?:[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+)') {
-            throw 'Set LOCALAPPDATA to an absolute path or specify -CodexDir.'
-        }
-        $CodexDir = Join-Path $env:LOCALAPPDATA 'agyrs\codex-marketplace'
-    }
-    $CodexDir = Resolve-CallerAbsolutePath -InputPath $CodexDir -BaseDir $CallerCwd
-    if ($SkipShell -or $SkipSkills) { throw "Codex requires the full plugin. Use -HostTarget Antigravity for partial sync." }
-    . (Join-Path $PSScriptRoot "sync-codex.ps1")
-    try {
-        $marketPlan = New-SyncPlan $CodexDir 'Codex marketplace' -Marketplace
-        if ($HostTarget -eq 'All') { Connect-SyncPlans $agPlan $marketPlan }
-        foreach ($name in @('.agents\plugins\marketplace.json', 'plugins\agyrs\hooks\hooks.json', 'plugins\agyrs\.codex-plugin\plugin.json')) {
-            Watch-SyncPath $marketPlan (Join-Path $CodexDir $name)
-        }
-        if ($Verify -and $marketPlan.Kind -ne 'Codex') { throw "Codex plugin not installed at $CodexDir" }
-        if ($Verify -and $HostTarget -eq 'All') { Assert-AntigravityVerifyTarget }
-        Test-CodexDestination
-        if ($Verify -or $DryRun) {
-            Sync-CodexMarketplace
-            if ($HostTarget -eq "Codex") { return }
-        }
-    } catch {
-        if ($Verify) { Write-CodexChecks 'failed' $null }
-        throw
-    }
-} elseif ($InstallCodex -or $CodexDir) {
-    throw "Select -HostTarget Codex or All to use Codex options."
-}
-if ($HostTarget -ne 'Codex') {
-    if ($Verify -and $HostTarget -eq 'Antigravity') { Assert-AntigravityVerifyTarget }
-    if ($ExplicitReadPreview -or -not $Verify) { $hooksPlan = Get-AntigravityHookPlan }
-}
+if ($Verify) { Assert-AntigravityVerifyTarget }
+if ($ExplicitReadPreview -or -not $Verify) { $hooksPlan = Get-AntigravityHookPlan }
 
 function Test-AntigravityInstall {
     param([switch]$LocalOnly)
     if (-not $LocalOnly) { Assert-SyncReady $agPlan }
-    if ($HostTarget -eq 'All' -and -not $LocalOnly) { Assert-SyncReady $marketPlan }
     if (-not (Test-Path -LiteralPath $VerifyScriptPath -PathType Leaf)) {
         throw "Install verification script not found: $VerifyScriptPath"
     }
@@ -492,7 +434,7 @@ if ($Verify) {
     Test-AntigravityInstall
     return
 }
-if ($HostTarget -eq 'All' -and -not $DryRun -and -not (Get-Command node -ErrorAction SilentlyContinue)) {
+if ($VerifyAfterSync -and -not $DryRun -and -not (Get-Command node -ErrorAction SilentlyContinue)) {
     throw 'Node.js is required to verify the Antigravity installation.'
 }
 
@@ -809,25 +751,30 @@ function Read-ToolSelection {
     }
 }
 
-# Restore quick_outline only for the stock registrations that omitted it.
-# Leave explicit selections, read-only profiles and custom tool metadata alone.
+# Only migrate the old stock registrations when the manifest drops just quick_outline.
+# Explicit selections, read-only profiles and custom tool metadata stay untouched.
 function Test-PreviousEagerDefaults($Server) {
     $settings = Get-ConfigField $Server tools
-    if ($null -eq $settings -or $null -ne $settings.PSObject.Properties["quick_outline"]) { return $false }
+    if ($null -eq $settings -or $null -eq $settings.PSObject.Properties["quick_outline"]) { return $false }
     $selection = Read-ToolSelection $Server
     if ($selection.HasExplicitTools -or $selection.HasExplicitEager -or $selection.ReadOnly) { return $false }
-    $defaults = switch ($selection.Profile) {
-        "all" { $ToolManifest.default_eager_tools }
-        "code" { $ToolManifest.code_eager_tools }
+    $previous = @("batch_search", "apply_edits", "quick_outline", "read_slices")
+    switch -CaseSensitive ($selection.Profile) {
+        "all" {
+            $previous += "exec"
+            $defaults = $ToolManifest.default_eager_tools
+        }
+        "code" { $defaults = $ToolManifest.code_eager_tools }
         default { return $false }
     }
-    if ($defaults -cnotcontains "quick_outline") { return $false }
+    if (-not (Test-SameStringSet -A ($defaults + "quick_outline") -B $previous)) { return $false }
     $entries = @($settings.PSObject.Properties)
-    $previous = @($defaults | Where-Object { $_ -cne "quick_outline" })
     if (-not (Test-SameStringSet -A @($entries | ForEach-Object Name) -B $previous)) { return $false }
     foreach ($entry in $entries) {
-        $flag = Get-ConfigField $entry.Value eager
-        if ($flag -isnot [bool] -or -not $flag -or @($entry.Value.PSObject.Properties).Count -ne 1) { return $false }
+        if ($null -eq $entry.Value) { return $false }
+        $fields = @($entry.Value.PSObject.Properties)
+        if ($fields.Count -ne 1 -or $fields[0].Name -cne "eager" -or
+            $fields[0].Value -isnot [bool] -or -not $fields[0].Value) { return $false }
     }
     return $true
 }
@@ -947,15 +894,15 @@ function Render-McpConfigJson {
             $updatedSelection = $true
         }
         $settings = Get-ConfigField $unified tools
+        if (Test-PreviousEagerDefaults $unified) {
+            $settings.PSObject.Properties.Remove("quick_outline")
+            $updatedSelection = $true
+        }
         foreach ($name in $RemovedMcpTools) {
             if ($null -ne $settings -and $null -ne $settings.PSObject.Properties[$name]) {
                 $settings.PSObject.Properties.Remove($name)
                 $updatedSelection = $true
             }
-        }
-        if (Test-PreviousEagerDefaults $unified) {
-            $settings | Add-Member -NotePropertyName quick_outline -NotePropertyValue ([pscustomobject]@{ eager = $true })
-            $updatedSelection = $true
         }
         if (-not $override) {
             if ($correctCommand -and -not $updatedSelection) { return $null }
@@ -1385,8 +1332,6 @@ try {
         if ($LASTEXITCODE -ne 0 -or $candidateVersion.Trim() -ne "agyrs $pluginVersion") {
             throw "The candidate binary version does not match plugin.json ($pluginVersion)."
         }
-        # In dual-host mode reject an incompatible engine before replacing either installation.
-        if ($HostTarget -ne 'Antigravity') { $codexCandidate = Read-CodexCandidate $ReleaseExe -Skills }
         if ($HasCargoToml -and -not $SkipChecks) {
             Invoke-Step 'Repository hygiene & boundary guard' {
                 node scripts/check-hygiene.mjs --agyrs-bin $ReleaseExe
@@ -1398,11 +1343,7 @@ try {
         return
     }
 
-    $ToolManifest = if (-not $DryRun -and $HostTarget -ne 'Antigravity') {
-        $codexCandidate.ToolManifest
-    } else {
-        Read-ToolManifest $ReleaseExe
-    }
+    $ToolManifest = Read-ToolManifest $ReleaseExe
     $DefaultInlineBytes = [string]$ToolManifest.inline_max_bytes.antigravity
     $DefaultCodeTools = @($ToolManifest.profiles.'code+verify')
     $DefaultCodeEagerTools = @($ToolManifest.code_eager_tools)
@@ -1415,7 +1356,7 @@ try {
     if (-not $ExplicitShellTools) { $ShellTools = $DefaultShellTools -join ',' }
     if (-not $ExplicitShellEager) { $ShellEagerTools = $DefaultShellEagerTools -join ',' }
 
-    # Validate shell inputs before replacing either installation.
+    # Validate shell inputs before replacing the installation.
     $ShellToolList = Split-UniqueCsv -Csv $ShellTools
     if ($PSBoundParameters.ContainsKey("ShellTools") -and $ShellToolList.Count -eq 0) {
         throw "-ShellTools requires at least one valid tool name (got '$ShellTools'). Valid tools: $($ValidShellTools -join ', ')"
@@ -1442,7 +1383,7 @@ try {
 
     $DefaultGitBash = "C:\Program Files\Git\usr\bin\bash.exe"
     $template = Get-Content -LiteralPath $SourceMcpTemplate -Raw -Encoding UTF8 | ConvertFrom-Json
-    $existingConfig = if ($HostTarget -ne "Codex" -and (Test-Path -LiteralPath $TargetMcpConfig)) {
+    $existingConfig = if (Test-Path -LiteralPath $TargetMcpConfig) {
         $installed = Read-InstallConfig $TargetMcpConfig
         $parent = $installed
         foreach ($name in @('mcpServers', 'agyrs')) {
@@ -1481,7 +1422,7 @@ try {
     $ruleName = 'AGENTS.md'
     $destRule = Join-Path $TargetRulesDir $ruleName
     $hasRuleTemplate = Test-Path -LiteralPath $EffectiveRulePath -PathType Leaf
-    if ($hasRuleTemplate -and $HostTarget -ne 'Codex') {
+    if ($hasRuleTemplate) {
         $ruleText = Get-RenderedRule $EffectiveRulePath $candidateSelection
         $ruleHash = Get-BytesSha256Hex ([Text.Encoding]::UTF8.GetBytes($ruleText))
         if (-not $SkipRules) {
@@ -1577,14 +1518,10 @@ try {
         } else {
             Write-Host '[DryRun] Antigravity disk version: missing.'
         }
-        if ($HostTarget -eq 'All') { Write-Host '[DryRun] Would verify Antigravity and compare both engines' }
+        if ($VerifyAfterSync) { Write-Host '[DryRun] Would verify Antigravity' }
         return
     }
 
-    if ($HostTarget -eq "Codex") {
-        Sync-CodexMarketplace -Candidate $codexCandidate
-        return
-    }
     # The profile flag is specific to the unified host. An older code-only image must fail here.
     $probeArgs = @("--profile", $candidateSelection.Profile)
     if ($candidateSelection.HasExplicitTools) { $probeArgs += @("--tools", ($candidateSelection.Enabled -join ",")) }
@@ -1762,15 +1699,9 @@ try {
             $agPlan.Expected[$TargetInstallManifest] = $manifestItem.After
         }
         Write-Host "==> Wrote install manifest -> $TargetInstallManifest (bundle=$($bundleFp.bundle_sha256.Substring(0, 12)))" -ForegroundColor Cyan
-        if ($HostTarget -eq "All") { Test-AntigravityInstall -LocalOnly }
+        if ($VerifyAfterSync) { Test-AntigravityInstall -LocalOnly }
     }
-    if ($HostTarget -eq "All") {
-        Sync-CodexMarketplace -Candidate $codexCandidate -BeforePublish {
-            Invoke-SyncPlan $agPlan $validateAntigravity
-        }
-    } else {
-        Invoke-SyncPlan $agPlan $validateAntigravity
-    }
+    Invoke-SyncPlan $agPlan $validateAntigravity
 } finally {
     Pop-Location
 }

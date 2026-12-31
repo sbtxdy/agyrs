@@ -65,15 +65,14 @@ export function readToolManifest(binary) {
 
 export function parseToolManifest(data) {
   const invalid = field => { throw new Error(`Invalid agyrs schema --manifest field: ${field}`); };
-  if (data?.schema_version !== 1) invalid("schema_version");
+  if (![1, 2].includes(data?.schema_version)) invalid("schema_version");
   const { tools, profiles, inline_max_bytes: limits } = data;
   if (!Array.isArray(tools) || !tools.length) invalid("tools");
   for (const tool of tools) {
     if (typeof tool?.name !== "string" || !/^[a-z][a-z0-9_]*$/.test(tool.name) ||
         !["code", "shell"].includes(tool.engine) ||
         !(tool.cli_subcommand === null || (typeof tool.cli_subcommand === "string" && /^[a-z][a-z0-9-]*$/.test(tool.cli_subcommand))) ||
-        typeof tool.read_only !== "boolean" || typeof tool.default_eager !== "boolean" ||
-        typeof tool.codex_eager !== "boolean") invalid("tools");
+        typeof tool.read_only !== "boolean" || typeof tool.default_eager !== "boolean") invalid("tools");
   }
   function names(field, values, allowed) {
     if (!Array.isArray(values) || !values.length || new Set(values).size !== values.length ||
@@ -89,7 +88,7 @@ export function parseToolManifest(data) {
   for (const [key, allowed] of [["all", allTools], ["code", codeTools], ["code+verify", codeTools], ["shell", shellTools]]) {
     names(`profiles.${key}`, profiles?.[key], allowed);
   }
-  for (const host of ["generic", "antigravity", "codex"]) {
+  for (const host of ["generic", "antigravity"]) {
     if (!Number.isSafeInteger(limits?.[host]) || limits[host] < 1) invalid(`inline_max_bytes.${host}`);
   }
   const cliOnlyTools = names("cli_only_tools", data.cli_only_tools);
@@ -99,26 +98,21 @@ export function parseToolManifest(data) {
   const defaultEager = names("default_eager_tools", data.default_eager_tools, profiles.all);
   const codeEager = names("code_eager_tools", data.code_eager_tools, profiles.code);
   const shellEager = names("shell_eager_tools", data.shell_eager_tools, shellTools);
-  // Only older v1 manifests lack a host policy. An explicit invalid value must fail closed.
-  const codexDefaultTools = names("codex_default_tools",
-    Object.hasOwn(data, "codex_default_tools") ? data.codex_default_tools : allTools, allTools);
-  const codexEager = names("codex_eager_tools", data.codex_eager_tools, codexDefaultTools);
   const expectedDefaultEager = select(t => t.default_eager && profiles.all.includes(t.name));
   const expectedCodeEager = select(t => t.default_eager && profiles.code.includes(t.name));
   const expectedShellEager = select(t => t.default_eager && t.engine === "shell");
-  const expectedCodexEager = select(t => t.codex_eager && codexDefaultTools.includes(t.name));
   const readOnlyDeniedTools = names("read_only_denied_tools", data.read_only_denied_tools, allTools);
   const expectedReadOnlyDenied = select(t => !t.read_only);
   const sameSet = (actual, expected) => actual.length === expected.length && expected.every(name => actual.includes(name));
   if (!sameSet(defaultEager, expectedDefaultEager) || !sameSet(codeEager, expectedCodeEager) ||
-      !sameSet(shellEager, expectedShellEager) || !sameSet(codexEager, expectedCodexEager) ||
+      !sameSet(shellEager, expectedShellEager) ||
       !sameSet(readOnlyDeniedTools, expectedReadOnlyDenied)) {
     invalid("derived tool lists");
   }
   return {
     allTools, profiles, codeTools, shellTools, cliOnlyTools, ipcOnlyCodeTools, analyzeActions,
-    pluginInlineBytes: limits.antigravity, defaultEager, codeEager, shellEager, codexEager,
-    defaultUnifiedShellTools, codexDefaultTools,
+    pluginInlineBytes: limits.antigravity, defaultEager, codeEager, shellEager,
+    defaultUnifiedShellTools,
     codeWriteTools: select(t => t.engine === "code" && !t.read_only),
     shellWriteTools: select(t => t.engine === "shell" && !t.read_only),
     readOnlyDeniedTools,

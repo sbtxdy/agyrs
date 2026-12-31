@@ -1,7 +1,7 @@
 # One local installation at a time. Only the invoking process owns the journal.
-# Keep recovery files out of assets, skills and the Codex package/cache.
+# Keep recovery files out of assets, skills and rules.
 function New-SyncPlan {
-    param([string]$Root, [string]$Label, [switch]$Marketplace)
+    param([string]$Root, [string]$Label)
     $id = [guid]::NewGuid().ToString('N')
     if ($Root.Length -gt [IO.Path]::GetPathRoot($Root).Length) {
         $Root = $Root.TrimEnd('\','/')
@@ -9,11 +9,10 @@ function New-SyncPlan {
     $plan = @{
         Root = $Root; Label = $Label; Id = $id
         Boundary = [AgyrsSyncBoundary]::new($Root)
-        Peer = $null
         Recovery = Join-Path $Root ".agyrs-rollback-$id"
         Expected = @{}; Directories = @{}
         Items = [Collections.Generic.List[object]]::new()
-        Stale = @{}; Marketplace = [bool]$Marketplace
+        Stale = @{}
     }
     $plan.Kind = Get-SyncDestinationKind $plan
     return $plan
@@ -94,13 +93,11 @@ function Add-SyncItem {
     $stage = "$Path.new.$($Plan.Id)"
     if ($Image) {
         if ($before -like 'tree:*') { throw "Expected a binary file at $Path" }
-        # A live image may outlast rollback. Keep it outside a newly created
-        # bin/ and outside the package copied by the Codex CLI.
+        # A live image may outlast rollback. Keep it outside a newly created bin/.
         $rootImage = Join-Path $Plan.Root '.agyrs.exe'
-        $prefix = if ($Plan.Marketplace) { $rootImage } else { $Path }
-        $backup = "$prefix.old.$($Plan.Id)"
+        $backup = "$Path.old.$($Plan.Id)"
         $undo = "$rootImage.old.undo-$($Plan.Id)"
-        if (-not $Plan.Marketplace -and -not [IO.File]::Exists("$Path.new.$PID")) { $stage = "$Path.new.$PID" }
+        if (-not [IO.File]::Exists("$Path.new.$PID")) { $stage = "$Path.new.$PID" }
         if ([IO.Directory]::Exists($Plan.Root)) {
             foreach ($old in (Get-ChildItem -LiteralPath $Plan.Root -Filter '.agyrs.exe.old.undo-*' -File)) {
                 if ($old.Name -match '^\.agyrs\.exe\.old\.undo-[0-9a-f]{32}$') {
@@ -109,8 +106,8 @@ function Add-SyncItem {
             }
         }
         if ($before -ne 'missing') {
-            $filter = [IO.Path]::GetFileName($prefix) + '.old.*'
-            foreach ($old in (Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($prefix)) -Filter $filter -File)) {
+            $filter = [IO.Path]::GetFileName($Path) + '.old.*'
+            foreach ($old in (Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($Path)) -Filter $filter -File)) {
                 if ($old.Name -match '\.old\.(?:[0-9a-f]{32}|\d{17}-\d+)$') {
                     $Plan.Stale[$old.FullName] = Get-SyncStamp $old.FullName
                 }
@@ -118,7 +115,7 @@ function Add-SyncItem {
         }
     }
     # Antigravity intentionally exercises hot-swap even for a same-build repair.
-    if ($before -ceq $after -and (-not $Image -or $Plan.Marketplace)) { return }
+    if ($before -ceq $after -and -not $Image) { return }
     $Plan.Items.Add(@{
         Root = $Plan.Root; Path = $Path; Before = $before; After = $after
         Boundary = $Plan.Boundary
@@ -273,12 +270,10 @@ function Clear-SyncBackups {
 }
 
 function Invoke-SyncPlan {
-    param($Plan, [scriptblock]$Validate, [scriptblock]$AfterCommit)
+    param($Plan, [scriptblock]$Validate)
     try {
         Assert-SyncReady $Plan
-        if ($Plan.Peer) { Assert-SyncReady $Plan.Peer }
         $Plan.Boundary.Acquire()
-        if ($Plan.Peer) { $Plan.Boundary.ShareParents($Plan.Peer.Boundary) }
         try {
             # Disambiguate useAsync and FileSystemRights overloads on Windows PowerShell.
             $lock = [IO.FileStream]::new(
@@ -289,9 +284,6 @@ function Invoke-SyncPlan {
         }
         try {
             Invoke-LocalSync $Plan $Validate
-            # Serialize CLI readers with cooperating publishers. External failures
-            # cannot unwind the already validated local package.
-            if ($AfterCommit) { & $AfterCommit }
         } finally { $lock.Dispose() }
     } finally { $Plan.Boundary.Dispose() }
 }

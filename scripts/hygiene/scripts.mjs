@@ -56,7 +56,7 @@ export function checkUtf8NoBomAndLf() {
       candidateFiles.push(path.join(ROOT, ent.name));
     }
   }
-  for (const dirName of ["crates", "scripts", "specs", "docs", "plugin", "codex", "skills", "tests", ".github"]) {
+  for (const dirName of ["crates", "scripts", "specs", "docs", "plugin", "skills", "tests", ".github"]) {
     candidateFiles.push(...walkFiles(path.join(ROOT, dirName), isTarget));
   }
 

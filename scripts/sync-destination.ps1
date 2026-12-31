@@ -30,11 +30,9 @@ public sealed class AgyrsSyncBoundary : IDisposable {
     static extern bool CreateDirectory(string path, IntPtr security);
 
     readonly SortedDictionary<string, string> chain = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-    readonly Dictionary<string, string> missingTargets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     readonly List<SafeFileHandle> pins = new List<SafeFileHandle>();
     readonly Dictionary<string, SafeFileHandle> created = new Dictionary<string, SafeFileHandle>(StringComparer.OrdinalIgnoreCase);
     public string Root { get; private set; }
-    public string Destination { get; private set; }
     public bool Exists { get { return chain[Root] != null; } }
 
     static Exception Failure(string path, int error) {
@@ -94,11 +92,8 @@ public sealed class AgyrsSyncBoundary : IDisposable {
         foreach (string path in paths) {
             string resolved;
             chain.Add(path, Identify(path, false, false, out resolved));
-            if (resolved == null) {
-                if (Destination == null) throw new IOException("Missing volume for " + root);
-                Destination = Path.Combine(Destination, Path.GetFileName(path));
-                missingTargets.Add(Destination, path);
-            } else Destination = resolved;
+            if (resolved == null && path.Equals(Path.GetPathRoot(path), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Missing volume for " + root);
         }
     }
 
@@ -150,18 +145,6 @@ public sealed class AgyrsSyncBoundary : IDisposable {
             chain[path] = id;
         }
         Check();
-    }
-
-    // Two new installations may have a common, previously missing parent.
-    // Match by resolved destination across redirected profiles, but require
-    // the peer to re-check the actual file ID through its own spelling.
-    public void ShareParents(AgyrsSyncBoundary peer) {
-        foreach (var pair in missingTargets) {
-            string path;
-            if (peer.missingTargets.TryGetValue(pair.Key, out path))
-                peer.chain[path] = chain[pair.Value];
-        }
-        peer.Check();
     }
 
     public void Dispose() {
@@ -275,18 +258,6 @@ function Get-SyncDestinationKind {
         }
         return 'Interrupted'
     }
-    if ($Plan.Marketplace) {
-        $null = Get-SyncAttributes (Join-Path $Plan.Root '.agyrs-sync.lock')
-        foreach ($name in @('.agents', '.agents\plugins', 'plugins', 'plugins\agyrs', 'plugins\agyrs\.codex-plugin')) {
-            $path = Join-Path $Plan.Root $name
-            $attrs = Get-SyncAttributes $path
-            if ($null -ne $attrs -and -not ($attrs -band [IO.FileAttributes]::Directory)) {
-                throw "Invalid Codex installation directory: $path"
-            }
-        }
-        Assert-SyncTree (Join-Path $Plan.Root 'plugins\agyrs')
-        return Get-CodexIdentity $Plan $entries
-    }
     foreach ($entry in $entries) {
         if ($entry.Name -in 'bin','skills','assets','rules','plugin.json','mcp_config.json','hooks.json',
                 'LICENSE','.rules-sha256','.install-manifest.json','.agyrs-sync.lock') {
@@ -305,15 +276,4 @@ function Assert-SyncReady {
         Assert-SyncParents $Plan.Root $path
         Assert-SyncStamp $path $Plan.Expected[$path]
     }
-}
-
-function Connect-SyncPlans {
-    param($First, $Second)
-    $a = $First.Boundary.Destination.TrimEnd('\') + '\'
-    $b = $Second.Boundary.Destination.TrimEnd('\') + '\'
-    if ($a.StartsWith($b, [StringComparison]::OrdinalIgnoreCase) -or
-        $b.StartsWith($a, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "Conflicting installation directories: $($First.Root) and $($Second.Root)"
-    }
-    $First.Peer = $Second
 }

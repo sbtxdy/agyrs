@@ -81,7 +81,7 @@ export function checkPublishedChangelog(text, baseline = latestPublishedHistory(
 }
 
 // Review thresholds, not release limits. Host byte budgets and permission tests stay mandatory.
-export function maintenanceWarnings(readmes, manifest, forwarded) {
+export function maintenanceWarnings(readmes, manifest, settings) {
   const warnings = [];
   for (const [file, text] of Object.entries(readmes)) {
     const lines = countLines(text);
@@ -89,7 +89,7 @@ export function maintenanceWarnings(readmes, manifest, forwarded) {
   }
   for (const [label, count, baseline] of [
     ["MCP tools", manifest.allTools.length, 19],
-    ["Codex forwarded AGYRS_* settings", forwarded.filter(key => String(key).startsWith("AGYRS_")).length, 12],
+    ["Antigravity AGYRS_* settings", settings.filter(key => String(key).startsWith("AGYRS_")).length, 7],
   ]) {
     if (count > baseline) warnings.push(`${label}: ${count} (was ${baseline}). Review reuse and the stabilization rules in specs/NON_GOALS.md.`);
   }
@@ -400,7 +400,6 @@ export function checkDocDriftAndOrphans(managedDocFiles) {
     ...managedDocFiles.filter((p) => toPosix(p) !== "CHANGELOG.md"),
     ...walkFiles(path.join(ROOT, "docs", "assets"), (_, n) => /\.svg$/i.test(n)),
     ...walkFiles(path.join(ROOT, "plugin"), (_, n) => /\.json$/i.test(n)),
-    ...walkFiles(path.join(ROOT, "codex"), (_, n) => /\.(?:json|md)$/i.test(n)),
     ...allScripts.filter((p) => !isGuard(toPosix(p))),
     ...walkFiles(path.join(ROOT, ".github", "ISSUE_TEMPLATE"), (_, n) => /\.ya?ml$/i.test(n)),
   ];
@@ -496,10 +495,8 @@ const STALE_DOC_PATTERNS = [
     fix: "Remove references to retired Unix/macOS cross-platform artifacts (`agyrs-code`, `AGENTS.unix.md`, `install-plugin.sh`, `check.sh`, `Unix pipelines`), retired Claude Code hooks, and removed `agyrs-shell://logs/` resource templates.",
   },
   {
-    // The Codex SessionStart probe reads this field from its native hook response.
     re: /\bhookSpecificOutput\b/i,
-    exclude: new Set(["scripts/prefix-budget.mjs"]),
-    fix: "Use Antigravity injectSteps for Antigravity hooks. Only Codex probes consume hookSpecificOutput.",
+    fix: "Use injectSteps for Antigravity hooks.",
   },
   {
     re: /(?:skills\/agyrs-(?:recon|atomic-refactor|cli|shell)|skill:\/\/agyrs-(?:recon|atomic-refactor|cli|shell)|\bagyrs-(?:recon|atomic-refactor|cli|shell)-guide)\b/i,
@@ -545,7 +542,7 @@ const STALE_DOC_PATTERNS = [
   {
     re: /enable\s+`?AGYRS_SHELL_SCRUB_ENV=1`?\s+by\s+default/i,
     only: new Set(["SECURITY.md"]),
-    fix: "Antigravity defaults to AGYRS_SHELL_SCRUB_ENV=0 (opt-in via -ScrubEnv); Codex sets it to 1.",
+    fix: "Antigravity defaults to AGYRS_SHELL_SCRUB_ENV=0 (opt-in via -ScrubEnv).",
   },
   {
     re: /\bagyrs\s+read\b[^\n]*(?:--start\b|--end\b|--symbol\b)/,

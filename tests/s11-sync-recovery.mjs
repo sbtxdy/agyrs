@@ -15,7 +15,6 @@ function treeSnapshot(dir, sha256File) {
 
 export function checkSyncDestinations({ repoRoot, baseTmp, runSync, sha256File }) {
   const candidate = path.join(repoRoot, "agyrs.exe");
-  const marketSource = JSON.parse(fs.readFileSync(path.join(repoRoot, "codex/marketplace.json")));
   const write = (file, contents) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, typeof contents === "string" ? contents : JSON.stringify(contents));
@@ -23,15 +22,12 @@ export function checkSyncDestinations({ repoRoot, baseTmp, runSync, sha256File }
   const fixture = () => {
     const dir = fs.mkdtempSync(path.join(baseTmp, "dest-"));
     const pluginDir = path.join(dir, "plugin");
-    const codexDir = path.join(dir, "market");
     const ag = { repoRoot, pluginDir };
-    const both = { ...ag, codexDir, hostTarget: "All", marketOnly: true };
-    const codex = { ...both, hostTarget: "Codex" };
     const snapshot = () => treeSnapshot(dir, sha256File);
     const reject = (opts, target, reason, env = {}, expected = snapshot()) => {
       let failure;
       try { runSync(opts, env); } catch (err) { failure = err; }
-      assert.deepEqual(snapshot(), expected, "Rejected sync changed " + target + " or its peer");
+      assert.deepEqual(snapshot(), expected, "Rejected sync changed " + target);
       assert.equal(failure?.status, 1, "Expected sync to refuse " + target);
       // PowerShell wraps paths across lines and inserts a margin.
       const stderr = stripVTControlCharacters(failure.stderr).replace(/[\s|]/g, "");
@@ -40,41 +36,31 @@ export function checkSyncDestinations({ repoRoot, baseTmp, runSync, sha256File }
       assert.doesNotMatch(failure.stdout, /: committed/);
       return failure.stdout;
     };
-    return { dir, ag, both, codex, pluginDir, codexDir, snapshot, reject };
+    return { dir, ag, pluginDir, snapshot, reject };
   };
 
   const invalid = /refus|invalid|unexpected|unknown|dedicated|identity|mismatch|unrecogni|missing|conflict|notan?agyrs/i;
   const linked = /link|junction|reparse/i;
   const probes = [{ dryRun: true }, { verify: true }];
   {
-    const { both, ag, pluginDir, reject } = fixture();
+    const { ag, pluginDir, reject } = fixture();
     write(path.join(pluginDir, "assets/keep.svg"), "unrelated bytes");
     write(path.join(pluginDir, "LICENSE"), "unrelated license");
-    reject(both, pluginDir, invalid);
+    reject({ ...ag, hostTarget: null }, pluginDir, invalid);
     for (const mode of probes) reject({ ...ag, ...mode }, pluginDir, invalid);
   }
   {
-    const { ag, codex, both, pluginDir, codexDir, reject } = fixture();
-    const absent = /notinstalled|missing|notfound|doesnotexist/i;
-    reject({ ...ag, verify: true }, pluginDir, absent);
-    fs.mkdirSync(codexDir);
-    reject({ ...codex, verify: true }, codexDir, absent);
-    write(path.join(codexDir, ".agents/plugins/marketplace.json"), marketSource);
-    write(path.join(codexDir, "plugins/agyrs/.codex-plugin/plugin.json"), { name: "agyrs", version: "1.0.0" });
-    reject({ ...both, verify: true }, pluginDir, absent);
+    const { ag, pluginDir, reject } = fixture();
+    reject({ ...ag, verify: true }, pluginDir, /notinstalled|missing|notfound|doesnotexist/i);
   }
   {
-    const { dir, both, pluginDir, codexDir, reject } = fixture();
+    const { dir, ag, pluginDir } = fixture();
     const real = path.join(dir, "real");
     fs.mkdirSync(real);
     fs.symlinkSync(real, pluginDir, "junction");
-    both.pluginDir = path.join(pluginDir, "fresh/ag");
-    both.codexDir = path.join(real, "fresh/ag/market");
-    reject(both, real, /conflict/i);
-    both.codexDir = path.join(real, "fresh", path.basename(codexDir));
-    assert.match(runSync(both), /Codex marketplace: committed/);
-    assert.equal(sha256File(path.join(both.pluginDir, "bin/agyrs.exe")), sha256File(candidate));
-    assert.equal(sha256File(path.join(both.codexDir, "plugins/agyrs/bin/agyrs.exe")), sha256File(candidate));
+    ag.pluginDir = path.join(pluginDir, "fresh/ag");
+    assert.match(runSync(ag), /Antigravity local: committed/);
+    assert.equal(sha256File(path.join(real, "fresh/ag/bin/agyrs.exe")), sha256File(candidate));
   }
   {
     const { ag, pluginDir, reject } = fixture();
@@ -101,52 +87,27 @@ export function checkSyncDestinations({ repoRoot, baseTmp, runSync, sha256File }
     assert.match(runSync(ag), /Antigravity local: committed/);
     assert.equal(sha256File(path.join(pluginDir, "bin/agyrs.exe")), sha256File(candidate));
   }
-  {
-    const { ag, both, codex, codexDir, reject } = fixture();
-    const market = path.join(codexDir, ".agents/plugins/marketplace.json");
-    const manifest = path.join(codexDir, "plugins/agyrs/.codex-plugin/plugin.json");
-    write(path.join(codexDir, "keep.txt"), "not a marketplace");
-    reject(codex, codexDir, invalid);
-    write(market, { ...marketSource, name: "another" });
-    reject(both, codexDir, invalid);
-    const wrongSource = structuredClone(marketSource);
-    wrongSource.plugins[0].source.path = "./plugins/other";
-    write(market, wrongSource);
-    reject(both, codexDir, invalid);
-    write(market, marketSource);
-    reject({ ...ag, pluginDir: codexDir }, codexDir, invalid);
-    write(manifest, { name: "other", version: "1.0.0" });
-    reject(both, codexDir, invalid);
-    for (const mode of probes) reject({ ...codex, ...mode }, codexDir, invalid);
-    for (const version of ["", "1.0.00", "1.0.1-.."]) {
-      write(manifest, { name: "agyrs", version });
-      reject(both, codexDir, invalid);
-    }
+  // Old marketplace and package directories must still be protected from accidental conversion.
+  for (const marker of [".agents/plugins/marketplace.json", ".codex-plugin/plugin.json"]) {
+    const { ag, pluginDir, reject } = fixture();
+    write(path.join(pluginDir, marker), { name: "agyrs" });
+    write(path.join(pluginDir, "plugin.json"), { name: "agyrs" });
+    for (const mode of [{}, ...probes]) reject({ ...ag, ...mode }, pluginDir, /conflict/i);
   }
   {
-    const { both, codexDir, reject } = fixture();
-    write(path.join(codexDir, ".agents/plugins/marketplace.json"), marketSource);
-    write(path.join(codexDir, "plugins/agyrs"), "not a plugin directory");
-    reject(both, codexDir, invalid);
-  }
-  for (const host of ["Antigravity", "Codex"]) {
-    const { dir, ag, codex, pluginDir, codexDir, reject } = fixture();
+    const { dir, ag, pluginDir, reject } = fixture();
     const outside = path.join(dir, "external");
-    const root = host === "Codex" ? codexDir : pluginDir;
-    if (host === "Codex") write(path.join(outside, ".agents/plugins/marketplace.json"), marketSource);
-    else write(path.join(outside, "plugin.json"), { name: "agyrs" });
-    fs.symlinkSync(outside, root, "junction");
-    const opts = host === "Codex" ? codex : ag;
-    for (const mode of [{}, ...probes]) reject({ ...opts, ...mode }, root, linked);
+    write(path.join(outside, "plugin.json"), { name: "agyrs" });
+    fs.symlinkSync(outside, pluginDir, "junction");
+    for (const mode of [{}, ...probes]) reject({ ...ag, ...mode }, pluginDir, linked);
   }
   {
-    const { dir, both, codexDir, reject } = fixture();
+    const { dir, ag, pluginDir, reject } = fixture();
     const outside = path.join(dir, "external");
     write(path.join(outside, "logo.svg"), "must survive");
-    write(path.join(codexDir, ".agents/plugins/marketplace.json"), marketSource);
-    write(path.join(codexDir, "plugins/agyrs/.codex-plugin/plugin.json"), { name: "agyrs", version: "1.0.0" });
-    fs.symlinkSync(outside, path.join(codexDir, "plugins/agyrs/assets"), "junction");
-    reject(both, codexDir, linked);
+    write(path.join(pluginDir, "plugin.json"), { name: "agyrs" });
+    fs.symlinkSync(outside, path.join(pluginDir, "assets"), "junction");
+    reject(ag, pluginDir, linked);
   }
   {
     const { dir, ag, pluginDir, reject } = fixture();
@@ -172,7 +133,7 @@ export function checkSyncDestinations({ repoRoot, baseTmp, runSync, sha256File }
     fs.appendFileSync(transaction, `
       $script:S11Sync = (Get-Command Invoke-SyncPlan -CommandType Function).ScriptBlock
       function Invoke-SyncPlan {
-        param($Plan, [scriptblock]$Validate, [scriptblock]$AfterCommit)
+        param($Plan, [scriptblock]$Validate)
         if ($env:S11_LEFT) {
           [IO.Directory]::Move($env:S11_LEFT, "$env:S11_LEFT.saved")
           [IO.Directory]::Move($env:S11_RIGHT, $env:S11_LEFT)
@@ -225,7 +186,7 @@ export function checkSyncDestinations({ repoRoot, baseTmp, runSync, sha256File }
 const interceptPublication = `
   $script:S11Invoke = (Get-Command Invoke-SyncPlan -CommandType Function).ScriptBlock
   function Invoke-SyncPlan {
-    param($Plan, [scriptblock]$Validate, [scriptblock]$AfterCommit)
+    param($Plan, [scriptblock]$Validate)
     $script:S11Mcp = $null
     if ($env:S11_EDIT_RULE) {
       [IO.File]::WriteAllText((Join-Path $Plan.Root 'rules/AGENTS.md'), $env:S11_EDIT_RULE)
@@ -288,22 +249,16 @@ const interceptPublication = `
 
 export function checkSyncRecovery({ repoRoot, baseTmp, runSync, isolatedEnv, sha256File }) {
   const pluginDir = path.join(baseTmp, "recover [ag]");
-  const codexDir = path.join(baseTmp, "recover market");
   const session = {
-    CODEX_HOME: path.join(baseTmp, "recover CLI"),
-    S11_FAIL_PATH: "", S11_EDIT_MCP: "", S11_FAIL_CODEX_ADD: "", S11_TAMPER_BACKUP: "",
+    S11_FAIL_PATH: "", S11_EDIT_MCP: "", S11_TAMPER_BACKUP: "",
     S11_HOLD_NEW_ENGINE: "", S11_HOLD_OLD_ENGINE: "", S11_EDIT_RULE: "",
   };
   const ag = { repoRoot, pluginDir };
-  const both = { ...ag, codexDir, hostTarget: "All" };
-  const codex = { ...both, hostTarget: "Codex" };
+  const defaults = { ...ag, hostTarget: null };
   const engine = path.join(pluginDir, "bin/agyrs.exe");
   const hooks = path.join(pluginDir, "hooks.json");
   const mcp = path.join(pluginDir, "mcp_config.json");
   const manifest = path.join(pluginDir, ".install-manifest.json");
-  const marketPackage = path.join(codexDir, "plugins/agyrs");
-  const marketManifest = path.join(marketPackage, ".codex-plugin/plugin.json");
-  const versionFile = path.join(session.CODEX_HOME, "version");
   const transaction = path.join(repoRoot, "scripts/sync-transaction.ps1");
   const original = fs.readFileSync(transaction);
   const digests = dir => Object.fromEntries(fs.readdirSync(dir, { recursive: true })
@@ -366,10 +321,8 @@ export function checkSyncRecovery({ repoRoot, baseTmp, runSync, isolatedEnv, sha
   assert.match(retained, /agyrs\.exe\.old\.undo-/);
   assert.deepEqual(digests(pluginDir), { [retained]: sha256File(candidate) });
   assert.equal(fs.existsSync(path.dirname(engine)), false);
-  runSync({ ...both, binPath: previous, toolLoading: "lazy" }, session);
+  runSync({ ...defaults, binPath: previous, toolLoading: "lazy" }, session);
   assert.equal(fs.existsSync(path.join(pluginDir, retained)), false, "retry must clean a released first-install image");
-  const oldMarket = digests(codexDir);
-  const oldVersion = fs.readFileSync(versionFile, "utf8");
   fs.writeFileSync(path.join(pluginDir, "assets/logo.svg"), "old logo");
   fs.writeFileSync(path.join(pluginDir, "assets/stale.svg"), "stale asset");
   fs.writeFileSync(path.join(pluginDir, "rules/stale.md"), "stale rule");
@@ -406,13 +359,12 @@ export function checkSyncRecovery({ repoRoot, baseTmp, runSync, isolatedEnv, sha
     const verifier = fs.readFileSync(checker);
     try {
       fs.writeFileSync(checker, 'console.error("S11 rejected install"); process.exit(17);');
-      const rejected = fail({ ...both, toolLoading: "eager" });
+      const rejected = fail({ ...defaults, toolLoading: "eager" });
       assert.match(rejected, /S11 rejected install/);
       assert.match(rejected, /Antigravity local: failed/);
       assert.ok(rejected.includes(`S11 published ${manifest}`), rejected);
-      assert.doesNotMatch(rejected, /Codex marketplace: committed/);
+      assert.doesNotMatch(rejected, /Antigravity local: committed/);
       assert.deepEqual(digests(pluginDir), before, "local verification must protect the install manifest too");
-      assert.deepEqual(digests(codexDir), oldMarket);
     } finally {
       fs.writeFileSync(checker, verifier);
     }
@@ -430,37 +382,24 @@ export function checkSyncRecovery({ repoRoot, baseTmp, runSync, isolatedEnv, sha
     delete rolledBack[pending[0]];
     assert.deepEqual(rolledBack, before, "locked undo image must not prevent restoring the old engine");
 
-    const split = fail({ ...both, toolLoading: "eager" }, { S11_FAIL_PATH: marketManifest });
-    assert.match(split, /S11 interrupted publication/);
-    assert.match(split, /Antigravity local: committed/);
-    assert.match(split, /Codex marketplace: failed/);
-    assert.ok(split.includes(`S11 published ${path.join(marketPackage, "bin/agyrs.exe")}`), split);
+    // Hold the old engine through a successful commit, then verify without cleaning its backup.
+    const retry = runSync({ ...defaults, toolLoading: "eager" }, { ...session, S11_HOLD_OLD_ENGINE: "1" });
+    assert.match(retry, /S11 MCP holding published image/);
+    assert.match(retry, /agyrs install verify PASSED/);
+    assert.match(retry, /Antigravity local: committed/);
     assert.equal(sha256File(engine), sha256File(candidate));
     assert.equal(fs.existsSync(path.join(pluginDir, pending[0])), false, "retry must clean the released image");
-    assert.deepEqual(digests(codexDir), oldMarket);
-    assert.match(runSync({ ...ag, verify: true }, session), /agyrs install verify PASSED/);
-    const committed = digests(pluginDir);
-
-    // Hold the old engine through commit. Even a failed CLI must see a clean package.
-    const external = fail(codex, { S11_FAIL_CODEX_ADD: "1", S11_HOLD_OLD_ENGINE: "1" });
-    assert.match(external, /S11 MCP holding published image/);
-    assert.match(external, /S11 injected plugin add failure/);
-    assert.match(external, /Codex marketplace: committed/);
-    assert.match(external, /Codex CLI: failed/);
-    assert.match(external, /Codex plugin installation failed/);
-    assert.equal(fs.readFileSync(versionFile, "utf8"), oldVersion);
-    const backups = fs.readdirSync(codexDir).filter(name => /^\.agyrs\.exe\.old\.[0-9a-f]{32}$/.test(name));
+    const backups = fs.readdirSync(path.dirname(engine)).filter(name => /^agyrs\.exe\.old\.[0-9a-f]{32}$/.test(name));
     assert.equal(backups.length, 1);
-    const marketBackup = path.join(codexDir, backups[0]);
-    assert.equal(sha256File(marketBackup), sha256File(previous));
-    assert.match(runSync({ ...codex, marketOnly: true, verify: true }, session), /Codex marketplace/);
-    assert.equal(fs.existsSync(marketBackup), true, "verification must leave old images alone");
-    assert.match(runSync(codex, session), /Codex installation consistency: passed/);
-    assert.equal(fs.existsSync(marketBackup), false, "same-image retry must clean released market backups");
-    assert.notEqual(fs.readFileSync(versionFile, "utf8"), oldVersion);
-    const market = digests(codexDir);
-    assert.match(runSync({ ...both, verify: true }, session), /agyrs install verify PASSED/);
-    assert.deepEqual(digests(codexDir), market);
+    const backupPath = path.join(path.dirname(engine), backups[0]);
+    assert.equal(sha256File(backupPath), sha256File(previous));
+    const withBackup = digests(pluginDir);
+    assert.match(runSync({ ...defaults, verify: true }, session), /agyrs install verify PASSED/);
+    assert.deepEqual(digests(pluginDir), withBackup, "verification must leave old images alone");
+    assert.match(runSync(defaults, session), /Antigravity local: committed/);
+    assert.equal(fs.existsSync(backupPath), false, "same-image retry must clean released backups");
+    const committed = digests(pluginDir);
+    assert.match(runSync({ ...defaults, verify: true }, session), /agyrs install verify PASSED/);
     assert.deepEqual(digests(pluginDir), committed);
 
     // A concurrent writer changes an already-published path before rollback.

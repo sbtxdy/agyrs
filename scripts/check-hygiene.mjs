@@ -41,7 +41,7 @@ import {
   checkAnalyzeActionLockstep,
   checkAppBoolEnvLockstep,
   checkIpcAndWriteToolsLockstep,
-  checkCodexAndHostProfilesLockstep,
+  checkHostProfilesLockstep,
 } from "./hygiene/contracts.mjs";
 import { checkWorkspaceLibPubExports } from "./hygiene/exports.mjs";
 import { checkReachableExitsAndProvenance } from "./hygiene/provenance.mjs";
@@ -59,7 +59,7 @@ export {
 } from "./hygiene/docs.mjs";
 export {
   checkWorkspaceRootsLockstep, checkAnalyzeActionLockstep, checkAppBoolEnvLockstep,
-  checkIpcAndWriteToolsLockstep, checkCodexAndHostProfilesLockstep,
+  checkIpcAndWriteToolsLockstep, checkHostProfilesLockstep,
 } from "./hygiene/contracts.mjs";
 export { findAbsPathTestPathViolations } from "./hygiene/regressions.mjs";
 export { checkWorkspaceLibPubExports } from "./hygiene/exports.mjs";
@@ -103,11 +103,10 @@ async function runCli() {
       return null;
     }
   }
-  const codexServer = readServer("codex/mcp.json");
   const agyServer = readServer("plugin/mcp_config.template.json");
   const readmes = Object.fromEntries(["README.md", "README.zh-CN.md"].map(file => [file, readUtf8(path.join(ROOT, file))]));
-  const forwarded = Array.isArray(codexServer?.env_vars) ? codexServer.env_vars : [];
-  for (const warning of maintenanceWarnings(readmes, rustSsot, forwarded)) console.log("[maintenance] " + warning);
+  const settings = Object.keys(agyServer?.env ?? {});
+  for (const warning of maintenanceWarnings(readmes, rustSsot, settings)) console.log("[maintenance] " + warning);
   checkMarkdownLinksAndSpecs(managedDocFiles);
   checkCratesAndRustHygiene(members, rootCargo);
   checkWindowsScripts();
@@ -172,17 +171,10 @@ async function runCli() {
     .map((ent) => ent.name)
     .sort();
   addIssues(
-    checkCodexAndHostProfilesLockstep(
+    checkHostProfilesLockstep(
       rustSsot,
-      {
-        pluginJson: readUtf8(path.join(ROOT, "codex", "plugin.json")),
-        marketplaceJson: readUtf8(path.join(ROOT, "codex", "marketplace.json")),
-        mcpServer: codexServer,
-        hooksJson: readUtf8(path.join(ROOT, "codex", "hooks.json")),
-      },
       budgetProfiles(rustSsot),
       readUtf8(path.join(ROOT, "scripts", "prefix-budget.mjs")),
-      readUtf8(path.join(ROOT, "scripts", "sync-codex.ps1")),
       skillDirs,
       {
         syncPluginSrc: readUtf8(path.join(ROOT, "scripts", "sync-plugin.ps1")),

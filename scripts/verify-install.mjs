@@ -862,7 +862,6 @@ function main() {
     checks: {
       installation_consistency: errors.length ? "failed" : "passed",
       plugin_enabled: "unverified (host enablement unavailable in offline verification)",
-      hook_trust_drift: "not applicable (Codex trust is host-specific)",
       hook_trigger: "unverified (requires a host hook event)",
       transaction_ownership: "unverified (requires a transaction receipt for the workspace and conversation)",
     },

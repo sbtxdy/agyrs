@@ -478,155 +478,19 @@ export function checkIpcAndWriteToolsLockstep(
   return issues;
 }
 
-export function checkCodexAndHostProfilesLockstep(
-  ssot,
-  codexBundle,
-  budgetProfiles,
-  prefixBudgetSrc,
-  syncCodexSrc,
-  skillDirs,
-  antigravityBundle = null
-) {
+export function checkHostProfilesLockstep(ssot, budgetProfiles, prefixBudgetSrc, skillDirs, antigravityBundle) {
   const issues = [];
-  const parseJson = (rel, raw) => {
-    try {
-      return JSON.parse(raw ?? "");
-    } catch (err) {
-      issues.push({
-        rule: "CODEX_MANIFEST_LOCKSTEP",
-        location: `${rel} is invalid JSON: ${err.message}`,
-        fix: `Fix JSON syntax in ${rel}.`,
-      });
-      return null;
-    }
-  };
-
-  const pluginJson = parseJson("codex/plugin.json", codexBundle.pluginJson);
-  if (pluginJson) {
-    for (const [label, actual, expected] of [
-      ["name", pluginJson.name, "agyrs"],
-      ["version", pluginJson.version, "__VERSION__"],
-      ["hooks", pluginJson.hooks, "./hooks/hooks.json"],
-      ["skills", pluginJson.skills, "./skills/"],
-      ["mcpServers", pluginJson.mcpServers, "./.mcp.json"],
-      ["interface.logo", pluginJson.interface?.logo, "./assets/logo.svg"],
-    ]) {
-      if (actual !== expected) {
-        issues.push({
-          rule: "CODEX_MANIFEST_LOCKSTEP",
-          location: `codex/plugin.json ${label}=${JSON.stringify(actual)} (expected ${JSON.stringify(expected)})`,
-          fix: `Set ${label} to ${JSON.stringify(expected)} in codex/plugin.json.`,
-        });
-      }
-    }
-  }
-
-  const marketJson = parseJson("codex/marketplace.json", codexBundle.marketplaceJson);
-  if (marketJson) {
-    const first = Array.isArray(marketJson.plugins) && marketJson.plugins.length === 1 ? marketJson.plugins[0] : null;
-    if (
-      marketJson.name !== "agyrs-local" ||
-      !first ||
-      first.name !== "agyrs" ||
-      first.source?.path !== "./plugins/agyrs"
-    ) {
-      issues.push({
-        rule: "CODEX_MANIFEST_LOCKSTEP",
-        location: "codex/marketplace.json does not match single-plugin agyrs-local -> ./plugins/agyrs contract",
-        fix: "Keep codex/marketplace.json aligned with scripts/sync-codex.ps1 expectations.",
-      });
-    }
-  }
-
-  const srv = codexBundle.mcpServer;
-  if (srv) {
-    for (const [key, expected] of [
-      ["command", "./bin/agyrs.exe"],
-      ["args", ["mcp", "--ipc", "--tools", "__TOOLS__"]],
-      ["cwd", "."],
-      ["startup_timeout_sec", 30],
-      ["tool_timeout_sec", 180],
-    ]) {
-      if (JSON.stringify(srv[key]) !== JSON.stringify(expected)) {
-        issues.push({
-          rule: "CODEX_MANIFEST_LOCKSTEP",
-          location: `codex/mcp.json ${key}=${JSON.stringify(srv[key])}`,
-          fix: `Set ${key} to ${JSON.stringify(expected)} in codex/mcp.json.`,
-        });
-      }
-    }
-    for (const key of ["LOCALAPPDATA", "CODEX_HOME", "USERPROFILE", "CODEX_THREAD_ID", "AGYRS_SESSION_ID", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA",
-      "AGYRS_INDEX_DISK_CACHE", "AGYRS_WORKSPACE_BROKER", "AGYRS_LSP_DISABLE",
-      "AGYRS_MAX_INLINE_BYTES", "AGYRS_OUTPUT_DEDUP", "AGYRS_READ_EXPAND"]) {
-      if (!Array.isArray(srv.env_vars) || !srv.env_vars.includes(key)) {
-        issues.push({
-          rule: "CODEX_MANIFEST_LOCKSTEP",
-          location: `codex/mcp.json env_vars is missing ${key}`,
-          fix: `Pass ${key} to the native Codex MCP process.`,
-        });
-      }
-    }
-    const env = srv.env ?? {};
-    for (const [key, expected] of [
-      ["AGYRS_HOST_PROFILE", "codex"],
-      ["AGYRS_OUTPUT_PROFILE", "adaptive"],
-      ["AGYRS_SHELL_COMPACT_DEFAULT", "1"],
-      ["AGYRS_SHELL_STRUCTURED_CONTENT", "0"],
-      ["AGYRS_SHELL_REQUIRE_CWD", "1"],
-      ["AGYRS_SHELL_SCRUB_ENV", "1"],
-    ]) {
-      if (env[key] !== expected) {
-        issues.push({
-          rule: "CODEX_MANIFEST_LOCKSTEP",
-          location: `codex/mcp.json env.${key}=${JSON.stringify(env[key])} (expected ${JSON.stringify(expected)})`,
-          fix: `Set env.${key} to ${JSON.stringify(expected)} in codex/mcp.json.`,
-        });
-      }
-    }
-  }
-
-  const hooksJson = parseJson("codex/hooks.json", codexBundle.hooksJson);
-  if (hooksJson) {
-    const hooksObj = hooksJson.hooks ?? {};
-    for (const ev of ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"]) {
-      const entries = hooksObj[ev];
-      if (!Array.isArray(entries) || entries.length === 0) {
-        issues.push({
-          rule: "CODEX_MANIFEST_LOCKSTEP",
-          location: `codex/hooks.json missing required hook event '${ev}'`,
-          fix: `Register '${ev}' in codex/hooks.json pointing to the hook-codex launcher.`,
-        });
-        continue;
-      }
-      if ((ev === "PreToolUse" || ev === "PostToolUse") && entries[0]?.matcher !== "^apply_patch$") {
-        issues.push({
-          rule: "CODEX_MANIFEST_LOCKSTEP",
-          location: `codex/hooks.json ${ev} matcher=${JSON.stringify(entries[0]?.matcher)} (expected "^apply_patch$")`,
-          fix: `Keep matcher "^apply_patch$" for ${ev} in codex/hooks.json.`,
-        });
-      }
-      const hook = entries[0]?.hooks?.[0];
-      const expected = `& "$env:PLUGIN_ROOT\\bin\\agyrs.exe" hook-codex ${ev}`;
-      if (hook?.type !== "command" || hook.command !== expected || entries.length !== 1 || entries[0].hooks.length !== 1) {
-        issues.push({
-          rule: "CODEX_MANIFEST_LOCKSTEP",
-          location: `codex/hooks.json ${ev} needs one hook-codex command`,
-          fix: `Set the ${ev} command to ${expected} in codex/hooks.json.`,
-        });
-      }
-    }
-  }
-
   const budgetText = prefixBudgetSrc ?? "";
   for (const [profile, expected] of [
-    ["antigravity", ssot.defaultEager], ["antigravity-code", ssot.codeEager], ["codex", ssot.codexEager],
+    ["antigravity", ssot.defaultEager], ["antigravity-code", ssot.codeEager],
   ]) {
-    const actual = budgetProfiles.find(p => p.name === profile)?.eager ?? [];
-    const diff = diffSets(actual, expected);
-    if (!diff.ok) {
+    const actual = budgetProfiles.find(p => p.name === profile)?.eager;
+    const diff = Array.isArray(actual) && Array.isArray(expected) ? diffSets(actual, expected) : null;
+    if (!diff?.ok) {
+      const reason = diff ? formatSetDiff(diff) : "missing or invalid eager array";
       issues.push({
         rule: "HOST_EAGER_LOCKSTEP",
-        location: `scripts/prefix-budget.mjs ${profile} eager tools disagree with schema --manifest (${formatSetDiff(diff)})`,
+        location: `scripts/prefix-budget.mjs ${profile} eager tools disagree with schema --manifest (${reason})`,
         fix: "Use the profile's registered eager tools when measuring the prefix budget.",
       });
     }
@@ -645,86 +509,77 @@ export function checkCodexAndHostProfilesLockstep(
     });
   }
 
-  const syncSkillsMatch = (syncCodexSrc ?? "").match(
+  const syncPluginMatch = (antigravityBundle.syncPluginSrc ?? "").match(
     /foreach\s*\(\s*\$name\s+in\s+@\(([^)]*)\)\s*\)\s*\{[\s\S]{0,200}SKILL\.md/
   );
-  const syncSkills = syncSkillsMatch
-    ? [...syncSkillsMatch[1].matchAll(/['"]([a-z0-9_-]+)['"]/g)].map((m) => m[1])
+  const syncPluginSkills = syncPluginMatch
+    ? [...syncPluginMatch[1].matchAll(/['"]([a-z0-9_-]+)['"]/g)].map((m) => m[1])
     : [];
-  const syncSkillsDiff = diffSets(syncSkills, skillDirs);
-  if (!syncSkillsDiff.ok) {
+  const syncPluginSkillsDiff = diffSets(syncPluginSkills, skillDirs);
+  if (!syncPluginSkillsDiff.ok) {
     issues.push({
       rule: "HOST_SKILLS_LOCKSTEP",
-      location: `scripts/sync-codex.ps1 skill list disagrees with skills/ (${formatSetDiff(syncSkillsDiff)})`,
-      fix: "Align rendered skill list in scripts/sync-codex.ps1 with skills/*/SKILL.md.",
+      location: `scripts/sync-plugin.ps1 skill list disagrees with skills/ (${formatSetDiff(syncPluginSkillsDiff)})`,
+      fix: "Align rendered skill list in scripts/sync-plugin.ps1 with skills/*/SKILL.md.",
     });
   }
 
-  if (antigravityBundle) {
-    const syncPluginMatch = (antigravityBundle.syncPluginSrc ?? "").match(
-      /foreach\s*\(\s*\$name\s+in\s+@\(([^)]*)\)\s*\)\s*\{[\s\S]{0,200}SKILL\.md/
-    );
-    const syncPluginSkills = syncPluginMatch
-      ? [...syncPluginMatch[1].matchAll(/['"]([a-z0-9_-]+)['"]/g)].map((m) => m[1])
-      : [];
-    const syncPluginSkillsDiff = diffSets(syncPluginSkills, skillDirs);
-    if (!syncPluginSkillsDiff.ok) {
+  const verifyInstallMatch = (antigravityBundle.verifyInstallSrc ?? "").match(
+    /\bconst\s+EXPECTED_SKILL_DIRS\s*=\s*\[([^\]]*)\]/
+  );
+  const verifyInstallSkills = verifyInstallMatch
+    ? [...verifyInstallMatch[1].matchAll(/['"]([a-z0-9_-]+)['"]/g)].map((m) => m[1])
+    : [];
+  const verifyInstallDiff = diffSets(verifyInstallSkills, skillDirs);
+  if (!verifyInstallDiff.ok) {
+    issues.push({
+      rule: "HOST_SKILLS_LOCKSTEP",
+      location: `scripts/verify-install.mjs EXPECTED_SKILL_DIRS disagrees with skills/ (${formatSetDiff(verifyInstallDiff)})`,
+      fix: "Align EXPECTED_SKILL_DIRS in scripts/verify-install.mjs with skills/*/SKILL.md.",
+    });
+  }
+
+  let agyHooks;
+  try {
+    agyHooks = JSON.parse(antigravityBundle.hooksTemplateJson);
+  } catch (err) {
+    issues.push({
+      rule: "ANTIGRAVITY_HOOKS_LOCKSTEP",
+      location: `plugin/hooks.template.json is invalid JSON: ${err.message}`,
+      fix: "Fix JSON syntax in plugin/hooks.template.json.",
+    });
+    return issues;
+  }
+  for (const [groupKey, eventKey, expectedSubcmd, expectedMatcher] of [
+    ["agyrs-snapshot", "SessionStart", "session-start", null],
+    ["agyrs-guard", "PreToolUse", "hook-pre-tool", "edit_file|write_file"],
+    ["agyrs-invalidate", "PostToolUse", "hook-post-tool", "edit_file|write_file"],
+    ["agyrs-notice", "PreInvocation", "hook-pre-invocation", null],
+  ]) {
+    const list = agyHooks?.[groupKey]?.[eventKey];
+    if (!Array.isArray(list) || list.length === 0) {
       issues.push({
-        rule: "HOST_SKILLS_LOCKSTEP",
-        location: `scripts/sync-plugin.ps1 skill list disagrees with skills/ (${formatSetDiff(syncPluginSkillsDiff)})`,
-        fix: "Align rendered skill list in scripts/sync-plugin.ps1 with skills/*/SKILL.md.",
+        rule: "ANTIGRAVITY_HOOKS_LOCKSTEP",
+        location: `plugin/hooks.template.json missing ${groupKey}.${eventKey}`,
+        fix: `Keep ${groupKey}.${eventKey} invoking __AGYRS_BIN_CMD__ ${expectedSubcmd} in plugin/hooks.template.json.`,
+      });
+      continue;
+    }
+    const entry = list[0];
+    const cmd = expectedMatcher ? entry?.hooks?.[0]?.command ?? "" : entry?.command ?? "";
+    if (!cmd.includes(`__AGYRS_BIN_CMD__ ${expectedSubcmd}`)) {
+      issues.push({
+        rule: "ANTIGRAVITY_HOOKS_LOCKSTEP",
+        location: `plugin/hooks.template.json ${groupKey}.${eventKey} command=${JSON.stringify(cmd)} missing "__AGYRS_BIN_CMD__ ${expectedSubcmd}"`,
+        fix: `Route ${groupKey}.${eventKey} to "__AGYRS_BIN_CMD__ ${expectedSubcmd}" in plugin/hooks.template.json.`,
       });
     }
-
-    const verifyInstallMatch = (antigravityBundle.verifyInstallSrc ?? "").match(
-      /\bconst\s+EXPECTED_SKILL_DIRS\s*=\s*\[([^\]]*)\]/
-    );
-    const verifyInstallSkills = verifyInstallMatch
-      ? [...verifyInstallMatch[1].matchAll(/['"]([a-z0-9_-]+)['"]/g)].map((m) => m[1])
-      : [];
-    const verifyInstallDiff = diffSets(verifyInstallSkills, skillDirs);
-    if (!verifyInstallDiff.ok) {
+    if (expectedMatcher && entry?.matcher !== expectedMatcher) {
       issues.push({
-        rule: "HOST_SKILLS_LOCKSTEP",
-        location: `scripts/verify-install.mjs EXPECTED_SKILL_DIRS disagrees with skills/ (${formatSetDiff(verifyInstallDiff)})`,
-        fix: "Align EXPECTED_SKILL_DIRS in scripts/verify-install.mjs with skills/*/SKILL.md.",
+        rule: "ANTIGRAVITY_HOOKS_LOCKSTEP",
+        location: `plugin/hooks.template.json ${groupKey}.${eventKey} matcher=${JSON.stringify(entry?.matcher)} (expected ${JSON.stringify(expectedMatcher)})`,
+        fix: `Keep matcher ${JSON.stringify(expectedMatcher)} for ${groupKey}.${eventKey} in plugin/hooks.template.json.`,
       });
-    }
-
-    const agyHooks = parseJson("plugin/hooks.template.json", antigravityBundle.hooksTemplateJson);
-    if (agyHooks) {
-      for (const [groupKey, eventKey, expectedSubcmd, expectedMatcher] of [
-        ["agyrs-snapshot", "SessionStart", "session-start", null],
-        ["agyrs-guard", "PreToolUse", "hook-pre-tool", "edit_file|write_file"],
-        ["agyrs-invalidate", "PostToolUse", "hook-post-tool", "edit_file|write_file"],
-        ["agyrs-notice", "PreInvocation", "hook-pre-invocation", null],
-      ]) {
-        const list = agyHooks?.[groupKey]?.[eventKey];
-        if (!Array.isArray(list) || list.length === 0) {
-          issues.push({
-            rule: "ANTIGRAVITY_HOOKS_LOCKSTEP",
-            location: `plugin/hooks.template.json missing ${groupKey}.${eventKey}`,
-            fix: `Keep ${groupKey}.${eventKey} invoking __AGYRS_BIN_CMD__ ${expectedSubcmd} in plugin/hooks.template.json.`,
-          });
-          continue;
-        }
-        const entry = list[0];
-        const cmd = expectedMatcher ? entry?.hooks?.[0]?.command ?? "" : entry?.command ?? "";
-        if (!cmd.includes(`__AGYRS_BIN_CMD__ ${expectedSubcmd}`)) {
-          issues.push({
-            rule: "ANTIGRAVITY_HOOKS_LOCKSTEP",
-            location: `plugin/hooks.template.json ${groupKey}.${eventKey} command=${JSON.stringify(cmd)} missing "__AGYRS_BIN_CMD__ ${expectedSubcmd}"`,
-            fix: `Route ${groupKey}.${eventKey} to "__AGYRS_BIN_CMD__ ${expectedSubcmd}" in plugin/hooks.template.json.`,
-          });
-        }
-        if (expectedMatcher && entry?.matcher !== expectedMatcher) {
-          issues.push({
-            rule: "ANTIGRAVITY_HOOKS_LOCKSTEP",
-            location: `plugin/hooks.template.json ${groupKey}.${eventKey} matcher=${JSON.stringify(entry?.matcher)} (expected ${JSON.stringify(expectedMatcher)})`,
-            fix: `Keep matcher ${JSON.stringify(expectedMatcher)} for ${groupKey}.${eventKey} in plugin/hooks.template.json.`,
-          });
-        }
-      }
     }
   }
 

@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   checkAnalyzeActionLockstep,
   checkAppBoolEnvLockstep,
-  checkCodexAndHostProfilesLockstep,
+  checkHostProfilesLockstep,
   checkCrateDependencyBoundaries,
   checkDocDriftPatterns,
   checkEmbeddedHelpAndSchemaDocs,
@@ -358,21 +358,6 @@ test("plugin sync isolates Antigravity discovery and retires supervisor settings
     $ErrorActionPreference = 'Stop'
     $target = Join-Path $env:LOCALAPPDATA '中文 plugin'
     . ./scripts/sync-plugin.ps1 -HostTarget Antigravity -PluginDir $target -BinaryPath $env:AGYRS_BIN -SkipChecks -DryRun
-    . ./scripts/sync-codex.ps1
-    $candidate = Read-CodexCandidate $env:AGYRS_BIN
-    $codexArgs = ($candidate.Mcp | ConvertFrom-Json).mcpServers.agyrs.args
-    if ($codexArgs[-1] -cne ($ToolManifest.codex_default_tools -join ',')) { throw 'Codex defaults drift' }
-    & {
-      # A future host subset must not be expanded to the catalog by the installer.
-      function Read-ToolManifest {
-        $subset = $ToolManifest | ConvertTo-Json -Depth 10 | ConvertFrom-Json
-        $subset.codex_default_tools = $subset.profiles.all
-        return $subset
-      }
-      $reduced = Read-CodexCandidate $env:AGYRS_BIN
-      $reducedArgs = ($reduced.Mcp | ConvertFrom-Json).mcpServers.agyrs.args
-      if ($reducedArgs[-1] -cne ($ToolManifest.profiles.all -join ',')) { throw 'Codex ignored host defaults' }
-    }
     $code = Read-ToolSelection ([pscustomobject]@{ args = @('--profile', 'code') }) $DefaultCodeTools $DefaultCodeEagerTools
     if (-not (Test-SameStringSet $code.Enabled $ToolManifest.profiles.code)) { throw 'code profile drift' }
     if (Test-SameStringSet @('exec') @('EXEC')) { throw 'tool names must be case-sensitive' }
@@ -381,7 +366,7 @@ test("plugin sync isolates Antigravity discovery and retires supervisor settings
       function Invoke-PluginEngine {
         [pscustomobject]@{ ExitCode = 0; Stdout = ($fixture | ConvertTo-Json -Depth 10 -Compress) }
       }
-      foreach ($field in @('default_eager_tools', 'code_eager_tools', 'shell_eager_tools', 'codex_eager_tools')) {
+      foreach ($field in @('default_eager_tools', 'code_eager_tools', 'shell_eager_tools')) {
         $before = $fixture.$field
         $fixture.$field = @('analyze')
         try {
@@ -391,9 +376,11 @@ test("plugin sync isolates Antigravity discovery and retires supervisor settings
           if ($_.Exception.Message -notlike "Inconsistent $field in agyrs schema*") { throw }
         } finally { $fixture.$field = $before }
       }
-      $fixture.PSObject.Properties.Remove('codex_default_tools')
-      $legacy = Read-ToolManifest 'fixture'
-      if (($legacy.codex_default_tools -join ',') -cne ($fixture.tools.name -join ',')) { throw 'v1 Codex fallback drift' }
+      foreach ($v in @(1, 2)) {
+        $fixture.schema_version = $v
+        $parsed = Read-ToolManifest 'fixture'
+        if (-not (Test-SameStringSet $parsed.default_eager_tools $ToolManifest.default_eager_tools)) { throw "v$v eager drift" }
+      }
       $fixture.read_only_denied_tools[0] = $fixture.read_only_denied_tools[1]
       try {
         $null = Read-ToolManifest 'fixture'
@@ -413,12 +400,10 @@ test("plugin sync isolates Antigravity discovery and retires supervisor settings
     if ($env:AGYRS_HOST_PROFILE -cne 'codex' -or $env:AGYRS_IPC_TOKEN -cne 'fixture') { throw 'leaked environment' }
     $syncSource = [IO.File]::ReadAllText((Join-Path (Get-Location) 'scripts/sync-plugin.ps1'))
     if ($syncSource -match 'Invoke-PluginReload|NoReload') { throw 'supervisor sync hooks remain' }
-    if ($codexArgs -contains '--hot-reload' -or $codexArgs -contains '--hot-reload-worker') { throw 'retired Codex reload arg remains' }
-    if (($candidate.Mcp | ConvertFrom-Json).mcpServers.agyrs.env_vars -contains 'AGYRS_HOT_RELOAD') { throw 'retired Codex reload env remains' }
     if (Test-Path -LiteralPath $target) { throw 'dry run created a plugin' }
   `], { cwd: REPO_ROOT, encoding: "utf8", env, timeout: 15_000 });
   assert.equal(run.status, 0, run.stderr);
-  assert.doesNotMatch(run.stdout, /active sessions:|Codex reload:/i);
+  assert.doesNotMatch(run.stdout, /active sessions:|plugin reload:/i);
 });
 
 test("Inspect-StepSummary enforces RequirePattern when present", t => {
@@ -656,17 +641,24 @@ test("schema manifest rejects stale CLI-only, permission, profile and eager tool
   const manifest = readSchema(["--manifest"]);
   const catalog = parseToolManifest(manifest);
   assert.deepEqual(catalog.profiles.all, readSchema([]).tools.map(tool => tool.name));
-  assert.deepEqual(catalog.codexDefaultTools, readSchema(["--host", "codex"]).tools.map(tool => tool.name));
-  const legacy = { ...manifest };
-  delete legacy.codex_default_tools;
-  assert.deepEqual(parseToolManifest(legacy).codexDefaultTools, catalog.allTools);
-  for (const bad of [[], null, "exec", ["exec", "exec"], ["unknown"], ["exec"]]) {
-    assert.throws(() => parseToolManifest({ ...manifest, codex_default_tools: bad }), /codex_(default|eager)_tools/);
+  for (const version of [1, 2]) {
+    const input = structuredClone(manifest);
+    input.schema_version = version;
+    if (version === 2) {
+      // A v1 executable can still be selected for standalone hygiene checks.
+      delete input.codex_default_tools;
+      delete input.codex_eager_tools;
+      delete input.inline_max_bytes.codex;
+      for (const tool of input.tools) delete tool.codex_eager;
+    }
+    assert.deepEqual(parseToolManifest(input), catalog);
+    for (const bad of [[], null, "exec", ["exec", "exec"], ["unknown"]]) {
+      assert.throws(() => parseToolManifest({ ...input, default_eager_tools: bad }), /default_eager_tools/);
+    }
+    const invalidFlag = structuredClone(input);
+    delete invalidFlag.tools[0].default_eager;
+    assert.throws(() => parseToolManifest(invalidFlag), /tools/);
   }
-  const reduced = parseToolManifest({ ...manifest, codex_default_tools: catalog.profiles.all });
-  const codex = budgetProfiles(reduced).find(profile => profile.name === "codex");
-  assert.deepEqual(codex.args, ["--tools", catalog.profiles.all.join(",")]);
-  assert.deepEqual(codex.enabled, catalog.profiles.all);
   assert.deepEqual(new Set(catalog.profiles.all), new Set([...catalog.codeTools, ...catalog.defaultUnifiedShellTools]));
   assert.deepEqual(catalog.shellEager,
     manifest.tools.filter(tool => tool.engine === "shell" && tool.default_eager).map(tool => tool.name));
@@ -686,10 +678,13 @@ test("schema manifest rejects stale CLI-only, permission, profile and eager tool
   assert.throws(() => parseToolManifest({ ...manifest,
     cli_only_tools: [...manifest.cli_only_tools, catalog.allTools[0]],
   }), /cli_only_tools/);
-  for (const key of ["read_only_denied_tools", "default_eager_tools", "code_eager_tools", "codex_eager_tools"]) {
-    assert.throws(() => parseToolManifest({ ...manifest, [key]: manifest[key].slice(1) }), /derived tool lists/, key);
+  for (const key of ["read_only_denied_tools", "default_eager_tools", "code_eager_tools"]) {
+    const stale = manifest[key].length ? manifest[key].slice(1) : ["read_slices"];
+    assert.throws(() => parseToolManifest({ ...manifest, [key]: stale }), /derived tool lists/, key);
   }
-  assert.throws(() => parseToolManifest({ ...manifest, schema_version: 0 }), /schema_version/);
+  for (const schema_version of [0, 3, null, "2"]) {
+    assert.throws(() => parseToolManifest({ ...manifest, schema_version }), /schema_version/);
+  }
   assert.throws(() => parseToolManifest({ ...manifest, tools: [...manifest.tools, manifest.tools[0]] }), /tools/);
 });
 
@@ -725,11 +720,11 @@ test("APP_BOOL_ENV_LOCKSTEP enforces registration in agyrs-snapshot except AGYRS
     rel: "crates/agyrs-app/src/options.rs",
     text: '"AGYRS_HOT_RELOAD" "AGYRS_SESSION_IPC" "AGYRS_NO_IPC" "AGYRS_ALLOW_OUTSIDE_CWD" "AGYRS_LSP_DISABLE"',
   };
-  const codexRefs = {
-    rel: "crates/agyrs-mcp/src/hooks/codex.rs",
-    text: 'read_optional_env_bool("AGYRS_CODEX_PATCH_RECEIPT")',
-  };
   const workspaceRefs = [
+    {
+      rel: "crates/agyrs-core/src/limits.rs",
+      text: 'read_optional_env_bool("AGYRS_READ_EXPAND")',
+    },
     {
       rel: "crates/agyrs-core/src/workspace/disk_cache.rs",
       text: '"AGYRS_INDEX_DISK_CACHE"',
@@ -741,7 +736,6 @@ test("APP_BOOL_ENV_LOCKSTEP enforces registration in agyrs-snapshot except AGYRS
   };
   const snapshotAllowed = checkAppBoolEnvLockstep(envFlagsSrc, [
     appRefs,
-    codexRefs,
     brokerRefs,
     ...workspaceRefs,
     {
@@ -753,7 +747,6 @@ test("APP_BOOL_ENV_LOCKSTEP enforces registration in agyrs-snapshot except AGYRS
 
   const snapshotUnregistered = checkAppBoolEnvLockstep(envFlagsSrc, [
     appRefs,
-    codexRefs,
     brokerRefs,
     ...workspaceRefs,
     {
@@ -867,12 +860,12 @@ test("maintenance growth is advisory but host variables need one documented owne
   for (const invalid of [{ env_vars: "AGYRS_OPTION" }, { env: null }, { env: [] }]) {
     assert.equal(checkConfigReference("host.json", invalid, "")[0]?.rule, "HOST_ENV_REFERENCE");
   }
-  const forwarded = Array.from({ length: 12 }, (_, i) => "AGYRS_" + i);
+  const settings = Array.from({ length: 7 }, (_, i) => "AGYRS_" + i);
   const warn = (lines, count, vars) => maintenanceWarnings({ "README.md": "x\r\n".repeat(lines) }, { allTools: Array(count) }, vars);
-  assert.deepEqual(warn(200, 19, [...forwarded, "LOCALAPPDATA"]), []);
-  const notes = warn(201, 20, [...forwarded, "AGYRS_NEXT"]);
+  assert.deepEqual(warn(200, 19, [...settings, "LOCALAPPDATA"]), []);
+  const notes = warn(201, 20, [...settings, "AGYRS_NEXT"]);
   assert.equal(notes.length, 3);
-  assert.match(notes.join(" "), /README\.md: 201.*MCP tools: 20.*AGYRS_.*13/);
+  assert.match(notes.join(" "), /README\.md: 201.*MCP tools: 20.*AGYRS_.*8/);
 });
 
 test("published changelog permits new entries but protects every released section", () => {
@@ -897,7 +890,7 @@ test("published changelog permits new entries but protects every released sectio
 test("STALE_DOC_REF catches outdated tool counts, SECURITY.md defaults, and invalid Skill CLI/MCP params", () => {
   assert.equal(checkDocDriftPatterns("README.md", "hookSpecificOutput").length, 1);
   assert.equal(checkDocDriftPatterns("scripts/prefix-budget.mjs", "Claude Code").length, 1);
-  assert.deepEqual(checkDocDriftPatterns("scripts/prefix-budget.mjs", "parsed.hookSpecificOutput"), []);
+  assert.equal(checkDocDriftPatterns("scripts/prefix-budget.mjs", "parsed.hookSpecificOutput").length, 1);
   for (const label of ["3 Eager + 9 Lazy", "5 Eager + 5 Lazy", "5 常驻 + 5 懒加载", "10 Default", "默认 10 工具"]) {
     const issues = checkDocDriftPatterns("plugin/README.md", label);
     assert.equal(issues.length, 1);
@@ -1216,109 +1209,41 @@ test("derived IPC/file-write catalogs and WRITE_TOOL_SSOT_LOCKSTEP catch missing
   );
 });
 
-test("CODEX_MANIFEST_LOCKSTEP, HOST_EAGER_LOCKSTEP, and HOST_SKILLS_LOCKSTEP catch Codex & Antigravity manifest, env, eager, hook, and skill drift", () => {
-  const realBundle = {
-    pluginJson: fs.readFileSync(path.join(REPO_ROOT, "codex", "plugin.json"), "utf8"),
-    marketplaceJson: fs.readFileSync(path.join(REPO_ROOT, "codex", "marketplace.json"), "utf8"),
-    mcpServer: JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "codex", "mcp.json"), "utf8")).mcpServers.agyrs,
-    hooksJson: fs.readFileSync(path.join(REPO_ROOT, "codex", "hooks.json"), "utf8"),
-  };
+test("Antigravity profiles reject eager, skill and hook drift", () => {
   const realAgyBundle = {
     syncPluginSrc: fs.readFileSync(path.join(REPO_ROOT, "scripts", "sync-plugin.ps1"), "utf8"),
     verifyInstallSrc: fs.readFileSync(path.join(REPO_ROOT, "scripts", "verify-install.mjs"), "utf8"),
     hooksTemplateJson: fs.readFileSync(path.join(REPO_ROOT, "plugin", "hooks.template.json"), "utf8"),
   };
   const realBudget = fs.readFileSync(path.join(REPO_ROOT, "scripts", "prefix-budget.mjs"), "utf8");
-  const realSyncCodex = fs.readFileSync(path.join(REPO_ROOT, "scripts", "sync-codex.ps1"), "utf8");
   const ssot = parseToolManifest(readSchema(["--manifest"]));
   const profiles = budgetProfiles(ssot);
   const skills = ["agyrs-code-intel", "agyrs-edit-shell"];
 
-  assert.deepEqual(
-    checkCodexAndHostProfilesLockstep(ssot, realBundle, profiles, realBudget, realSyncCodex, skills, realAgyBundle),
-    []
-  );
-
-  const optIn = structuredClone(realBundle.mcpServer);
-  optIn.args = ["mcp", "--ipc", "--hot-reload", "--tools", "__TOOLS__"];
-  const checkOptIn = () => checkCodexAndHostProfilesLockstep(
-    ssot, { ...realBundle, mcpServer: optIn }, profiles, realBudget, realSyncCodex, skills, realAgyBundle
-  );
-  assert.ok(checkOptIn().some(i => i.location.includes("mcp.json args")));
-  optIn.args = ["mcp", "--ipc", "--tools", "__TOOLS__"];
-  assert.deepEqual(checkOptIn(), []);
-
-  // Reject a wrapper, lost overrides, missing timeouts and misrouted hook events independently.
-  const server = structuredClone(realBundle.mcpServer);
-  server.env.AGYRS_SHELL_SCRUB_ENV = "0";
-  server.command = "cmd.exe";
-  server.args = ["/c", "bin\\start-mcp.cmd"];
-  server.env_vars = server.env_vars.filter(key => !["AGYRS_IPC_DIR", "CODEX_HOME"].includes(key));
-  delete server.startup_timeout_sec;
-  server.tool_timeout_sec = 30;
-  const badHooks = JSON.parse(realBundle.hooksJson);
-  badHooks.hooks.PostToolUse[0].hooks[0].command = badHooks.hooks.PreToolUse[0].hooks[0].command;
-  badHooks.hooks.PreToolUse[0].hooks[0].command = "powershell.exe -Command start-mcp.cmd hook-codex PreToolUse";
-  const manifestIssues = checkCodexAndHostProfilesLockstep(
-    ssot,
-    { ...realBundle, mcpServer: server, hooksJson: JSON.stringify(badHooks) },
-    profiles,
-    realBudget,
-    realSyncCodex,
-    skills,
-    realAgyBundle
-  );
-  for (const field of ["AGYRS_SHELL_SCRUB_ENV", "mcp.json command", "mcp.json args", "AGYRS_IPC_DIR",
-    "CODEX_HOME", "startup_timeout_sec", "tool_timeout_sec", "hooks.json PreToolUse", "hooks.json PostToolUse"]) {
-    assert.ok(manifestIssues.some(i => i.rule === "CODEX_MANIFEST_LOCKSTEP" && i.location.includes(field)),
-      JSON.stringify(manifestIssues));
+  const check = (candidates, names = skills, bundle = realAgyBundle) =>
+    checkHostProfilesLockstep(ssot, candidates, realBudget, names, bundle);
+  assert.deepEqual(check(profiles), []);
+  for (const name of ["antigravity", "antigravity-code"]) {
+    const badProfiles = structuredClone(profiles);
+    const profile = badProfiles.find(p => p.name === name);
+    const eagerIssues = candidates => check(candidates).filter(issue => issue.rule === "HOST_EAGER_LOCKSTEP");
+    profile.eager = profile.eager.filter(tool => tool !== "read_slices");
+    assert.match(eagerIssues(badProfiles)[0].location, /read_slices/);
+    delete profile.eager;
+    assert.match(eagerIssues(badProfiles)[0].location, /missing/);
+    assert.match(eagerIssues(badProfiles.filter(p => p !== profile))[0].location, /missing/);
   }
-
-  // Drifted Codex eager list in prefix-budget.mjs
-  const badProfiles = structuredClone(profiles);
-  const codex = badProfiles.find(profile => profile.name === "codex");
-  codex.eager = codex.eager.filter(name => name !== "read_slices");
-  const eagerIssues = checkCodexAndHostProfilesLockstep(
-    ssot,
-    realBundle,
-    badProfiles,
-    realBudget,
-    realSyncCodex,
-    skills,
-    realAgyBundle
-  );
-  assert.ok(
-    eagerIssues.some((i) => i.rule === "HOST_EAGER_LOCKSTEP" && i.location.includes("read_slices")),
-    JSON.stringify(eagerIssues)
-  );
-
-  // Extra skill directory not wired into sync-codex.ps1, sync-plugin.ps1, verify-install.mjs, or prefix-budget.mjs
-  const skillIssues = checkCodexAndHostProfilesLockstep(
-    ssot,
-    realBundle,
-    profiles,
-    realBudget,
-    realSyncCodex,
-    [...skills, "agyrs-extra"],
-    realAgyBundle
-  );
+  // An extra skill must be reflected in prefix budgeting, installation and verification.
+  const skillIssues = check(profiles, [...skills, "agyrs-extra"]);
   assert.equal(
     skillIssues.filter((i) => i.rule === "HOST_SKILLS_LOCKSTEP").length,
-    4,
+    3,
     JSON.stringify(skillIssues)
   );
 
   // Drifted Antigravity hooks template matcher
   const badAgyHooks = realAgyBundle.hooksTemplateJson.replace('"edit_file|write_file"', '"edit_file"');
-  const agyHookIssues = checkCodexAndHostProfilesLockstep(
-    ssot,
-    realBundle,
-    profiles,
-    realBudget,
-    realSyncCodex,
-    skills,
-    { ...realAgyBundle, hooksTemplateJson: badAgyHooks }
-  );
+  const agyHookIssues = check(profiles, skills, { ...realAgyBundle, hooksTemplateJson: badAgyHooks });
   assert.ok(
     agyHookIssues.some((i) => i.rule === "ANTIGRAVITY_HOOKS_LOCKSTEP" && i.location.includes("PreToolUse")),
     JSON.stringify(agyHookIssues)

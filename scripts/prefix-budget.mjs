@@ -4,9 +4,9 @@
  *
  * Verifies:
  * 1. Rule templates stay under Antigravity's 24,000 B cap and tight Turn-0 budgets.
- * 2. Skill frontmatters stay compact (injected into Turn-0 system prompt across hosts).
+ * 2. Skill frontmatters stay compact (injected into Turn-0 system prompt for Antigravity).
  * 3. Two cold MCP handshakes yield byte-identical canonical `tools/list` SHA-256 and zero stderr.
- * 4. Each host's own SessionStart hook emits deterministic subagent context without Git
+ * 4. The Antigravity SessionStart hook emits deterministic subagent context without Git
  *    and a static-first main-session snapshot in the host's native envelope.
  * 5. Combined Turn-0 prefix budget stays strictly bounded.
  */
@@ -17,6 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { renderToolRules } from "./antigravity-rules.mjs";
 import { buildRegistrationEnv, withWindowsEnvOverrides } from "./child-env.mjs";
 import { loadToolManifest } from "./hygiene/manifest.mjs";
@@ -34,7 +35,7 @@ const LIMITS = {
 };
 
 const EXPECTED_SKILLS = ["agyrs-code-intel", "agyrs-edit-shell"];
-const PROFILE_NAMES = ["antigravity", "antigravity-code", "codex", "antigravity-read-only", "antigravity-filtered"];
+const PROFILE_NAMES = ["antigravity", "antigravity-code", "antigravity-read-only", "antigravity-filtered"];
 
 export function budgetProfiles(manifest) {
   const unified = {
@@ -50,11 +51,6 @@ export function budgetProfiles(manifest) {
       name: "antigravity-code", host: "antigravity", args: ["--profile", "code"], rules: "plugin/rules/AGENTS.windows-code.md",
       enabled: manifest.profiles.code, eager: [...manifest.codeEager].sort(),
       bodyBaseline: { "agyrs-code-intel": 5484, "agyrs-edit-shell": 3914 },
-    },
-    {
-      name: "codex", host: "codex", args: ["--tools", manifest.codexDefaultTools.join(",")], rules: null,
-      enabled: manifest.codexDefaultTools, eager: [...manifest.codexEager].sort(),
-      bodyBaseline: { "agyrs-code-intel": 5948, "agyrs-edit-shell": 8660 },
     },
     {
       ...unified, name: "antigravity-read-only", args: ["--read-only"], readOnly: true,
@@ -114,7 +110,7 @@ function resolveBinary(explicitBin) {
 }
 
 function profileEnv(profile) {
-  const template = profile.host === "codex" ? "codex/mcp.json" : "plugin/mcp_config.template.json";
+  const template = "plugin/mcp_config.template.json";
   const { env } = JSON.parse(fs.readFileSync(path.join(ROOT, template), "utf8")).mcpServers.agyrs;
   return buildRegistrationEnv({
     AGYRS_TOOL_PROFILE: null,
@@ -182,12 +178,12 @@ function coldMcpToolsList(binPath, profile, env) {
   };
 }
 
-function runSessionStart(binPath, host, payloadObj, baseEnv) {
+function runSessionStart(binPath, payloadObj, baseEnv) {
   const env = withWindowsEnvOverrides(baseEnv, {
     AGYRS_STABLE_PREFIX_ONLY: null,
     AGY_SUBAGENT: null,
   });
-  const args = host === "codex" ? ["hook-codex", "SessionStart"] : ["session-start"];
+  const args = ["session-start"];
   const res = spawnSync(binPath, args, {
     cwd: ROOT,
     input: JSON.stringify(payloadObj),
@@ -206,16 +202,7 @@ function runSessionStart(binPath, host, payloadObj, baseEnv) {
   } catch (e) {
     throw new Error(`session-start emitted invalid JSON: ${e.message} (raw=${stdout.slice(0, 300)})`);
   }
-  let context;
-  if (host === "codex") {
-    const output = parsed.hookSpecificOutput;
-    if (output?.hookEventName !== "SessionStart" || typeof output.additionalContext !== "string") {
-      throw new Error("Invalid hook-codex SessionStart response");
-    }
-    context = output.additionalContext;
-  } else {
-    context = parsed.injectSteps.map(step => step?.systemMessage?.systemMessage).filter(Boolean).join("\n");
-  }
+  const context = parsed.injectSteps.map(step => step?.systemMessage?.systemMessage).filter(Boolean).join("\n");
   return { raw: stdout, context, stderr };
 }
 
@@ -229,20 +216,17 @@ function measureMcp(binPath, profile, env, failures, observation) {
   const toolsListSha256 = sha256(first.canonical);
   const allBytes = first.tools.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool)), 0);
   const names = first.tools.map(tool => tool.name).sort();
-  if (names.join() !== [...profile.enabled].sort().join()) {
+  if (!isDeepStrictEqual(names, [...profile.enabled].sort())) {
     failures.push(`Expected enabled MCP tools [${profile.enabled}], got [${names}]`);
   }
   // Antigravity gets its eager list from the installer, checked against the manifest in hygiene.
-  const antigravity = profile.host === "antigravity";
-  if (antigravity && first.tools.some(tool => Object.keys(tool._meta ?? {}).some(key => key.startsWith("anthropic/")))) {
+  if (first.tools.some(tool => Object.keys(tool._meta ?? {}).some(key => key.startsWith("anthropic/")))) {
     failures.push("Antigravity tools/list contains unused anthropic metadata");
   }
-  const marked = first.tools.filter(tool => antigravity
-    ? profile.eager.includes(tool.name)
-    : tool._meta?.["anthropic/alwaysLoad"] === true);
+  const marked = first.tools.filter(tool => profile.eager.includes(tool.name));
   const eagerTools = marked.map(tool => tool.name);
   const eagerBytes = marked.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool)), 0);
-  if ([...eagerTools].sort().join() !== profile.eager.join()) {
+  if (!isDeepStrictEqual([...eagerTools].sort(), profile.eager)) {
     failures.push(`Expected eager MCP tools [${profile.eager}], got [${eagerTools}]`);
   }
   if (eagerBytes > LIMITS.eagerToolsSchemaBytes) {
@@ -304,12 +288,12 @@ function measureSkills(binPath, profile, env, failures, warnings) {
   return { files, frontmatterBytes, bodyBytes };
 }
 
-function measureSnapshot(binPath, host, env, failures) {
-  const main = host === "codex" ? { cwd: ROOT, hook_event_name: "SessionStart" } : { workspacePaths: [ROOT] };
+function measureSnapshot(binPath, env, failures) {
+  const main = { workspacePaths: [ROOT] };
   const stable = { ...main, parent_session_id: "prefix-gate-parent" };
-  const first = runSessionStart(binPath, host, stable, env);
-  const second = runSessionStart(binPath, host, stable, env);
-  const full = runSessionStart(binPath, host, main, env);
+  const first = runSessionStart(binPath, stable, env);
+  const second = runSessionStart(binPath, stable, env);
+  const full = runSessionStart(binPath, main, env);
   const deterministic = first.raw === second.raw;
   if (!deterministic) failures.push("Non-deterministic subagent SessionStart snapshot");
   const stderr = first.stderr || second.stderr || full.stderr;
@@ -329,18 +313,17 @@ function measureSnapshot(binPath, host, env, failures) {
   const git = mainText.indexOf("Git: branch");
   const staticBeforeGitOk = project >= 0 && layout > project && (git < 0 || git > layout);
   if (!staticBeforeGitOk) failures.push("Expected Project then Layout before Git in main SessionStart context");
-  const hook = host === "codex" ? "hook-codex SessionStart" : "session-start";
-  return { hook, stableBytes, stableSha256: sha256(first.raw), deterministic, staticBeforeGitOk };
+  return { hook: "session-start", stableBytes, stableSha256: sha256(first.raw), deterministic, staticBeforeGitOk };
 }
 
 function measureProfile(binPath, profile, failures, warnings, state, observation) {
   const env = withWindowsEnvOverrides(profileEnv(profile), { AGYRS_PLUGIN_DATA: state, AGYRS_IPC_DIR: state });
   const mcp = measureMcp(binPath, profile, env, failures, observation);
   const skills = measureSkills(binPath, profile, env, failures, warnings);
-  const sessionStart = measureSnapshot(binPath, profile.host, env, failures);
-  const ruleBytes = profile.rules ? Buffer.byteLength(renderToolRules(
+  const sessionStart = measureSnapshot(binPath, env, failures);
+  const ruleBytes = Buffer.byteLength(renderToolRules(
     fs.readFileSync(path.join(ROOT, profile.rules), "utf8"), profile.enabled, profile.readOnly,
-  )) : 0;
+  ));
   if (ruleBytes > LIMITS.pluginRuleTemplateBytes) {
     failures.push(`Rendered rules are ${ruleBytes} B (limit ${LIMITS.pluginRuleTemplateBytes} B)`);
   }

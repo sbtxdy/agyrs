@@ -14,7 +14,7 @@ const script = fileURLToPath(import.meta.url)
 const defaultPluginDir = join(homedir(), '.gemini', 'config', 'plugins', 'agyrs')
 const defaultDefinitionsDir = join(homedir(), '.gemini', 'antigravity-cli', 'mcp', server)
 
-// Calling agy from Codex must not select the caller's text deduplication, IPC or session.
+// Keep the caller's output settings, IPC and session out of the host process.
 export function antigravityEnv(serverEnv = {}, base = process.env) {
   return buildRegistrationEnv({ AGYRS_HOST_PROFILE: 'antigravity', AGYRS_MAX_INLINE_BYTES: null, ...serverEnv }, base)
 }

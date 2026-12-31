@@ -32,7 +32,6 @@ $ErrorActionPreference = "Stop"
 
 $releaseScripts = @(
     "sync-plugin.ps1"
-    "sync-codex.ps1"
     "sync-transaction.ps1"
     "sync-destination.ps1"
     "build-snapshot.ps1"
@@ -306,10 +305,6 @@ $requiredFiles = @(
     "plugin/hooks.read-preview.template.json"
     "plugin/rules/AGENTS.windows.md"
     "plugin/rules/AGENTS.windows-code.md"
-    "codex/plugin.json"
-    "codex/marketplace.json"
-    "codex/mcp.json"
-    "codex/hooks.json"
     "skills/agyrs-code-intel/SKILL.md"
     "skills/agyrs-edit-shell/SKILL.md"
     foreach ($name in $releaseScripts) { "scripts/$name" }
