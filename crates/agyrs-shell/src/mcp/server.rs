@@ -195,7 +195,9 @@ impl McpSession {
     async fn dispatch_tool(&self, name: &str, arguments: Value, ctx: RequestContext) -> Value {
         self.dispatch_tool_inner(name, arguments, ctx)
             .await
-            .unwrap_or_else(|msg| tool_invalid_params(name, &msg))
+            .unwrap_or_else(|msg| {
+                tool_invalid_params(name, &msg, self.host_profile().inline_max_bytes)
+            })
     }
 
     async fn dispatch_tool_inner(

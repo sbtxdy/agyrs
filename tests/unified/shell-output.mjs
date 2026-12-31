@@ -325,6 +325,31 @@ test('only a fully rejected batch reports an MCP tool error across its receipt p
   }
 })
 
+test('argument errors stay inside the reply limit and keep the reason', options, async t => {
+  const extra = { ...compact, AGYRS_MAX_INLINE_BYTES: '1024' }
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), extra)
+  const logged = await shell(client, 'exec', { cwd: dir, command: 'seq 1 3000' })
+  // A regex error repeats the whole pattern and states the reason on its last line.
+  for (const filler of ['a', '中', '"']) {
+    const bad = { filter_regex: '(' + filler.repeat(3000) }
+    for (const [name, args] of [
+      ['exec', { cwd: dir, command: 'echo ran', options: bad }],
+      ['exec_batch', { cwd: dir, commands: [{ command: 'echo ran', options: bad }] }],
+      ['log_read', { log_id: logged.log_id, options: bad }],
+    ]) {
+      const id = client.nextId
+      const result = await call(client, name, args)
+      const bytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result }))
+      assert.ok(bytes <= 1024, name + ' used ' + bytes + ' bytes for ' + filler)
+      assert.equal(result.isError, true)
+      assert.equal(result.structuredContent, undefined)
+      assert.match(text(result), /^MCP error -32602: Invalid arguments for tool /)
+      assert.match(text(result), /log regex/)
+      assert.match(text(result), /error: unclosed group$/)
+    }
+  }
+})
+
 test('timed-out exec stops the process but keeps its truncated output pageable', options, async t => {
   const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), compact)
   const raw = Array.from({ length: 2000 }, (_, i) => 'line ' + i + '\n').join('') + 'END-BEFORE-TIMEOUT\n'

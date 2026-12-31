@@ -504,10 +504,23 @@ fn tool_error_text(text: String) -> Value {
 }
 
 /// Format an invalid-arguments MCP `-32602` tool error result (without `structuredContent`).
-pub fn tool_invalid_params(tool_name: &str, message: &str) -> Value {
-    tool_error_text(format!(
-        "MCP error -32602: Invalid arguments for tool {tool_name}: {message}"
-    ))
+///
+/// Messages can quote the caller's input (a regex error repeats the whole pattern). One that
+/// would exceed `max_wire_bytes` loses its middle: parsers put the reason at the end.
+pub fn tool_invalid_params(tool_name: &str, message: &str, max_wire_bytes: usize) -> Value {
+    let frame = |message: &str| {
+        tool_error_text(format!(
+            "MCP error -32602: Invalid arguments for tool {tool_name}: {message}"
+        ))
+    };
+    let full = frame(message);
+    if mcp_result_wire_len(&full) <= max_wire_bytes {
+        return full;
+    }
+    let room = max_wire_bytes.saturating_sub(mcp_result_wire_len(&frame("")));
+    let head = clip_json_string(message, room / 2, false);
+    let tail = clip_json_string(message, (room - room / 2).saturating_sub(2), true);
+    frame(&format!("{head}\n{tail}"))
 }
 
 pub(crate) fn retired_diagnostic_hint(tool_name: &str) -> Option<&'static str> {
@@ -590,7 +603,7 @@ mod tests {
 
     #[test]
     fn tool_invalid_params_matches_sdk_format_without_structured_content() {
-        let err = tool_invalid_params("exec", "command must be a non-empty string.");
+        let err = tool_invalid_params("exec", "command must be a non-empty string.", 1024);
         assert_eq!(err["isError"], Value::Bool(true));
         assert!(err.get("structuredContent").is_none());
         let text = err["content"][0]["text"].as_str().unwrap();
@@ -598,6 +611,19 @@ mod tests {
             text,
             "MCP error -32602: Invalid arguments for tool exec: command must be a non-empty string."
         );
+    }
+
+    #[test]
+    fn tool_invalid_params_cuts_the_middle_of_an_oversized_message() {
+        let message = format!(
+            "log regex: regex parse error:\n    ({}\nerror: unclosed group",
+            "中\"".repeat(900)
+        );
+        let err = tool_invalid_params("log_read", &message, 1024);
+        assert!(mcp_result_wire_len(&err) <= 1024, "{err}");
+        let text = err["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("tool log_read: log regex"), "{text}");
+        assert!(text.ends_with("error: unclosed group"), "{text}");
     }
 
     #[test]
