@@ -1636,7 +1636,6 @@ async fn register_session_notifies_hook_and_forwards_analyze_over_ipc() {
         for hint in [
             "Registered session hashes",
             "full ID",
-            "CODEX_THREAD_ID",
             "conversationId",
             "AGYRS_SESSION_ID",
         ] {
@@ -1958,6 +1957,19 @@ mod mock_invalidation {
     use tokio::net::windows::named_pipe::ServerOptions;
     use tokio_util::sync::CancellationToken;
 
+    // The test runner remains alive while the isolated child exercises real discovery.
+    // A foreign build accepts invalidation frames but cannot receive forwarded tools.
+    pub(super) fn other_resident(path: &Path) -> SessionDiscoveryRecord {
+        let mut record =
+            SessionDiscoveryRecord::from_json_str(&fs::read_to_string(path).unwrap()).unwrap();
+        record.pid = std::env::var("AGYRS_TEST_PARENT_PID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        record.build_profile = Some("other-build".to_string());
+        record
+    }
+
     pub(super) async fn spawn_mock_invalidate_peer(
         tag: &str,
         roots: &[PathBuf],
@@ -2040,7 +2052,7 @@ mod mock_invalidation {
 }
 
 fn isolated_invalidation_host(modes: &[&str]) -> Option<(String, PathBuf, PathBuf)> {
-    // Each mode gets private defaults, including Codex's explicit AGYRS_IPC_DIR.
+    // Check implicit and explicit default directories as well as private scopes.
     // Never mutate the test runner's process environment or contact an installed host.
     const CHILD: &str = "AGYRS_TEST_INVALIDATION_HOST";
     let Ok(mode) = std::env::var(CHILD) else {
@@ -2062,8 +2074,8 @@ fn isolated_invalidation_host(modes: &[&str]) -> Option<(String, PathBuf, PathBu
                 .env_remove(ENV_IPC_DIR)
                 .env_remove(ENV_IPC_ENDPOINT)
                 .env_remove(ENV_IPC_TOKEN);
-            if mode == "agyrs-codex" {
-                child.env(ENV_IPC_DIR, local.join("agyrs-codex/ipc"));
+            if mode == "explicit" {
+                child.env(ENV_IPC_DIR, local.join("agyrs/ipc"));
             } else if mode == "custom" {
                 child.env(ENV_IPC_DIR, local.join("private/agyrs/ipc"));
             } else if mode == "endpoint" {
@@ -2094,41 +2106,37 @@ fn isolated_invalidation_host(modes: &[&str]) -> Option<(String, PathBuf, PathBu
         &local,
         Path::new(&std::env::var_os("LOCALAPPDATA").expect("private IPC fixture")),
     ));
-    let peer = if mode == "agyrs-codex" {
-        "agyrs"
-    } else {
-        "agyrs-codex"
-    };
-    let peer_dir = local.join(peer).join("ipc");
+    let peer_dir = resolve_ipc_runtime_dir().expect("local IPC directory");
+    assert_eq!(
+        client::uses_default_ipc_dir(),
+        matches!(mode.as_str(), "agyrs" | "explicit" | "disabled")
+    );
     Some((mode, local, peer_dir))
 }
 
 #[tokio::test]
-async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
+async fn only_same_directory_residents_exchange_verified_same_workspace_invalidations() {
     use client::{
         notify_external_writes_in_dir, notify_session_start_in_dir, try_forward_tool_in_dir,
     };
     use mock_invalidation::spawn_mock_invalidate_peer;
 
-    let modes = ["agyrs", "agyrs-codex", "custom", "endpoint", "disabled"];
+    let modes = ["agyrs", "explicit", "custom", "endpoint", "disabled"];
     let Some((mode, local, peer_dir)) = isolated_invalidation_host(&modes) else {
         return;
     };
     let root = local.join("repo");
     fs::create_dir(&root).expect("workspace");
     let roots = std::slice::from_ref(&root);
-    let (frames, task, stop) =
-        spawn_mock_invalidate_peer("peer", roots, &peer_dir, "session-peer.json").await;
-    let record = fs::read_to_string(peer_dir.join("session-peer.json")).expect("peer record");
-    let mut peer_record = SessionDiscoveryRecord::from_json_str(&record).expect("peer");
-    let path = peer_dir.join("session-peer.json");
-    if mode == "custom" {
-        let sibling = local.join("private/agyrs-codex/ipc/session-peer.json");
-        write_discovery_file_atomic(&sibling, &peer_record).expect("private lookalike");
-    }
+    let (frames, task, stop) = spawn_mock_invalidate_peer(
+        "private",
+        roots,
+        &local.join("other/ipc"),
+        "session-peer.json",
+    )
+    .await;
     let changed = [PathBuf::from("src/lib.rs")];
-    let local_dir = resolve_ipc_runtime_dir().expect("local IPC directory");
-    notify_external_writes_in_dir(&root, &changed, Some(&local_dir)).await;
+    notify_external_writes_in_dir(&root, &changed, Some(&peer_dir)).await;
     assert!(
         frames.lock().is_empty(),
         "explicit directory must stay local"
@@ -2145,6 +2153,19 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
         assert!(!client::notify_git_drift_with_ack(&root, None).await);
         assert!(frames.lock().is_empty(), "Git drift ACK must be local");
     }
+    client::notify_peer_writes(&root, roots, &changed).await;
+    notify_external_writes_in_dir(&root, &changed, None).await;
+    stop.cancel();
+    task.await.unwrap();
+    assert!(
+        frames.lock().is_empty(),
+        "another IPC directory received a frame"
+    );
+
+    let (frames, task, stop) =
+        spawn_mock_invalidate_peer("peer", roots, &peer_dir, "session-peer.json").await;
+    let path = peer_dir.join("session-peer.json");
+    let mut peer_record = mock_invalidation::other_resident(&path);
     for (advertised, verified) in [
         (&root, false),
         (&local, true),
@@ -2154,18 +2175,17 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
         peer_record.roots = vec![advertised.to_string_lossy().into_owned()];
         peer_record.roots_verified = verified;
         write_discovery_file_atomic(&path, &peer_record).expect("publish other scope");
-        notify_external_writes_in_dir(&root, &changed, None).await;
+        client::notify_peer_writes(&root, roots, &changed).await;
         assert!(frames.lock().is_empty(), "unrelated or unverified peer");
     }
     peer_record.roots = vec![root.to_string_lossy().into_owned()];
     peer_record.roots_verified = true;
-    peer_record.build_profile = Some("other-build".to_owned());
     write_discovery_file_atomic(&path, &peer_record).expect("publish verified peer");
-    notify_external_writes_in_dir(&root, &["../outside.txt"], None).await;
+    client::notify_peer_writes(&root, roots, &[PathBuf::from("../outside.txt")]).await;
     assert!(frames.lock().is_empty(), "outside path reached the peer");
     let (local_frames, local_task, local_stop) =
-        spawn_mock_invalidate_peer("local", roots, &local_dir, "session-local.json").await;
-    if matches!(mode.as_str(), "agyrs" | "agyrs-codex") {
+        spawn_mock_invalidate_peer("local", roots, &peer_dir, "session-local.json").await;
+    if !matches!(mode.as_str(), "endpoint" | "disabled") {
         write_discovery_file_atomic(&peer_dir.join("session-duplicate.json"), &peer_record)
             .expect("duplicate peer record");
     }
@@ -2214,7 +2234,7 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
     let local_count = usize::from(!matches!(mode.as_str(), "endpoint" | "disabled"));
     assert_eq!(local_frames.lock().len(), local_count);
     let frames = frames.lock();
-    if matches!(mode.as_str(), "agyrs" | "agyrs-codex") {
+    if !matches!(mode.as_str(), "endpoint" | "disabled") {
         assert_eq!(frames.len(), 4);
         let applied_paths: Vec<PathBuf> =
             serde_json::from_value(frames[1]["paths"].clone()).unwrap();
@@ -2229,7 +2249,7 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
     } else {
         assert!(
             frames.is_empty(),
-            "private IPC scope reached a default host"
+            "an explicit endpoint or disabled IPC reached a resident"
         );
     }
 }
@@ -2238,7 +2258,7 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
 async fn resident_writes_notify_other_verified_sessions_in_the_same_host() {
     use mock_invalidation::spawn_mock_invalidate_peer;
 
-    let modes = ["agyrs", "agyrs-codex", "custom", "endpoint", "disabled"];
+    let modes = ["agyrs", "explicit", "custom", "endpoint", "disabled"];
     let Some((mode, local, _)) = isolated_invalidation_host(&modes) else {
         return;
     };
@@ -2250,18 +2270,10 @@ async fn resident_writes_notify_other_verified_sessions_in_the_same_host() {
     let other = spawn_mock_invalidate_peer("other", roots, &dir, "session-other.json").await;
     let unverified =
         spawn_mock_invalidate_peer("unverified", roots, &dir, "session-unverified.json").await;
-    // The parent stays alive until this isolated child exits. Simulate another live
-    // resident without starting a language server or depending on file watcher timing.
     for (name, verified) in [("other", true), ("unverified", false)] {
         let file = dir.join(format!("session-{name}.json"));
-        let mut record =
-            SessionDiscoveryRecord::from_json_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        record.pid = std::env::var("AGYRS_TEST_PARENT_PID")
-            .unwrap()
-            .parse()
-            .unwrap();
+        let mut record = mock_invalidation::other_resident(&file);
         record.roots_verified = verified;
-        record.build_profile = Some("other-build".to_string());
         write_discovery_file_atomic(&file, &record).unwrap();
     }
     fs::copy(
@@ -2296,7 +2308,7 @@ async fn resident_writes_notify_other_verified_sessions_in_the_same_host() {
 async fn local_cli_write_notifies_every_nested_writable_peer_root() {
     use mock_invalidation::spawn_mock_invalidate_peer;
 
-    let Some((_, local, peer_dir)) = isolated_invalidation_host(&["agyrs-codex"]) else {
+    let Some((_, local, peer_dir)) = isolated_invalidation_host(&["explicit"]) else {
         return;
     };
     let root = local.join("workspace");
@@ -2361,8 +2373,7 @@ async fn forwarded_writes_and_rollbacks_notify_each_declared_peer_root() {
     use mock_invalidation::spawn_mock_invalidate_peer;
     use std::sync::Arc;
 
-    let Some((mode, local, peer_dir)) =
-        isolated_invalidation_host(&["agyrs", "agyrs-codex", "custom"])
+    let Some((_, local, peer_dir)) = isolated_invalidation_host(&["agyrs", "explicit", "custom"])
     else {
         return;
     };
@@ -2401,6 +2412,11 @@ async fn forwarded_writes_and_rollbacks_notify_each_declared_peer_root() {
         "session-private.json",
     )
     .await;
+    for name in ["both", "b", "other"] {
+        let file = peer_dir.join(format!("session-{name}.json"));
+        let record = mock_invalidation::other_resident(&file);
+        write_discovery_file_atomic(&file, &record).unwrap();
+    }
     fs::copy(
         peer_dir.join("session-both.json"),
         peer_dir.join("session-copy.json"),
@@ -2470,13 +2486,10 @@ async fn forwarded_writes_and_rollbacks_notify_each_declared_peer_root() {
                 }
             }
             actual.push(frames);
-            let mut want = Vec::new();
-            if mode != "custom" {
-                want.push(json!(["both", a, [first]]));
-                if cross_root {
-                    want.push(json!(["both", b, [second]]));
-                    want.push(json!(["sibling", b, [second]]));
-                }
+            let mut want = vec![json!(["both", a, [first]])];
+            if cross_root {
+                want.push(json!(["both", b, [second]]));
+                want.push(json!(["sibling", b, [second]]));
             }
             expected.push(want);
         }
@@ -2559,6 +2572,33 @@ async fn notify_external_writes_notifies_both_parent_and_subworkspace_resident_s
         );
     }
 
+    let mutation = agyrs_edits::MutationSet {
+        changed_paths: vec![target_file.clone()],
+        affected_roots: vec![parent.clone()],
+        ..Default::default()
+    };
+    client::notify_external_mutation(&mutation, &parent, Some(&ipc_dir)).await;
+    assert_eq!(parent_frames.lock().len(), 2);
+    assert_eq!(sub_frames.lock().len(), 2);
+
+    let below = sub.join("src");
+    let nested_mutation = agyrs_edits::MutationSet {
+        changed_paths: vec![target_file.clone()],
+        affected_roots: vec![below.clone()],
+        ..Default::default()
+    };
+    client::notify_external_mutation(&nested_mutation, &below, Some(&ipc_dir)).await;
+    for frames in [&parent_frames, &sub_frames] {
+        let frames = frames.lock();
+        assert_eq!(
+            frames.len(),
+            3,
+            "a subdirectory CLI must reach its parent workspace"
+        );
+        assert_eq!(frames[2]["cwd"], json!(canonicalize_best_effort(&below)));
+        assert_eq!(frames[2]["paths"], json!([target_file]));
+    }
+
     parent_stop.cancel();
     sub_stop.cancel();
     let _ = parent_task.await;
@@ -2582,6 +2622,12 @@ async fn notify_external_writes_notifies_both_parent_and_subworkspace_resident_s
         both_frames.lock().len(),
         1,
         "server matching both parent and sub roots must only be notified once"
+    );
+    client::notify_external_mutation(&mutation, &parent, Some(&ipc_dir_dup)).await;
+    assert_eq!(
+        both_frames.lock().len(),
+        2,
+        "a narrower alias must not duplicate a mutation"
     );
     both_stop.cancel();
     let _ = both_task.await;

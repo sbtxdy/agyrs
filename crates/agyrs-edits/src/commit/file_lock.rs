@@ -1,4 +1,4 @@
-//! Process-local commit ordering and per-user advisory locks shared by both hosts.
+//! Process-local commit ordering and per-user advisory locks shared by all instances.
 
 use crate::commit::fs_ops::{
     canonicalize_target_path, normalize_path_key, resolve_windows_short_alias_path,

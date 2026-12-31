@@ -62,7 +62,7 @@ pub(crate) async fn notify_external_mutation(
             &root,
             &paths,
             runtime_dir_override,
-            InvalidationScope::Both(&declared),
+            InvalidationScope::Mutation(&declared),
             Duration::from_millis(250),
         )
         .await;

@@ -19,7 +19,7 @@ use tokio::time::{Duration, Instant, timeout};
 pub(super) fn ambiguous_servers(candidates: &[IpcCandidate]) -> String {
     let pids: Vec<_> = candidates.iter().filter_map(|c| c.pid).take(4).collect();
     format!(
-        "Ambiguous checkpoint session: {} candidate servers (PIDs {pids:?}). Specify session_id (CLI --session-id) using the current full ID from CODEX_THREAD_ID, Antigravity conversationId or AGYRS_SESSION_ID. [effects: none]",
+        "Ambiguous checkpoint session: {} candidate servers (PIDs {pids:?}). Specify session_id (CLI --session-id) using the current full ID from Antigravity conversationId or AGYRS_SESSION_ID. [effects: none]",
         candidates.len()
     )
 }
@@ -536,7 +536,6 @@ mod tests {
             "Ambiguous checkpoint session",
             "session_id",
             "--session-id",
-            "CODEX_THREAD_ID",
             "conversationId",
             "AGYRS_SESSION_ID",
         ] {

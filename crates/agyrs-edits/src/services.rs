@@ -198,7 +198,7 @@ impl WorkspaceSessions {
             format!("Registered session hashes (sample, for reference only): {hashes}.")
         };
         Err(format!(
-            "Ambiguous checkpoint session for {}. {detail} Specify session_id (CLI --session-id) using the current full ID from CODEX_THREAD_ID, Antigravity conversationId or AGYRS_SESSION_ID. [effects: none]",
+            "Ambiguous checkpoint session for {}. {detail} Specify session_id (CLI --session-id) using the current full ID from Antigravity conversationId or AGYRS_SESSION_ID. [effects: none]",
             workspace.display()
         ))
     }
@@ -210,20 +210,14 @@ fn sanitize_env_session_id(raw: &str) -> Option<String> {
 }
 
 pub fn environment_session_id() -> Option<String> {
-    // Keep `agyrs-edits` unit tests hermetic when `cargo test` runs inside a Codex or
-    // Antigravity host that exports CODEX_THREAD_ID / AGYRS_SESSION_ID.
+    // Unit tests must not inherit the caller's session.
     #[cfg(test)]
     {
         None
     }
     #[cfg(not(test))]
     {
-        ["CODEX_THREAD_ID", "AGYRS_SESSION_ID"]
-            .into_iter()
-            .find_map(|key| {
-                let value = std::env::var(key).ok()?;
-                sanitize_env_session_id(&value)
-            })
+        sanitize_env_session_id(&std::env::var("AGYRS_SESSION_ID").ok()?)
     }
 }
 

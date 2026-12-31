@@ -16,29 +16,22 @@ pub(super) fn resident_invalidation_dir() -> Option<PathBuf> {
     resolve_ipc_runtime_dir()
 }
 
-// Codex sets AGYRS_IPC_DIR even for its default. Only the two exact per-user defaults
-// participate. A caller-provided runtime directory or endpoint denotes a private scope.
-pub(in crate::ipc) fn peer_invalidation_dir(
-    runtime_dir_override: Option<&Path>,
-) -> Option<PathBuf> {
-    if runtime_dir_override.is_some() {
-        return None;
-    }
-    let local = std::env::var("LOCALAPPDATA").ok()?;
-    let local = Path::new(local.trim());
-    let runtime = resident_invalidation_dir()?;
-    if !local.is_absolute() || !runtime.is_absolute() {
-        return None;
-    }
-    let canon_local = canonicalize_best_effort(local);
-    let canon_runtime = canonicalize_best_effort(&runtime);
-    let relative = rel_posix_under(&canon_local, &canon_runtime)?;
-    let peer = match relative.to_ascii_lowercase().as_str() {
-        "agyrs/ipc" => "agyrs-codex",
-        "agyrs-codex/ipc" => "agyrs",
-        _ => return None,
+// Broker sharing is confined to the user's default IPC directory.
+pub(in crate::ipc) fn uses_default_ipc_dir() -> bool {
+    let Ok(local) = std::env::var("LOCALAPPDATA") else {
+        return false;
     };
-    Some(canon_local.join(peer).join("ipc"))
+    let local = Path::new(local.trim());
+    let Some(runtime) = resident_invalidation_dir() else {
+        return false;
+    };
+    local.is_absolute()
+        && runtime.is_absolute()
+        && rel_posix_under(
+            &canonicalize_best_effort(local),
+            &canonicalize_best_effort(&runtime),
+        )
+        .is_some_and(|relative| relative.eq_ignore_ascii_case("agyrs/ipc"))
 }
 
 fn filter_peer_invalidation_paths<'a>(
@@ -46,7 +39,7 @@ fn filter_peer_invalidation_paths<'a>(
     paths: impl IntoIterator<Item = &'a String>,
 ) -> Vec<String> {
     // Filter to verified in-root paths so cross-root writes still invalidate the matching root
-    // without disclosing sibling-root paths to the other host.
+    // without disclosing sibling-root paths to another instance.
     paths
         .into_iter()
         .filter(|path| {
@@ -111,6 +104,39 @@ pub(super) fn peer_invalidation_targets(
         }
         for peer in peers {
             targets.push((peer, root.clone(), Arc::clone(&valid)));
+        }
+    }
+    // A CLI can run below an open workspace or write into a nested checkout.
+    // Route from the outer declared root, not from an extra writable child:
+    // ancestors of that child inside the grant need their own declaration.
+    if exclude_pid.is_none() {
+        let route_root = declared
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|root| rel_posix_under(root, cwd).is_some())
+            .min_by_key(|root| root.components().count())
+            .unwrap_or(cwd);
+        let mut add = |root: &Path, paths: &[String], route| {
+            let root = canonicalize_best_effort(root);
+            let mut peers = matching_residents(&root, &records, route, &mut root_cache);
+            peers.retain(|peer| {
+                !targets
+                    .iter()
+                    .any(|(target, _, _)| target.endpoint.eq_ignore_ascii_case(&peer.endpoint))
+            });
+            if peers.is_empty() {
+                return;
+            }
+            let valid: Arc<[String]> = filter_peer_invalidation_paths(&root, paths).into();
+            if !valid.is_empty() {
+                for peer in peers {
+                    targets.push((peer, root.clone(), Arc::clone(&valid)));
+                }
+            }
+        };
+        add(route_root, paths, DiscoveryPurpose::Routing);
+        if let Some((nested, resolved)) = super::narrow_subworkspace_dir(cwd, paths) {
+            add(&nested, &resolved, purpose);
         }
     }
     targets

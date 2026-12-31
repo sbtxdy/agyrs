@@ -50,7 +50,7 @@ fn enabled() -> bool {
     agyrs_core::env_flags::env_var_is_truthy("AGYRS_WORKSPACE_BROKER")
         && !agyrs_lsp::is_lsp_disabled()
         && !super::ipc_disabled_by_env()
-        && super::client::peer_invalidation_dir(None).is_some()
+        && super::client::uses_default_ipc_dir()
 }
 
 pub(crate) fn eligible(manager: &LspManager) -> bool {

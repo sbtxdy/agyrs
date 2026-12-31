@@ -11,7 +11,6 @@ fn interleaved_cli_edits_follow_caller_scope_after_a_second_window_exits() {
         cmd.current_dir(ws.path())
             .env_remove("AGYRS_NO_IPC")
             .env_remove("AGYRS_SESSION_ID")
-            .env_remove("CODEX_THREAD_ID")
             .env_remove("AGYRS_WRITABLE_DIRS")
             .env_remove("AGYRS_READ_ONLY_DIRS");
         cmd
@@ -20,7 +19,7 @@ fn interleaved_cli_edits_follow_caller_scope_after_a_second_window_exits() {
         let host = cli()
             .args(["mcp", "--ipc", "--workspace"])
             .arg(ws.path())
-            .env("CODEX_THREAD_ID", thread)
+            .env("AGYRS_SESSION_ID", thread)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -35,8 +34,7 @@ fn interleaved_cli_edits_follow_caller_scope_after_a_second_window_exits() {
     };
     let run = |thread: &str, args: &[&str]| {
         let output = cli()
-            .env("AGYRS_SESSION_ID", "inherited-parent")
-            .env("CODEX_THREAD_ID", thread)
+            .env("AGYRS_SESSION_ID", thread)
             .args(args)
             .output()
             .unwrap();

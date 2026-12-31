@@ -17,7 +17,7 @@ mod peer_invalidation;
 mod registration;
 
 pub(crate) use mutations::{mutation_paths, notify_external_mutation};
-pub(super) use peer_invalidation::peer_invalidation_dir;
+pub(super) use peer_invalidation::uses_default_ipc_dir;
 use peer_invalidation::{peer_invalidation_targets, resident_invalidation_dir};
 
 pub(super) use registration::check_default_scope;
@@ -170,6 +170,16 @@ fn live_residents(
             }
             continue;
         }
+        // Never resolve a resident's relative paths in the notifying process.
+        if purpose == DiscoveryPurpose::PeerInvalidation
+            && (!record.roots_verified
+                || record
+                    .roots
+                    .iter()
+                    .any(|root| !Path::new(root).is_absolute()))
+        {
+            continue;
+        }
         records.push((path, record));
         if records.len() == MAX_DISCOVERY_SCAN_FILES {
             break;
@@ -191,15 +201,9 @@ fn matching_residents(
         // plugin directory. It can still share this journal, but a fallback
         // directory must never become a route to an unrelated workspace.
         let depth = match_root_specificity_canon(canon_cwd, &record.roots, canon_root_cache);
-        // Routing accepts ancestors. A peer needs an exact, verified workspace root, and
-        // relative discovery paths must never resolve against the calling process's cwd.
+        // Local CLI routing accepts ancestors. Peer writes require an exact root.
         if purpose == DiscoveryPurpose::PeerInvalidation
-            && (!record.roots_verified
-                || depth != Some(canon_cwd.components().count())
-                || record
-                    .roots
-                    .iter()
-                    .any(|root| !Path::new(root).is_absolute()))
+            && depth != Some(canon_cwd.components().count())
         {
             continue;
         }
@@ -237,11 +241,6 @@ fn matching_residents(
 /// Wake the matching resident session after an external editor writes a file.
 pub(crate) async fn notify_external_write(cwd: &Path, path: &Path) {
     notify_external_writes_in_dir(cwd, &[path], None).await;
-}
-
-/// Wake matching resident sessions after local file writes bypass IPC forwarding.
-pub(crate) async fn notify_external_writes(cwd: &Path, paths: &[PathBuf]) {
-    notify_external_writes_in_dir(cwd, paths, None).await;
 }
 
 async fn send_invalidate_chunk(
@@ -329,7 +328,7 @@ fn narrow_subworkspace_dir(cwd: &Path, paths: &[String]) -> Option<(PathBuf, Vec
 enum InvalidationScope<'a> {
     Local,
     Peer(&'a [PathBuf]),
-    Both(&'a [PathBuf]),
+    Mutation(&'a [PathBuf]),
 }
 
 /// Resident edits have already updated their own workspace and language server.
@@ -353,7 +352,7 @@ pub(crate) async fn notify_external_writes_in_dir<P: AsRef<Path>>(
         cwd,
         paths,
         runtime_dir_override,
-        InvalidationScope::Both(&[]),
+        InvalidationScope::Local,
         Duration::from_millis(250),
     )
     .await;
@@ -384,14 +383,6 @@ async fn notify_with_ack<P: AsRef<Path>>(
     if paths.is_empty() || ipc_disabled_by_env() {
         return false;
     }
-    let peer_dir = match scope {
-        InvalidationScope::Local => None,
-        _ => peer_invalidation_dir(runtime_dir_override),
-    };
-    let declared = match scope {
-        InvalidationScope::Peer(roots) | InvalidationScope::Both(roots) => roots,
-        InvalidationScope::Local => &[],
-    };
     let paths: Arc<[String]> = paths
         .iter()
         .map(|p| p.as_ref().to_string_lossy().into_owned())
@@ -400,23 +391,23 @@ async fn notify_with_ack<P: AsRef<Path>>(
     let discover_deadline = (Instant::now() + Duration::from_millis(150)).min(ack_deadline);
     let root = cwd.to_path_buf();
     let dir_override = runtime_dir_override.map(Path::to_path_buf);
-    // Run the scans independently so a busy peer cannot discard a completed local scan.
-    let discover_peers = |dir: PathBuf, exclude_pid| {
-        let root = root.clone();
-        let paths = Arc::clone(&paths);
-        let declared = declared.to_vec();
+    // A resident already updated its own LSP. An external mutation must also
+    // reach each declared grant, including nested roots served by one process.
+    let discovery = match scope {
+        InvalidationScope::Peer(roots) => {
+            let Some(dir) = resident_invalidation_dir() else {
+                return false;
+            };
+            Some((dir, roots.to_vec(), Some(std::process::id())))
+        }
+        InvalidationScope::Mutation(roots) => resident_invalidation_dir()
+            .map(|dir| (dir_override.clone().unwrap_or(dir), roots.to_vec(), None)),
+        InvalidationScope::Local => None,
+    };
+    let local_discovery = if let Some((dir, declared, exclude_pid)) = discovery {
         tokio::task::spawn_blocking(move || {
             peer_invalidation_targets(&root, &declared, &dir, &paths, exclude_pid)
         })
-    };
-    let peer_discovery = peer_dir.map(|dir| discover_peers(dir, None));
-    let local_discovery = if matches!(scope, InvalidationScope::Peer(_)) {
-        // Each resident has its own LSP. Skip the writer, whose local LSP was
-        // already notified, and apply the same verified-root checks to its peers.
-        let Some(dir) = resident_invalidation_dir() else {
-            return false;
-        };
-        discover_peers(dir, Some(std::process::id()))
     } else {
         tokio::task::spawn_blocking(move || {
             let mut targets = Vec::new();
@@ -436,16 +427,11 @@ async fn notify_with_ack<P: AsRef<Path>>(
             targets
         })
     };
-    let mut targets = tokio::time::timeout_at(discover_deadline, local_discovery)
+    let targets = tokio::time::timeout_at(discover_deadline, local_discovery)
         .await
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
-    if let Some(peer) = peer_discovery
-        && let Ok(Ok(peers)) = tokio::time::timeout_at(discover_deadline, peer).await
-    {
-        targets.extend(peers);
-    }
     if targets.is_empty() {
         return false;
     }

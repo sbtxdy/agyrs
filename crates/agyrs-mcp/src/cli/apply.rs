@@ -558,7 +558,7 @@ async fn run_apply_cli_with_services_and_ipc_dir(
         )
         .await;
     // `--no-ipc` still leaves the local workspace transaction authoritative, but it must not
-    // emit cross-host invalidation frames.  Keep external notification behind the same switch
+    // emit cross-process invalidation frames. Keep external notification behind the same switch
     // used for IPC forwarding so local-only applies remain isolated.
     if !dry_run && !prepared.no_ipc {
         crate::ipc::client::notify_external_mutation(

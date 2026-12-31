@@ -22,7 +22,6 @@ fn package_command(executable: &Path, state: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::from(process);
     // Only the resident's SessionStart registrations should supply a session ID.
     cmd.current_dir(cwd)
-        .env_remove("CODEX_THREAD_ID")
         .env_remove("AGYRS_SESSION_ID")
         .env_remove("AGYRS_WORKSPACE")
         .env_remove("AGYRS_SESSION_IPC")
@@ -287,23 +286,16 @@ async fn ipc_source_coverage_follows_the_caller_and_skips_ambiguous_reads() {
         "--symbol",
         "inspected",
     ];
-    for (args, marker, codex) in [
-        (&inspect[..], "fn inspected", true),
-        (&["pack", "packed.rs"][..], "fn packed", false),
+    for (args, marker) in [
+        (&inspect[..], "fn inspected"),
+        (&["pack", "packed.rs"][..], "fn packed"),
         (
             &["analyze", "pack_context", "analyzed.rs"][..],
             "fn analyzed",
-            true,
         ),
     ] {
         let mut caller = command(host.state.path(), root);
-        if codex {
-            caller
-                .env("AGYRS_SESSION_ID", "inherited")
-                .env("CODEX_THREAD_ID", "caller");
-        } else {
-            caller.env("AGYRS_SESSION_ID", "caller");
-        }
+        caller.env("AGYRS_SESSION_ID", "caller");
         let output = timeout(CALL_TIMEOUT, caller.args(args).output())
             .await
             .expect("source read timed out")
@@ -329,8 +321,7 @@ async fn ipc_source_coverage_follows_the_caller_and_skips_ambiguous_reads() {
             "caller",
             json!(["analyzed.rs", "inspected.rs", "packed.rs"]),
         ),
-        (4, "inherited", json!([])),
-        (5, "default", json!([])),
+        (4, "default", json!([])),
     ] {
         let result = host
             .rpc(json!({
@@ -394,7 +385,7 @@ async fn anonymous_source_reads_do_not_join_either_of_two_same_root_residents() 
     }
     let inspect = ["inspect", "--mode", "static", "--symbol", "inspected"];
     let left_inspect = ["inspect", "--mode", "static", "--symbol", "left_inspected"];
-    for (args, name, env_var) in [
+    for (args, name, session) in [
         (&inspect[..], "inspected", None),
         (&["pack", "packed.rs"][..], "packed", None),
         (
@@ -402,25 +393,13 @@ async fn anonymous_source_reads_do_not_join_either_of_two_same_root_residents() 
             "analyzed",
             None,
         ),
-        (
-            &["pack", "named.rs"][..],
-            "named",
-            Some(("CODEX_THREAD_ID", "caller")),
-        ),
-        (
-            &left_inspect[..],
-            "left_inspected",
-            Some(("CODEX_THREAD_ID", "left")),
-        ),
-        (
-            &["pack", "left_packed.rs"][..],
-            "left_packed",
-            Some(("AGYRS_SESSION_ID", "left")),
-        ),
+        (&["pack", "named.rs"][..], "named", Some("caller")),
+        (&left_inspect[..], "left_inspected", Some("left")),
+        (&["pack", "left_packed.rs"][..], "left_packed", Some("left")),
         (
             &["analyze", "pack_context", "left_analyzed.rs"][..],
             "left_analyzed",
-            Some(("CODEX_THREAD_ID", "left")),
+            Some("left"),
         ),
         (
             &["read", "--session-id", "left", "left_read.rs"][..],
@@ -430,12 +409,12 @@ async fn anonymous_source_reads_do_not_join_either_of_two_same_root_residents() 
         (
             &["pack", "right_packed.rs"][..],
             "right_packed",
-            Some(("CODEX_THREAD_ID", "right")),
+            Some("right"),
         ),
     ] {
         let mut cmd = command(client.path(), root);
-        if let Some((key, value)) = env_var {
-            cmd.env(key, value);
+        if let Some(id) = session {
+            cmd.env("AGYRS_SESSION_ID", id);
         }
         let output = timeout(CALL_TIMEOUT, cmd.args(args).output())
             .await

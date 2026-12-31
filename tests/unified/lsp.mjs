@@ -177,17 +177,17 @@ async function checkLocalClient(dir, mcpClient, fileA, fileB, lspEnv) {
   }
 }
 
-function ipcEnv(state, profile, instance, overrides) {
+function ipcEnv(state, instance, overrides) {
   return buildIsolatedEnv(join(state, instance), {
-    LOCALAPPDATA: state, AGYRS_HOST_PROFILE: profile, AGYRS_NO_IPC: '0',
-    AGYRS_IPC_DIR: join(state, profile === 'codex' ? 'agyrs-codex' : 'agyrs', 'ipc'),
+    LOCALAPPDATA: state, AGYRS_HOST_PROFILE: 'antigravity', AGYRS_NO_IPC: '0',
+    AGYRS_IPC_DIR: join(state, 'agyrs', 'ipc'),
     ...overrides,
   })
 }
 
-function forwardIpc(state, profile, cwd, session, args) {
+function forwardIpc(state, cwd, session, args) {
   const result = spawnSync(executable, [...args, '--session-id', session], {
-    cwd, env: ipcEnv(state, profile, 'cli'), input: '', encoding: 'utf8', windowsHide: true, timeout: 10_000,
+    cwd, env: ipcEnv(state, 'cli'), input: '', encoding: 'utf8', windowsHide: true, timeout: 10_000,
   })
   assert.ifError(result.error)
   assert.equal(result.status, 0, result.stderr || result.stdout)
@@ -198,7 +198,7 @@ function watchedChanges(events) {
     .flatMap(line => JSON.parse(line.slice(8)))
 }
 
-async function watchEditFixture(t, profile = 'antigravity', prepare) {
+async function watchEditFixture(t, prepare) {
   const state = realpathSync.native(mkdtempSync(join(tmpdir(), 'agyrs-watch-edits-')))
   const dir = join(state, 'workspace')
   const src = join(dir, 'src')
@@ -213,13 +213,13 @@ async function watchEditFixture(t, profile = 'antigravity', prepare) {
   writeFileSync(join(src, 'a.ts'), 'export const n = 1;\n')
   prepare?.(src)
   async function watch(root, path) {
-    const client = new NativeStdioMcpClient({ name: profile, version: '1' })
+    const client = new NativeStdioMcpClient({ name: 'antigravity', version: '1' })
     clients.push(client)
     const instance = 'peer-' + clients.length
     const data = join(state, instance)
     mkdirSync(data)
     const events = join(data, 'events.txt')
-    const env = ipcEnv(state, profile, instance, {
+    const env = ipcEnv(state, instance, {
       AGYRS_WORKSPACE_BROKER: '0', AGYRS_LSP_DISABLE: '0', AGYRS_LSP_TS_BIN: writeMockServer(data, events),
     })
     await client.connect({ command: executable, args: ['mcp', '--ipc', '--workspace', root], cwd: root, env })
@@ -230,31 +230,29 @@ async function watchEditFixture(t, profile = 'antigravity', prepare) {
   return { state, dir, src, watch, ...await watch(dir, 'src/a.ts') }
 }
 
-for (const profile of ['codex', 'antigravity']) {
-  test(profile + ' notifies a second resident session before its next query', options, async t => {
-    const { dir, watch, changes, client } = await watchEditFixture(t, profile)
-    const writer = await watch(dir, 'src/a.ts')
-    // Establish a document on both sides. An unopened file has no known
-    // history, and atomic replacement can give it a new creation time.
-    for (const reader of [client, writer.client]) {
-      assert.match(text(await call(reader, 'analyze', {
-        cwd: dir, action: 'diagnostics', paths: ['src/a.ts'],
-      })), /TS001/)
-    }
-    const edit = await call(writer.client, 'apply_edits', {
-      cwd: dir, session_id: 'second-session', edits: [{ path: 'src/a.ts', target: 'n = 1', replacement: 'n = 2' }],
-    })
-    assert.equal(Boolean(edit.isError), false, text(edit))
-    await until(() => changes().length && writer.changes().length, 5000, 'missing same-host IPC invalidation')
-    for (const [reader, read] of [[client, changes], [writer.client, writer.changes]]) {
-      assert.match(text(await call(reader, 'inspect', { cwd: dir, warmup: true, path: 'src/a.ts' })), /Ready/)
-      assert.deepEqual(read().map(c => [c.uri.split('/').at(-1), c.type]), [['a.ts', 2]])
-    }
+test('Antigravity notifies a second resident session before its next query', options, async t => {
+  const { dir, watch, changes, client } = await watchEditFixture(t)
+  const writer = await watch(dir, 'src/a.ts')
+  // Establish a document on both sides. An unopened file has no known
+  // history, and atomic replacement can give it a new creation time.
+  for (const reader of [client, writer.client]) {
+    assert.match(text(await call(reader, 'analyze', {
+      cwd: dir, action: 'diagnostics', paths: ['src/a.ts'],
+    })), /TS001/)
+  }
+  const edit = await call(writer.client, 'apply_edits', {
+    cwd: dir, session_id: 'second-session', edits: [{ path: 'src/a.ts', target: 'n = 1', replacement: 'n = 2' }],
   })
-}
+  assert.equal(Boolean(edit.isError), false, text(edit))
+  await until(() => changes().length && writer.changes().length, 5000, 'missing same-host IPC invalidation')
+  for (const [reader, read] of [[client, changes], [writer.client, writer.changes]]) {
+    assert.match(text(await call(reader, 'inspect', { cwd: dir, warmup: true, path: 'src/a.ts' })), /Ready/)
+    assert.deepEqual(read().map(c => [c.uri.split('/').at(-1), c.type]), [['a.ts', 2]])
+  }
+})
 
 test('external writes to an unopened dependency refresh warm diagnostics in both directions', options, async t => {
-  const { dir, src, client, changes } = await watchEditFixture(t, 'antigravity', src => {
+  const { dir, src, client, changes } = await watchEditFixture(t, src => {
     mkdirSync(join(src, 'vendor'))
     writeFileSync(join(src, 'vendor', 'dep.ts'), 'export const dep = 1;\n')
     writeFileSync(join(src, 'a.ts'), 'import { dep } from "./vendor/dep";\nexport const n: number = dep;\n')
@@ -275,7 +273,7 @@ test('external writes to an unopened dependency refresh warm diagnostics in both
 })
 
 test('a moved dependency directory with a dot in its name invalidates the whole server', options, async t => {
-  const { dir, src, client, events } = await watchEditFixture(t, 'codex', src => {
+  const { dir, src, client, events } = await watchEditFixture(t, src => {
     mkdirSync(join(src, 'deps.v1'))
     writeFileSync(join(src, 'deps.v1', 'dep.ts'), 'export const dep = 1;\n')
     writeFileSync(join(src, 'a.ts'), 'import { dep } from "./deps.v1/dep";\n')
@@ -295,7 +293,7 @@ test('a moved dependency directory with a dot in its name invalidates the whole 
 test('local CLI with a nested writable directory invalidates both verified peer roots', options, async t => {
   const { state, dir, src, watch, changes } = await watchEditFixture(t)
   const nested = await watch(src, 'a.ts')
-  forwardIpc(state, 'codex', dir, 'nested-write', [
+  forwardIpc(state, dir, 'nested-write', [
     'apply', '--writable-dir', src, '--path', 'src/a.ts', '--target', 'n = 1', '--replacement', 'n = 2',
   ])
   const file = join(src, 'a.ts')
@@ -316,13 +314,15 @@ test('resident MCP with nested and sibling writable directories invalidates peer
   const nested = await watch(src, 'a.ts')
   const peerSibling = await watch(sibling, 'b.ts')
 
-  const writer = new NativeStdioMcpClient({ name: 'codex', version: '1' })
+  const writer = new NativeStdioMcpClient({ name: 'antigravity', version: '1' })
   try {
     await writer.connect({
       command: executable,
       args: ['mcp', '--ipc', '--workspace', dir, '--writable-dir', src, '--writable-dir', sibling],
       cwd: dir,
-      env: ipcEnv(state, 'codex', 'writer-writable', { AGYRS_WORKSPACE_BROKER: '0', AGYRS_LSP_DISABLE: '1' }),
+      env: ipcEnv(state, 'writer-writable', {
+        AGYRS_SESSION_ID: 'writer-writable', AGYRS_WORKSPACE_BROKER: '0', AGYRS_LSP_DISABLE: '1',
+      }),
     })
 
     const nestedEdit = await call(writer, 'apply_edits', {
@@ -391,7 +391,7 @@ for (const scope of ['subdirectory', 'sibling']) {
     const file = join(src, 'a.ts')
     const sibling = scope === 'sibling'
     const cwd = sibling ? a : src
-    const writer = new NativeStdioMcpClient({ name: 'codex', version: '1' }, { capabilities: { roots: {} } })
+    const writer = new NativeStdioMcpClient({ name: 'antigravity', version: '1' }, { capabilities: { roots: {} } })
     const peer = new NativeStdioMcpClient({ name: 'antigravity', version: '1' })
     t.after(async () => {
       try { await Promise.all([writer.close(), peer.close()]) } finally {
@@ -409,10 +409,13 @@ for (const scope of ['subdirectory', 'sibling']) {
     const roots = sibling ? [a, b] : [b]
     writer.setRequestHandler('roots/list', async () => ({ roots: roots.map(dir => ({ uri: pathToFileURL(dir).href })) }))
     const isolated = { AGYRS_WORKSPACE_BROKER: '0', AGYRS_LSP_DISABLE: '0', AGYRS_LSP_TS_BIN: mock }
-    await writer.connect({ command: executable, args: ['mcp', '--ipc'], cwd, env: ipcEnv(state, 'codex', 'writer', isolated) })
+    await writer.connect({
+      command: executable, args: ['mcp', '--ipc'], cwd,
+      env: ipcEnv(state, 'writer', { ...isolated, AGYRS_SESSION_ID: 'peer-test' }),
+    })
     await peer.connect({
       command: executable, args: ['mcp', '--ipc', '--workspace', b], cwd: b,
-      env: ipcEnv(state, 'antigravity', 'peer', isolated),
+      env: ipcEnv(state, 'peer', isolated),
     })
     const path = 'src/a.ts'
     const warm = await call(peer, 'inspect', { cwd: b, warmup: true, path })
@@ -435,7 +438,7 @@ for (const scope of ['subdirectory', 'sibling']) {
       [['apply', '--plan-id', preview.structuredContent.plan_id], 'otherName'],
       [['checkpoint', 'rollback', 'last'], 'firstName'],
     ]) {
-      forwardIpc(state, 'codex', cwd, 'peer-test', args)
+      forwardIpc(state, cwd, 'peer-test', args)
       if (sibling) assert.equal(readFileSync(join(a, 'other.txt'), 'utf8'), symbol)
       await checkPeer(symbol)
       expected.push(file.toLowerCase())
@@ -467,22 +470,21 @@ async function checkBroker(t) {
   const nested = join(dir, 'src')
   mkdirSync(nested)
   writeFileSync(join(nested, 'a.ts'), 'export function secondName() { return 1 }\n')
-  async function open(profile, extra = {}) {
-    const client = new NativeStdioMcpClient({ name: profile, version: '1' })
+  async function open(extra = {}) {
+    const client = new NativeStdioMcpClient({ name: 'antigravity', version: '1' })
     clients.push(client)
     await client.connect({
       command: executable,
       args: ['mcp', '--workspace', dir, '--profile', 'code', '--ipc'],
       cwd: dir,
-      env: ipcEnv(state, profile, profile + '-' + clients.length, {
-         AGYRS_WORKSPACE_BROKER: '1',
+      env: ipcEnv(state, 'resident-' + clients.length, {
+        AGYRS_WORKSPACE_BROKER: '1',
         AGYRS_LSP_TS_BIN: mock, AGYRS_LSP_DISABLE: '0', AGYRS_LSP_IDLE_TIMEOUT_SECS: '30', ...extra,
       }),
     })
     return client
   }
-  const first = await open('codex')
-  const peerProfile = 'antigravity'
+  const first = await open({ AGYRS_SESSION_ID: 'broker-first' })
   const status = async client => text(await call(client, 'analyze', {
     cwd: dir, action: 'lsp_status', language: 'typescript',
   }))
@@ -496,14 +498,14 @@ async function checkBroker(t) {
   assert.ok(pid > 0 && pidAlive(pid))
   assert.ok(brokerPid > 0 && pidAlive(brokerPid))
   await checkCaseRename({ dir, src: nested, client: first, changes: () => watchedChanges(events) })
-  const peer = await open(peerProfile)
+  const peer = await open({ AGYRS_SESSION_ID: 'broker-ipc' })
   for (const overrides of [
     { AGYRS_IPC_DIR: join(state, 'private') },
     { AGYRS_IPC_ENDPOINT: 'private' },
     { AGYRS_LSP_IDLE_TIMEOUT_SECS: '5' },
     { AGYRS_LSP_DISABLE: '1' },
   ]) {
-    const isolated = await open('codex', overrides)
+    const isolated = await open(overrides)
     assert.match(await status(isolated), /pid=None/)
     await isolated.close()
   }
@@ -513,9 +515,9 @@ async function checkBroker(t) {
   // It must see exactly one delete/create pair, including on rollback.
   const offset = watchedChanges(events).length
   await checkCaseRename({ dir, src: nested, client: first, changes: () => watchedChanges(events).slice(offset) })
-  // The other host warmed the declared root. This host has no persistent
+  // The first instance warmed the declared root. The second has no persistent
   // client there, and the CLI's subdirectory has no broker of its own.
-  await checkBrokerIpcWrites(peer, peerProfile, nested, state, history, pid)
+  await checkBrokerIpcWrites(peer, nested, state, history, pid)
   const before = history().length
   const edit = await call(peer, 'apply_edits', {
     cwd: dir, edits: [{ path: 'a.ts', target: 'firstName', replacement: 'secondName' }],
@@ -528,15 +530,15 @@ async function checkBroker(t) {
   assert.match(await warm(peer), /Ready/)
   assert.equal(history().split(' initialize\n').length - 1, 1)
   assert.ok(pidAlive(pid))
-  await checkBrokerIpcWrites(peer, peerProfile, dir, state, history, pid)
+  await checkBrokerIpcWrites(peer, dir, state, history, pid)
   await peer.close()
   await until(() => !pidAlive(pid), 5000, 'broker leaked the shared language server')
   // The broker inherits the workspace as its cwd and can outlive its LSP child on Windows.
   await until(() => !pidAlive(brokerPid), 5000, 'workspace broker did not exit after its last client')
 }
 
-async function checkBrokerIpcWrites(peer, profile, dir, state, history, pid) {
-  // Only this host can resolve the cached plan. A local CLI fallback would mask a miss.
+async function checkBrokerIpcWrites(peer, dir, state, history, pid) {
+  // Only this instance can resolve the cached plan. A local CLI fallback would mask a miss.
   const session = 'broker-ipc'
   const preview = await call(peer, 'apply_edits', {
     cwd: dir, session_id: session, dry_run: true,
@@ -549,7 +551,7 @@ async function checkBrokerIpcWrites(peer, profile, dir, state, history, pid) {
     [['checkpoint', 'rollback', 'last'], /secondName/],
   ]) {
     const before = notifications()
-    forwardIpc(state, profile, dir, session, args)
+    forwardIpc(state, dir, session, args)
     assert.match(readFileSync(join(dir, 'a.ts'), 'utf8'), name)
     await until(() => notifications() > before, 5000, 'missing IPC broker invalidation for ' + args[0])
   }
