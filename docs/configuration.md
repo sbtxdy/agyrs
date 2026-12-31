@@ -3,25 +3,31 @@
 Change the environment of the process **starting agyrs**, then restart it. Use `1` for on and `0` for off. Remove an override to restore the host default.
 在**启动 agyrs 的进程**里配置，重启后生效。开关用 `1` 开启、`0` 关闭，移除覆盖值即可恢复宿主默认设置。
 
-- **Codex** · [codex/mcp.json](../codex/mcp.json) forwards only the listed `env_vars` as overrides. Set these before starting Codex. Its `env` entries are fixed by the template.
-  启动 Codex 前设置透传项。固定值由源模板管理，不要直接改生成的市场包。
 - **Antigravity** · Use the [installer options](../plugin/README.md) or the `mcpServers.agyrs.env` block in `mcp_config.json`. [New install defaults](../plugin/mcp_config.template.json) can differ from preserved settings.
   优先用安装参数，或编辑已安装的服务环境。升级时保留的配置可能与新装默认值不同。
 - **CLI / custom MCP** · Set variables for that process. Hooks run separately from MCP.
   独立命令和自管服务按进程设值。钩子有自己的运行环境。
 
-## Common overrides / 常用透传项
+## MCP tool loading / MCP 工具加载
 
-To try static analysis only, run `$env:AGYRS_LSP_DISABLE = "1"` in a new PowerShell window and start the Codex CLI there. Close that window to discard the override.
-想试用纯静态分析，在新开的 PowerShell 窗口运行上面的命令，再从同一窗口启动 Codex CLI。关掉该窗口后设置即失效。
+| Host / 宿主 | Enabled / 默认启用 | Eager / 常驻 | On demand / 按需加载 |
+| --- | --- | --- | --- |
+| Antigravity | 15 | 4 (`batch_search`, `apply_edits`, `read_slices`, `exec`) | 11 (incl. / 含 `quick_outline`) |
+
+Run `agyrs schema --manifest` to inspect the version 2 tool manifest. `profiles.all` lists the default tools, `default_eager_tools` lists the preloaded tools and `tools` lists all 19 tools, including four optional job tools.
+运行 `agyrs schema --manifest` 查看第 2 版工具清单。`profiles.all` 列出默认启用的工具，`default_eager_tools` 列出常驻工具，`tools` 列出全部 19 个工具，含 4 个可选的作业工具。
+
+## Common overrides / 常用设置
+
+To try static analysis only, run `$env:AGYRS_LSP_DISABLE = "1"` in a new PowerShell window and launch `agyrs` there. Close that window to discard the override.
+要试用纯静态分析，在新的 PowerShell 窗口设置上述变量，再从同一窗口运行 `agyrs`。关掉窗口后设置即失效。
 
 | Variable / 变量 | Effect and default | 用途与默认值 |
 | --- | --- | --- |
 | `AGYRS_LSP_DISABLE` | `1` disables on-demand language servers and the Broker. Static reads remain available. Semantic edits need LSP. | 默认按需启动。设为 `1` 后仍可静态查询，无法做依赖语言服务的编辑，也会关闭 Broker。 |
 | `AGYRS_INDEX_DISK_CACHE` | Private full indexes and single-root call graph snapshots use disk by default. `0` disables both. | 默认在私有目录缓存完整索引和单工作区调用图快照。设为 `0` 同时关闭两者。 |
-| `AGYRS_MAX_INLINE_BYTES` | UTF-8 limit, 1,024–65,536 bytes. Codex 16,384, Antigravity 10,200, generic 9,800. An explicit value overrides read expansion. | 内联字节上限，取值 1,024–65,536。三种宿主的默认值见左列。显式指定后不再自动扩大读取上限。 |
-| `AGYRS_OUTPUT_DEDUP` | In Codex adaptive mode, successful code results with metadata put the text in `structuredContent.text`. `0` also sends text in `content` when both fit. | Codex 自适应模式默认将带元数据的成功正文放在 `structuredContent.text`。`0` 允许预算充足时另附普通正文。 |
-| `AGYRS_READ_EXPAND` | Codex adaptive `read_slices` targets 24 KiB and can fit a complete result up to 32 KiB. `0` disables expansion. | Codex 自适应读取软上限为 24 KiB，完整结果可扩到 32 KiB。`0` 关闭扩展。 |
+| `AGYRS_MAX_INLINE_BYTES` | UTF-8 limit, 1,024–65,536 bytes. Antigravity defaults to 10,200, generic clients to 9,800. Stay within your client’s limit. | 内联字节上限，取值 1,024–65,536。Antigravity 默认 10,200，通用客户端默认 9,800。请勿超过客户端限制。 |
+| `AGYRS_READ_EXPAND` | With an explicit Antigravity limit above 24 KiB, `1` lets `read_slices` target 24 KiB and use the remaining space for a complete result. Defaults to on only with `AGYRS_OUTPUT_PROFILE=adaptive`. | 仅当 Antigravity 显式上限超过 24 KiB 时生效。设为 `1` 后，读取目标为 24 KiB，完整结果可用至显式上限。自适应模式默认开启，设为 `0` 可关闭。 |
 
 ## Preverification
 
@@ -66,35 +72,35 @@ Inspect `preverify.baseline` and `preverify.candidate` for test evidence. Top-le
 
 ## Host-managed values / 宿主管理项
 
-These values are fixed in the Codex template. Values are **Codex / Antigravity** for new unified installs.
-下表六项在 Codex 模板中固定。默认值按 **Codex / Antigravity** 排列，以新装统一版为准。
+These defaults apply to a new unified Antigravity installation.
+下表列出 Antigravity 统一版新装时的默认值。
 
 | Variable / 变量 | Defaults / 默认值 | Scope / 作用 |
 | --- | --- | --- |
-| `AGYRS_HOST_PROFILE` | `codex` / `antigravity` | Selects host defaults. Custom clients may also use `generic`. 宿主偏好不授予权限，自管服务也可选通用模式。 |
-| `AGYRS_OUTPUT_PROFILE` | `adaptive` / unset | Use `adaptive` or omit it. 自管服务只接受自适应模式或不设。 |
-| `AGYRS_SHELL_COMPACT_DEFAULT` | `1` / `1` | Compact Shell JSON. 紧凑输出。 |
-| `AGYRS_SHELL_STRUCTURED_CONTENT` | `0` / `0` | `1` adds `structuredContent` to successful Shell results when both copies fit the inline limit. Fall back to `content` on errors or overflow. 开启后，成功响应在预算允许时另附结构化结果。工具报错或超出预算时请读取 `content`。 |
-| `AGYRS_SHELL_REQUIRE_CWD` | `1` / `0` | Require absolute `cwd` when no root or fallback is usable. 无可用根目录或后备目录时要求绝对路径。 |
-| `AGYRS_SHELL_SCRUB_ENV` | `1` / `0` | Filter inherited credential-like names. Antigravity can opt in with `-ScrubEnv`. 过滤子进程继承的疑似凭据变量，Antigravity 可用安装参数开启。 |
+| `AGYRS_HOST_PROFILE` | `antigravity` | Selects host defaults. Custom clients may also use `generic`. 宿主偏好不授予权限，自管服务也可选通用模式。 |
+| `AGYRS_OUTPUT_PROFILE` | unset | Set `adaptive` to enable expanded reads under the conditions above. 可选 `adaptive`，按上表条件启用扩展读取。 |
+| `AGYRS_SHELL_COMPACT_DEFAULT` | `1` | Compact Shell JSON. 紧凑输出。 |
+| `AGYRS_SHELL_STRUCTURED_CONTENT` | `0` | `1` adds `structuredContent` to successful Shell results when both copies fit the inline limit. Fall back to `content` on errors or overflow. 开启后，成功响应在预算允许时另附结构化结果。工具报错或超出预算时请读取 `content`。 |
+| `AGYRS_SHELL_REQUIRE_CWD` | `0` | Require absolute `cwd` when no root or fallback is usable. 无可用根目录或后备目录时要求绝对路径。 |
+| `AGYRS_SHELL_SCRUB_ENV` | `0` | Filter inherited credential-like names. Antigravity can opt in with `-ScrubEnv`. 过滤子进程继承的疑似凭据变量，Antigravity 可用安装参数开启。 |
 
 **Shell output and logs can contain secrets.** Review or redact them before sharing. The environment filter does not mask command output.
 **命令输出和日志可能含有敏感信息。** 环境清洗不会替换输出中的凭据，外发前请检查并脱敏。
 
-Codex also forwards the following identifiers and locations. Leave these to the host unless isolating a session.
-以下身份和目录信息也由 Codex 透传，通常让宿主自动管理。
+Leave session and storage settings to the host unless you need to isolate a session.
+通常由宿主管理会话和存储位置。需要隔离会话时再单独配置。
 
 | Variable / 变量 | Resolution / 解析顺序 |
 | --- | --- |
-| `LOCALAPPDATA`, `CODEX_HOME`, `USERPROFILE` | Local storage, Codex cache and user home. 本机存储、Codex 缓存及用户主目录。 |
-| `CODEX_THREAD_ID`, `AGYRS_SESSION_ID` | A valid thread ID wins over the session fallback. 有效线程 ID 优先，用于关联钩子和会话记录。 |
-| `AGYRS_IPC_DIR` | Under `%LOCALAPPDATA%`, Codex uses `agyrs-codex\ipc`, Antigravity uses `agyrs\ipc`. Custom locations isolate discovery and peer invalidation. 两端使用各自默认目录，改用自定义目录会隔离服务发现和跨宿主失效通知。 |
-| `AGYRS_PLUGIN_DATA` | Keep caches, checkpoints and spilled results outside the workspace. Codex defaults to `%LOCALAPPDATA%\agyrs-codex\data`. Other clients fall back to `PLUGIN_DATA`, then `%LOCALAPPDATA%\agyrs\data`. 用工作区外的独立私有绝对路径保存缓存、检查点和转存结果。 |
+| `LOCALAPPDATA`, `USERPROFILE` | Local storage and user home. 本机存储及用户主目录。 |
+| `AGYRS_SESSION_ID` | Explicit session identifier for checkpoint selection. 指定检查点所属会话。 |
+| `AGYRS_IPC_DIR` | Defaults to `%LOCALAPPDATA%\agyrs\ipc`. Custom directories isolate discovery and invalidation. 自定义目录可隔离服务发现和失效通知。 |
+| `AGYRS_PLUGIN_DATA` | Keep caches, checkpoints and spilled results in a private directory outside the workspace. Falls back to `PLUGIN_DATA`, then `%LOCALAPPDATA%\agyrs\data`. 用工作区外的独立私有绝对路径保存缓存、检查点和转存结果。 |
 
 ## Advanced settings / 高级设置
 
-Configure these on the process that uses them. The managed Codex MCP template does not forward them.
-受管 Codex MCP 模板不透传以下设置，请按作用对象配置。
+Configure these on the process that uses them.
+请在使用这些设置的进程中配置。
 
 | Owner / 归属 | Variable / 变量 | Purpose / 用途 |
 | --- | --- | --- |
@@ -113,20 +119,22 @@ Configure these on the process that uses them. The managed Codex MCP template do
 | Shell | `AGYRS_SHELL_OUTPUT_ENCODING`, `AGYRS_SHELL_STRIP_ANSI` | Legacy decoding fallback defaults to system detection. ANSI escapes stripped by default. 旧编码默认自动判定，设后者为 `0` 可保留 ANSI 转义。 |
 | Shell | `AGYRS_SHELL_PRESERVE_ENV` | Comma-separated exceptions during scrubbing. `ANTIGRAVITY_*` always stays out. 用逗号分隔清洗例外，不能放行 Antigravity 宿主变量。 |
 | Shell | `AGYRS_SHELL_PATHCONV`, `AGYRS_SHELL_KEEP_WINDOWSAPPS_ORDER` | Enable MSYS path conversion or retain WindowsApps order. Both default off. `MSYS_NO_PATHCONV` can affect conversion when the first flag is unset. 默认关闭，可启用路径转换或保留 WindowsApps 顺序。 |
-| Hooks | `AGYRS_CODEX_PATCH_RECEIPT`, `AGYRS_STABLE_PREFIX_ONLY` | Set the first to `0` to hide single-root patch success receipts. The second flag limits startup snapshots to stable fields, by default for subagents. 前者默认显示单根补丁成功提示，后者控制是否省略启动快照中的动态信息。 |
+| Hooks | `AGYRS_STABLE_PREFIX_ONLY` | Limit startup snapshots to stable fields. Enabled by default for subagents. 省略启动快照中的动态信息，子代理默认开启。 |
 
 ## Experiments and migration / 实验与迁移
 
-Codex forwards the workspace broker switch. It defaults to off. Use `1` to opt in. See [support boundaries](../specs/NON_GOALS.md).
-Codex 透传工作区 Broker 开关，默认关闭。按场景开启，移除设置后重启即可回退。
+The workspace Broker defaults to off. Set the variable below to `1` to opt in. See [support boundaries](../specs/NON_GOALS.md).
+工作区 Broker 默认关闭。按需开启，移除设置后重启即可回退。
 
 | Variable / 变量 | When to use / 场景与回退 |
 | --- | --- |
-| `AGYRS_WORKSPACE_BROKER` | Enable on both resident hosts to share the index and matching language servers on demand. Use the same real `cwd` and each host's default IPC directory. 两端同时启用后可按需共享索引和配置匹配的语言服务器。请使用相同的真实工作区路径和各自的默认 IPC 目录。目录链接可能让语言服务各自启动。 |
+| `AGYRS_WORKSPACE_BROKER` | Enable on each resident instance to share the index and matching language servers on demand. Use the same real `cwd` and default IPC directory. 各常驻实例同时启用后可按需共享索引和配置匹配的语言服务器。请使用相同的真实工作区路径和默认 IPC 目录。目录链接可能让语言服务各自启动。 |
 
 Set `AGYRS_WORKSPACE_BROKER=0` to disable sharing. Turning off the session listener alone (`AGYRS_SESSION_IPC=0` without `--ipc`) still allows Broker use over MCP stdio. `AGYRS_NO_IPC=1`, `AGYRS_LSP_DISABLE=1`, a custom IPC directory, or an explicit endpoint or token disables the Broker.
 关闭共享请设 `AGYRS_WORKSPACE_BROKER=0`。仅关闭会话监听（设 `AGYRS_SESSION_IPC=0` 且不传 `--ipc`）时，MCP 标准输入输出调用仍可使用 Broker。设置 `AGYRS_NO_IPC=1`、`AGYRS_LSP_DISABLE=1`、自定义 IPC 目录或指定端点、令牌都会禁用 Broker。
 
+- The Codex plugin is retired. Disable old plugin copies separately. Sync leaves the marketplace, cached plugin and private data untouched. For a manual MCP connection, remove `AGYRS_HOST_PROFILE=codex` and the `hook-codex` hooks. Unrecognized MCP clients use `generic`.
+  Codex 插件已退役。请单独停用旧插件，同步不会清理旧市场、缓存副本或私有数据。手动连接 MCP 时移除上述专属配置和钩子，未识别的客户端将使用通用配置。
 - The retired `AGYRS_NATIVE_SCAN`, `AGYRS_INDEX_USN`, `AGYRS_INDEX_SHARED` and `AGYRS_NATIVE_WATCH` switches are ignored and should be removed from host configurations. Standard scanning, `notify` directory watching and snapshot validation apply automatically. Existing `index-usn` cursors are left intact.
   `AGYRS_NATIVE_SCAN`、`AGYRS_INDEX_USN`、`AGYRS_INDEX_SHARED` 和 `AGYRS_NATIVE_WATCH` 已退役，不应继续出现在宿主配置中。统一使用常规扫描、`notify` 目录监听、重扫恢复和文件校验，已有 USN 游标原样保留。
 - Use `AGYRS_BASH` in place of its deprecated alias `AGYRS_SHELL_BASH`. Remove `AGYRS_SHELL_DIRECT_SPAWN` and use `program` with `args` for native execution. Retired `AGYRS_SHELL_RISKY` and `AGYRS_SHELL_REDACT_OUTPUT` have no effect.

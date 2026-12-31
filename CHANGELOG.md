@@ -8,16 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - MCP `apply_edits` can run a trusted Node test on private copies before writing. Compare both results and use the single-use `candidate_id` to commit the tested bytes if all declared inputs still match.
-- Plugin sync now rolls back managed files if an update or local check fails. Antigravity and the Codex marketplace commit separately. If recovery encounters a later edit or a locked file, the installer reports the backup for manual recovery.
+- Plugin sync now rolls back managed files if an update or local check fails. If recovery encounters a later edit or a locked file, the installer reports the backup for manual recovery.
 
 ### Changed
 - CI now uses Node.js 26 for the full E2E suite, including the in-process Node tests used by `preverify`.
 - Overlapping dependency and call graph scans reuse verified parses and calls. After Rust declarations change, compact call graphs can update affected callers without relinking the entire graph.
 - Antigravity renders its routing rules from the enabled tools and read-only settings. The plugin guide explains how to review edits in Desktop and the IDE. `doctor` limits ACP setup advice to verified plugin directories.
+- Antigravity now loads `quick_outline` on demand. Of the 15 tools still enabled by default, only `batch_search`, `apply_edits`, `read_slices` and `exec` are marked for preloading.
 - Git Bash and TypeScript language server discovery follow the earlier lookup order without architecture-specific preferences.
 - CLI help now identifies required inputs for `analyze`, `search`, `outline` and `rename-symbol`. The guides clarify tool selection, upgrade recovery, Broker settings and limits on structured responses and log recovery.
+- `schema --manifest` now reports version 2. Use `profiles.all` and `default_eager_tools` for the default installation. The `tools` list still contains all 19 tools.
+- Search can include short definition bodies in its results and groups missing bodies into `read_slices` requests. A single-file read without selectors that needs paging now returns a shorter first page.
 
 ### Removed
+- Retired the Codex plugin, hooks, host profile and marketplace installer. Default sync installs and verifies Antigravity. Existing Codex packages and private data are left in place. The CLI and generic MCP server remain available.
 - Dropped native Windows ARM64 support. CI, concurrency replay and release packages now target Windows x64 only. Automatic builds reject unsupported targets, and release checks verify both the PE machine type and Rust target.
 - Removed four unlinked architecture diagrams from the documentation and release bundle.
 
@@ -25,6 +29,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Dependency analysis rechecks source text when timestamps could hide a rewrite. Call graph lookups preserve endpoint priority on long Windows paths.
 - Log filtering preserves case-insensitive matching and resumes after lines split across chunks. Windows command length checks include the terminating NUL, and batch launch errors identify the violated limit without echoing arguments.
 - Edits preserve literal carriage returns at line boundaries. Indentation matching checks the full patch context, protects multiline literals and avoids shifting replacements twice. Partial anchors retain the surrounding whitespace.
+- Edits recheck the disk snapshot at the first file swap, catching external saves and removed targets after staging.
+- Shell tool argument errors stay within the reply budget. A long message, such as one quoting an invalid `filter_regex`, is cut in the middle and keeps the reason.
 - Edit errors highlight the first mismatch, show context for ambiguous matches in the same function and distinguish duplicate file creation requests.
 - Search respects byte limits even when files grow during a read. PowerShell searches retain interpolation in expandable here-strings and exclude individual matches outside the requested scope.
 - Makefile detection, file type filters and outlines agree on file names, assignments and `define` blocks.
