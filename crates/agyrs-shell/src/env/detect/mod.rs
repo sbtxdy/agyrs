@@ -196,7 +196,7 @@ impl DetectError {
                     && !val.trim().is_empty()
                 {
                     let detail = if *env_directory {
-                        ", which is a directory, not bash.exe. Append \\usr\\bin\\bash.exe."
+                        ", which is a directory. Set the full path to bash.exe inside your Git installation."
                     } else {
                         " but that file does not exist."
                     };

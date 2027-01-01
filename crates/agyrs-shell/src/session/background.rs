@@ -18,7 +18,6 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio_util::sync::CancellationToken;
 
 impl ExecutionService {
     pub(super) async fn run_background(
@@ -28,19 +27,13 @@ impl ExecutionService {
         ready_pattern: Option<Regex>,
         call: CallCtx<'_>,
     ) -> Value {
-        // Dropping the caller cannot cancel the blocking spawn. Keep ownership through
-        // registration or cleanup, but let the caller cancel its own readiness wait.
+        // The session owns an admitted launch through registration or cleanup.
+        // RPC cancellation ends the readiness wait and can leave a registered job.
         let service = Arc::clone(self);
         let request = req.clone();
         let audit_id = admitted.audit_id.clone();
-        // Spawning itself is not interruptible. A dropped RPC must still signal
-        // the owning task so unpublished children are reaped.
-        let cancel = call.cancel.child_token();
-        let _cancel_on_drop = cancel.clone().drop_guard();
         let start =
-            tokio::spawn(
-                async move { service.start_background(&request, &admitted, &cancel).await },
-            );
+            tokio::spawn(async move { service.start_background(&request, &admitted).await });
         let job = match start.await {
             Ok(Ok(job)) => job,
             Ok(Err(failure)) => return failure,
@@ -67,7 +60,7 @@ impl ExecutionService {
             started_at: format!("{:.3}", job.started_at()),
             timeout_ms: job.timeout_ms(),
             queued_ms: 0,
-            command: job.command.clone(),
+            command: job.redacted_command(),
             shell: job.runtime.as_str(),
             cwd: job.cwd.clone(),
             audit_id,
@@ -80,7 +73,6 @@ impl ExecutionService {
         &self,
         req: &ExecuteRequest,
         admitted: &AdmittedLaunch,
-        _cancel: &CancellationToken,
     ) -> Result<Arc<JobRecord>, Value> {
         let launch_guard = self.launches.read().await;
         if self.shutdown.is_cancelled() {

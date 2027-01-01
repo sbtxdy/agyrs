@@ -45,7 +45,7 @@ pub const SHELL_TOOL_SPECS: &[ShellToolSpec] = &[
         annotations: READ_ONLY_ANNOTATIONS,
         default_eager: true,
         title: "Read log",
-        description: "Read a snapshot, byte page, tail, or RE2 matches by job_id or log_id.",
+        description: "Read a snapshot, byte page, tail, or regex matches by job_id or log_id.",
         input_schema: input_schemas::log_read,
     },
     ShellToolSpec {

@@ -902,6 +902,18 @@ fn v4_rejects_v3_legacy_keys_and_retired_text_readiness() {
         err_ci_opt.contains("did you mean 'case_sensitive'?"),
         "{err_ci_opt}"
     );
+    assert!(err_ci_opt.contains("Invert the boolean"), "{err_ci_opt}");
+
+    for field in ["case_insensitive", "output_encoding"] {
+        let err = parse_job_start_args(json!({
+            "command": "echo hi", "ready": { "port": 8080, field: true }
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("ready.port") && !err.contains("did you mean"),
+            "{err}"
+        );
+    }
 
     assert!(
         parse_job_wait_args(json!({

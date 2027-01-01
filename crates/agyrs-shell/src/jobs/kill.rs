@@ -154,7 +154,7 @@ async fn stop_and_summarize(
             result.insert(
                 "hint".to_string(),
                 json!(
-                    "the whole process tree was killed; killed_by reports which signal stopped it."
+                    "Process tree stopped. killed_by gives the reason. stop_method can be graceful or forced."
                 ),
             );
             job.clear_retained_descendants();

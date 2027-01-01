@@ -63,9 +63,13 @@ impl OneShotExecInput {
                 // Keep the original unquoted request cap independent of CreateProcessW's NUL.
                 // Batch shims within this cap use the cmd.exe-specific SPAWN_FAILED path.
                 const MAX_RAW_ARGV_UTF16: usize = 32_767;
-                if raw_units > MAX_RAW_ARGV_UTF16
-                    || (!is_batch_path(Path::new(&program))
-                        && !SpawnSpec::win32_command_line_fits(&program, args))
+                if raw_units > MAX_RAW_ARGV_UTF16 {
+                    return Err(format!(
+                        "program/args exceed the request limit ({MAX_RAW_ARGV_UTF16} UTF-16 code units before quoting, including separators). Shorten arguments or use stdin if supported."
+                    ));
+                }
+                if !is_batch_path(Path::new(&program))
+                    && !SpawnSpec::win32_command_line_fits(&program, args)
                 {
                     return Err(format!(
                         "program/args exceed the Windows command-line limit ({MAX_WIN32_CMDLINE_UTF16} UTF-16 code units after quoting). Shorten arguments or use stdin if supported."

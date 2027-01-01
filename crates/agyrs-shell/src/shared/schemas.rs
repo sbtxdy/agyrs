@@ -101,27 +101,39 @@ pub fn tool_definition_by_name(name: &str) -> Option<Value> {
 }
 
 /// Explain removed names only in argument objects, never in user-provided data.
-pub(crate) fn reject_v3_legacy_keys(val: &Value) -> Result<(), String> {
-    fn check(obj: &Value) -> Result<(), String> {
-        for (old, new) in [
-            ("output_encoding", "encoding"),
-            ("case_insensitive", "case_sensitive"),
-        ] {
-            if obj.get(old).is_some() {
-                return Err(format!(
-                    "unknown field '{old}' (removed in v4.0.0; did you mean '{new}'?)"
-                ));
-            }
+pub(crate) fn reject_v3_legacy_keys(tool: &str, val: &Value) -> Result<(), String> {
+    fn check(options: &Value, filters: bool) -> Result<(), String> {
+        if options.get("output_encoding").is_some() {
+            return Err(
+                "unknown field 'output_encoding' (removed in v4.0.0, did you mean 'encoding'?)"
+                    .into(),
+            );
+        }
+        if filters && options.get("case_insensitive").is_some() {
+            return Err(
+                "unknown field 'case_insensitive' (removed in v4.0.0, did you mean 'case_sensitive'?) \
+                 Invert the boolean when renaming the field.".into(),
+            );
         }
         Ok(())
     }
-    check(val)?;
-    check(&val["options"])?;
-    check(&val["ready"])?;
-    if let Some(commands) = val["commands"].as_array() {
+    if matches!(tool, "job_start" | "job_wait") {
+        for key in ["case_insensitive", "output_encoding"] {
+            if val["ready"].get(key).is_some() {
+                return Err(format!(
+                    "unknown field '{key}' in ready. Text readiness is retired. Use ready.port for a TCP listener."
+                ));
+            }
+        }
+    }
+    if matches!(tool, "exec" | "exec_batch" | "log_read" | "job_start") {
+        check(&val["options"], tool != "job_start")?;
+    }
+    if tool == "exec_batch"
+        && let Some(commands) = val["commands"].as_array()
+    {
         for command in commands {
-            check(command)?;
-            check(&command["options"])?;
+            check(&command["options"], true)?;
         }
     }
     Ok(())

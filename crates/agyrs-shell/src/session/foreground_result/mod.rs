@@ -33,7 +33,7 @@ use crate::session::validate::ExecuteRequest;
 use crate::session::verify_compact::{
     SummaryKind, apply_output_digest, apply_verify_compact, shrink_summary_to_budget,
 };
-use crate::shared::limits::{FAILURE_TAIL_BYTES, FOREGROUND_MS, OUTPUT_CAP_BYTES};
+use crate::shared::limits::{FAILURE_TAIL_BYTES, FOREGROUND_MS, MAX_TIMEOUT_MS, OUTPUT_CAP_BYTES};
 use crate::shared::settings::configured_preview_bytes;
 use deferred_log::{DeferredScreenSpec, ScreenFitState, captured_streams, retain_completed_log};
 use handoff_hint::{HandoffHintArgs, build_handoff_hint};
@@ -131,7 +131,11 @@ fn completed_hint(
     let exits = ctx.fg_opts.reachable_exits;
     let mut hint = if snapshot.killed_by == Some(KillReason::Timeout) {
         let timeout_ms = ctx.admitted.requested_timeout_ms;
-        let retry = if !one_shot && !exits.job_wait && timeout_ms == FOREGROUND_MS {
+        let retry = if timeout_ms >= MAX_TIMEOUT_MS {
+            "The maximum timeout was reached."
+        } else if one_shot {
+            "Increase --timeout-ms (timeout_ms in JSON) for a longer run."
+        } else if !exits.job_wait && timeout_ms == FOREGROUND_MS {
             "Synchronous execution reached its limit."
         } else {
             "Increase timeout_ms for a longer run."

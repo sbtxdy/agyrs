@@ -21,7 +21,7 @@ fn parse_strict<T: for<'de> Deserialize<'de>>(tool: &str, mut args: Value) -> Re
             obj.remove(*key);
         }
     }
-    crate::shared::schemas::reject_v3_legacy_keys(&args)?;
+    crate::shared::schemas::reject_v3_legacy_keys(tool, &args)?;
     serde_path_to_error::deserialize(&args)
         .map_err(|err| super::diagnostics::argument_error(tool, &args, err.path()))
 }

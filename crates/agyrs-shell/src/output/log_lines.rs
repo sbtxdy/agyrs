@@ -1,4 +1,4 @@
-//! Complete-line scanner, RE2-equivalent regex filtering, context deduplication,
+//! Complete-line scanner, Rust regex filtering, context deduplication,
 //! tail selection, and `clipped_line_start` tracking for `log_read` and `exec`.
 
 use super::compact::SnapshotMeta;

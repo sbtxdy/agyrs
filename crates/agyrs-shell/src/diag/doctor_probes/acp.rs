@@ -120,7 +120,7 @@ fn version_warning(output: &str, checked: &CheckedConfig) -> Option<String> {
     };
     if let Some(arg) = arg {
         warning.push_str(&format!(
-            " If ACP uses this file and reports a tool is not enabled, run the following command and start a new host session.\npwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity -ToolLoading lazy{arg}"
+            " If ACP uses this file and reports a tool is not enabled, run the following command and start a new host session. From a release ZIP without Node.js, append -HostTarget Antigravity for basic checks.\npwsh -File scripts/sync-plugin.ps1 -ToolLoading lazy{arg}"
         ));
     } else {
         warning.push_str(" Only this file was checked. Confirm the ACP plugin directory before changing tool loading.");
@@ -168,6 +168,7 @@ mod tests {
             "{warning}"
         );
         assert!(!warning.contains("-PluginDir"));
+        assert!(warning.contains("-HostTarget Antigravity"));
     }
 
     #[test]
@@ -224,7 +225,7 @@ mod tests {
         assert!(
             version_warning("v1.5.25\r\n", &checked)
                 .unwrap()
-                .contains("-HostTarget Antigravity -ToolLoading lazy")
+                .ends_with("pwsh -File scripts/sync-plugin.ps1 -ToolLoading lazy")
         );
         assert!(version_warning("1.10.0", &checked).is_some());
     }

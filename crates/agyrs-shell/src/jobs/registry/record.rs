@@ -140,6 +140,10 @@ impl fmt::Debug for JobRecord {
 }
 
 impl JobRecord {
+    pub(crate) fn redacted_command(&self) -> String {
+        crate::audit::redact_command(&self.command, self.runtime.as_str())
+    }
+
     pub(super) fn new(job_id: String, seq: u64, reg: JobRegistration, launch_hash: u64) -> Self {
         let (finished_tx, finished_rx) = watch::channel(false);
         Self {

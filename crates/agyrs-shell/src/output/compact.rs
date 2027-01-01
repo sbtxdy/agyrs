@@ -70,7 +70,7 @@ pub fn compile_log_pattern(pattern: &str, case_insensitive: bool) -> Result<Rege
     let utf16_len = pattern.encode_utf16().count();
     if pattern.is_empty() || utf16_len > MAX_PATTERN_LENGTH {
         return Err(format!(
-            "log regex must be a string of 1 to {MAX_PATTERN_LENGTH} characters."
+            "log regex must contain 1 to {MAX_PATTERN_LENGTH} UTF-16 code units."
         ));
     }
     // BlockPrefilter rebuilds the regex from as_str(), which omits builder flags.

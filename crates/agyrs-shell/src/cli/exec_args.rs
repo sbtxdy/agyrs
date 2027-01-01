@@ -69,7 +69,7 @@ pub struct ExecArgs {
     /// Return only the last N lines per stream (1-1000)
     #[arg(long, value_name = "N")]
     pub tail_lines: Option<usize>,
-    /// Filter output lines with an RE2 regular expression
+    /// Filter output lines with a Rust regex (1–4096 UTF-16 code units)
     #[arg(long, value_name = "RE")]
     pub filter_regex: Option<String>,
     /// Surrounding context lines for `--filter-regex` (0-20)
@@ -181,7 +181,7 @@ pub(crate) fn parse_request_bytes(
     if !raw_val.is_object() {
         return Err(origin.expected_object_error().to_string());
     }
-    crate::shared::schemas::reject_v3_legacy_keys(&raw_val)?;
+    crate::shared::schemas::reject_v3_legacy_keys("exec", &raw_val)?;
     let parsed: OneShotExecInput = serde_json::from_value(raw_val).map_err(|e| e.to_string())?;
     let req = parsed.into_execute_request()?;
     let _ = validate_execute_request(&req)?;

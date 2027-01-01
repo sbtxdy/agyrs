@@ -25,7 +25,7 @@ pub(crate) fn unknown_job_hint(registry: &crate::jobs::registry::JobRegistry) ->
     }
 }
 
-/// Output stream filter used across `log_read`, `job_wait`, and readiness specs.
+/// Stream selector exposed by `log_read`. Job waits read both streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StreamSelection {
@@ -280,8 +280,7 @@ fn job_metadata_at(
 ) -> Map<String, Value> {
     let running = snap.status == JobStatus::Running;
 
-    let redacted_command =
-        include_command.then(|| crate::audit::redact_command(&job.command, job.runtime.as_str()));
+    let redacted_command = include_command.then(|| job.redacted_command());
     let mut map = to_json_map(&JobMetadataPayload {
         job_id: &job.job_id,
         status: snap.status.as_str(),
