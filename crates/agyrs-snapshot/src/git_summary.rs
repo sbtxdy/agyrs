@@ -337,19 +337,14 @@ fn parse_git_status_output(
         raw_lines = rel_lines.into_iter().flatten().collect();
     }
 
-    let status_lines: Vec<String> = raw_lines
-        .into_iter()
-        .filter(|l| {
-            let trimmed = l.trim();
-            !trimmed.is_empty() && !is_ignored_untracked_line(trimmed)
-        })
-        .collect();
+    // Keep filtered untracked entries until rendering so they cannot imply a clean tree.
+    raw_lines.retain(|line| !line.trim().is_empty());
 
     Some(ParsedGitStatus {
         branch,
         is_unborn,
         tracking,
-        status_lines,
+        status_lines: raw_lines,
         truncated,
     })
 }
@@ -426,7 +421,7 @@ pub(crate) fn format_working_tree_status_line_with_omitted(
     if status_lines.is_empty() {
         return match (truncated, untracked_omitted) {
             (true, true) => {
-                "Working tree: clean (tracked only, output truncated; untracked omitted due to timeout)"
+                "Working tree: unknown (tracked output truncated, untracked omitted due to timeout)"
                     .to_string()
             }
             (false, true) => {
@@ -437,24 +432,34 @@ pub(crate) fn format_working_tree_status_line_with_omitted(
         };
     }
 
-    let suffix = if untracked_omitted {
-        " | Untracked: omitted (timeout)"
-    } else {
-        ""
-    };
-
     let mut modified: Vec<&str> = Vec::new();
     let mut untracked: Vec<&str> = Vec::new();
+    let mut filtered = false;
     for line in status_lines {
-        if let Some(path) = line.strip_prefix("?? ") {
+        if is_ignored_untracked_line(line.trim()) {
+            filtered = true;
+        } else if let Some(path) = line.strip_prefix("?? ") {
             untracked.push(path);
         } else {
             modified.push(line.as_str());
         }
     }
 
+    let suffix = if untracked_omitted {
+        " | Untracked: omitted (timeout)"
+    } else if filtered {
+        " | Some untracked entries filtered"
+    } else {
+        ""
+    };
     let base = match (modified.is_empty(), untracked.is_empty()) {
-        (true, true) => "Working tree: clean".to_string(),
+        (true, true) => {
+            return if truncated {
+                "Working tree: dirty (untracked entries filtered, output truncated)".to_owned()
+            } else {
+                "Working tree: dirty (untracked entries filtered)".to_owned()
+            };
+        }
         (false, true) => format_status_group(
             "Modified",
             &modified,
@@ -522,9 +527,7 @@ pub(crate) fn format_working_tree_status_line_with_omitted(
 
 fn build_status_args(is_nested: bool, untracked_no: bool) -> Vec<String> {
     let mut sub = vec!["status", "--porcelain=v1", "-b"];
-    if untracked_no {
-        sub.push("-uno");
-    }
+    sub.push(if untracked_no { "-uno" } else { "-unormal" });
     if is_nested {
         sub.push("--");
         sub.push(".");
@@ -946,6 +949,17 @@ mod tests {
             format_working_tree_status_line(&[], true),
             "Working tree: dirty (git status output truncated)"
         );
+        let filtered = vec!["?? .vscode/".to_owned(), "?? vendor/".to_owned()];
+        assert_eq!(
+            format_working_tree_status_line(&filtered, false),
+            "Working tree: dirty (untracked entries filtered)"
+        );
+        let mut mixed = filtered;
+        mixed.push(" M src/a.rs".to_owned());
+        assert_eq!(
+            format_working_tree_status_line(&mixed, false),
+            "Modified (1): M src/a.rs | Some untracked entries filtered"
+        );
 
         let modified_only: Vec<String> = vec![
             " M src/a.rs".to_string(),
@@ -1210,7 +1224,8 @@ mod tests {
         assert!(root_full.ends_with(&[
             "status".to_string(),
             "--porcelain=v1".to_string(),
-            "-b".to_string()
+            "-b".to_string(),
+            "-unormal".to_string()
         ]));
 
         let root_uno = build_status_args(false, true);
@@ -1240,7 +1255,7 @@ mod tests {
         );
         assert_eq!(
             format_working_tree_status_line_with_omitted(&[], true, true),
-            "Working tree: clean (tracked only, output truncated; untracked omitted due to timeout)"
+            "Working tree: unknown (tracked output truncated, untracked omitted due to timeout)"
         );
         let modified = vec![" M src/lib.rs".to_string()];
         assert_eq!(

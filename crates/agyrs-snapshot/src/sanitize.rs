@@ -12,6 +12,14 @@ fn is_snapshot_control_char(ch: char) -> bool {
         || (0x2066..=0x2069).contains(&code)
 }
 
+/// Spaces are significant in workspace and executable paths.
+pub(crate) fn sanitize_snapshot_path(raw: &str) -> String {
+    strip_ansi(raw)
+        .chars()
+        .filter(|&ch| !is_snapshot_control_char(ch))
+        .collect()
+}
+
 /// Sanitizes untrusted repository metadata (branch names, commit subjects, paths,
 /// manifest names/scripts) into single-line plain text before injecting into snapshots.
 pub(crate) fn sanitize_snapshot_text(raw: &str, max_chars: Option<usize>) -> String {
@@ -53,6 +61,14 @@ pub(crate) fn sanitize_snapshot_text(raw: &str, max_chars: Option<usize>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_preserve_spaces_without_allowing_control_sequences() {
+        assert_eq!(
+            sanitize_snapshot_path("C:/Dev  Tools/\x1B[31magyrs\x1B[0m\u{202e}\r\n.exe"),
+            "C:/Dev  Tools/agyrs.exe"
+        );
+    }
 
     #[test]
     fn strips_ansi_controls_and_bidi_overrides() {

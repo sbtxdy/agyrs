@@ -182,8 +182,9 @@ fn resolve_cli_path() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let norm = agyrs_core::paths::canonicalize_best_effort(&exe);
     let posix = agyrs_core::paths::to_posix_path(&norm.to_string_lossy());
-    let clean = sanitize::sanitize_snapshot_text(&posix, None);
-    (!clean.is_empty()).then_some(clean)
+    let clean = sanitize::sanitize_snapshot_path(&posix);
+    // A rewritten executable path could identify a different binary.
+    (!clean.is_empty() && clean == posix).then_some(clean)
 }
 
 fn compute_static_cap(header_len: usize, max_bytes: usize) -> usize {
@@ -342,14 +343,14 @@ async fn build_workspace_snapshot_inner(
         return None;
     }
 
-    let clean_ws = sanitize::sanitize_snapshot_text(&workspace_dir.to_string_lossy(), None);
+    let clean_ws = sanitize::sanitize_snapshot_path(&workspace_dir.to_string_lossy());
     let mut header = if additional_workspaces.is_empty() {
         format!("[agyrs startup snapshot] Workspace: {clean_ws}")
     } else {
         let mut extras: Vec<String> = additional_workspaces
             .iter()
             .take(4)
-            .map(|p| sanitize::sanitize_snapshot_text(&p.to_string_lossy(), None))
+            .map(|p| sanitize::sanitize_snapshot_path(&p.to_string_lossy()))
             .collect();
         if additional_workspaces.len() > 4 {
             extras.push(format!("+{}", additional_workspaces.len() - 4));

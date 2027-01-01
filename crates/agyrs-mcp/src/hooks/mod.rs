@@ -817,7 +817,7 @@ pub(crate) async fn run_hook_pre_invocation_with(
                 }
                 notices.truncate(MAX_NOTICE_LINES - 1);
                 notices.push(
-                    "[agyrs] External git/workspace state changed since the previous turn; re-check affected files before relying on prior reads."
+                    "[agyrs] External git/workspace state changed since the last saved snapshot. Re-check affected files before relying on prior reads."
                         .to_string(),
                 );
             }
@@ -1348,6 +1348,7 @@ mod tests {
             retry.contains("External git/workspace state changed"),
             "{retry}"
         );
+        assert!(!retry.contains("previous turn"), "{retry}");
     }
 
     #[test]
