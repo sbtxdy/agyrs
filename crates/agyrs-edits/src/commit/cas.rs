@@ -72,16 +72,21 @@ fn verify_regular_file_unchanged(
             && let Some(mtime) = current_modified
             && meta
                 .captured_at
-                .duration_since(mtime)
-                .is_ok_and(|age| age >= CAS_MTIME_FAST_WINDOW)
-            && now
+                .min(now)
                 .duration_since(mtime)
                 .is_ok_and(|age| age >= CAS_MTIME_FAST_WINDOW)
             && let Some((fingerprint, stamp)) =
                 FileChangeStamp::probe_regular_file(io_path.as_ref())
             && stamp != FileChangeStamp::default()
         {
-            return Ok(stamp == meta.stamp && fingerprint == FileFingerprint::from_metadata(&lst));
+            if stamp != meta.stamp || fingerprint != FileFingerprint::from_metadata(&lst) {
+                return Ok(false);
+            }
+            // Restoring an old mtime can leave two writes in the same change-clock
+            // tick. Only skip byte comparison if both clocks were already stable.
+            if stamp.is_stable_at(fingerprint, meta.captured_at.min(now)) {
+                return Ok(true);
+            }
         }
     }
     // During a sharing retry require bytes even with an old, restored mtime.

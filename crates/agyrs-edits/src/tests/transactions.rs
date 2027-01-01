@@ -695,8 +695,9 @@ fn cas_rejects_same_size_tampering_with_restored_aged_fresh_and_future_mtimes() 
 
     // 1. An aged file must detect an in-place rewrite even after restoring mtime.
     let aged = dir.path().join("aged.txt");
+    let write_started = SystemTime::now();
     fs::write(&aged, "alpha\n").expect("write aged");
-    let old_mtime = SystemTime::now()
+    let old_mtime = write_started
         .checked_sub(Duration::from_secs(10))
         .expect("old mtime");
     set_file_mtime(&aged, old_mtime);
@@ -720,6 +721,22 @@ fn cas_rejects_same_size_tampering_with_restored_aged_fresh_and_future_mtimes() 
     );
     assert_eq!(ok_res.fresh_plans.len(), 1);
     assert_eq!(ok_res.failures.len(), 0);
+
+    // Model a same-tick rewrite: all observed metadata matches, but the planned
+    // bytes differ. Do not rely on Windows scheduling both writes in one tick.
+    let mut collision = plans.clone();
+    let crate::types::DiskSnapshot::RegularFile {
+        bytes,
+        meta: Some(meta),
+    } = &mut collision[0].source
+    else {
+        panic!("expected a regular file snapshot");
+    };
+    meta.captured_at = write_started;
+    bytes[0] = b'X';
+    let collision_res = verify_plans_unchanged_on_disk(collision, &Default::default());
+    assert!(collision_res.fresh_plans.is_empty());
+    assert_eq!(collision_res.failures.len(), 1);
 
     // Normal external same-size overwrite updates mtime -> must be caught immediately.
     fs::write(&aged, "omega\n").expect("external write aged");
