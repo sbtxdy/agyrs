@@ -80,6 +80,9 @@ impl B {
     assert!(
         scoped.text.contains("L12,13,14")
             && scoped.text.contains("B::choose")
+            && scoped
+                .text
+                .contains("replace 'symbol' with start_line/end_line")
             && !scoped.text.contains("Hint: set symbol"),
         "{}",
         scoped.text
@@ -653,6 +656,30 @@ async fn multiple_symbol_edits_share_snapshot_with_hunks_and_reject_overlap() {
         fs::read_to_string(path).unwrap(),
         "fn renamed() {}\nfn three() {}\nfn four() {}\nconst C: i32 = 2;\n"
     );
+}
+
+#[tokio::test]
+async fn stale_config_revision_requires_a_fresh_read_even_without_strict_rev() {
+    let dir = TestDir::new("config-edit-rev");
+    let path = dir.path().join("config.toml");
+    let original = "enabled = true\n";
+    fs::write(&path, original).unwrap();
+    let out = apply(
+        &dir,
+        json!({"strict_rev":false,"edits":[{
+            "path":"config.toml","config_path":"/enabled","replacement":"false",
+            "expected_rev":content_rev("enabled = false\n")
+        }]}),
+    )
+    .await;
+    assert!(
+        out.is_error && out.text.contains("config_path"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains(&content_rev(original)), "{}", out.text);
+    assert!(!out.text.contains("strict_rev: true"), "{}", out.text);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
 }
 
 #[tokio::test]

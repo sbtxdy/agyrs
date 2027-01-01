@@ -19,6 +19,8 @@ mod tests;
 
 const TTL: Duration = Duration::from_secs(300);
 const MAX_CANDIDATES: usize = 8;
+const MAX_EVIDENCE_BYTES: usize = 10_000;
+const RECEIPT_RESERVE: usize = 1024;
 const MISS: &str =
     "No matching resident candidate_id. Preverify again in the same workspace and session.";
 
@@ -77,6 +79,34 @@ pub(super) fn take(
     entries.remove(i).ok_or_else(|| MISS.to_owned())
 }
 
+pub(super) fn candidate_size(
+    proof: &Proof,
+    request_bytes: usize,
+    max_bytes: usize,
+) -> Result<usize, String> {
+    let evidence = serde_json::to_vec(proof)
+        .map_err(|err| err.to_string())?
+        .len();
+    let size = proof.files.iter().map(|f| f.size).sum::<usize>() + evidence + request_bytes;
+    if size > BYTE_LIMIT {
+        return Err(format!(
+            "Candidate needs {size} bytes, exceeding 16 MiB. Reduce input scope."
+        ));
+    }
+    if evidence > MAX_EVIDENCE_BYTES {
+        return Err(format!(
+            "Preverification evidence needs {evidence} bytes, exceeding {MAX_EVIDENCE_BYTES}. Reduce input scope or test output."
+        ));
+    }
+    let needed = evidence + RECEIPT_RESERVE;
+    if needed > max_bytes {
+        return Err(format!(
+            "Preverification needs at least {needed} inline bytes (limit {max_bytes}). If the client supports it, raise AGYRS_MAX_INLINE_BYTES and restart the MCP server."
+        ));
+    }
+    Ok(size)
+}
+
 pub(super) fn remember(
     batch: &PreparedBatch,
     scope: images::Scope,
@@ -86,15 +116,7 @@ pub(super) fn remember(
     proof: &Proof,
     max_bytes: usize,
 ) -> Result<String, String> {
-    let evidence = serde_json::to_vec(proof)
-        .map_err(|err| err.to_string())?
-        .len();
-    let size = proof.files.iter().map(|f| f.size).sum::<usize>() + evidence + request.len();
-    if size > BYTE_LIMIT || evidence > 10_000 || evidence.saturating_add(1024) > max_bytes {
-        return Err(
-            "Candidate exceeds 16 MiB or the evidence receipt budget. Reduce input scope.".into(),
-        );
-    }
+    let size = candidate_size(proof, request.len(), max_bytes)?;
     let mut stored = plans.to_vec();
     for plan in &mut stored {
         plan.diff_new_text = None;

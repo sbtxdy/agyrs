@@ -182,7 +182,7 @@ pub(super) async fn run_transaction(
     // Candidate commits only re-authorize the saved plan. No second edit
     // search, formatter invocation, or test run is allowed on this path.
     let bound = match &mut progress.preverify {
-        Some(state) => match state.begin(&batch, auto_mark, services) {
+        Some(state) => match state.begin(&batch, auto_mark, services, max_bytes) {
             Ok(bound) => bound,
             Err(err) => return format_abort_result(&[err], false, max_bytes),
         },
@@ -702,11 +702,18 @@ pub(super) async fn run_transaction(
         } else {
             String::new()
         };
+        let effects = if batch.dry_run || written_count == 0 {
+            EditEffects::None
+        } else {
+            EditEffects::Partial
+        };
         let partial_header = if batch.dry_run {
             format!(
                 "Partial dry-run ({}/{total_files} file(s) valid; {failed_file_count} file(s) failed):",
                 active_plans.len()
             )
+        } else if written_count == 0 {
+            format!("No edits applied ({no_op_count} unchanged, {failed_file_count} failed):")
         } else {
             format!(
                 "Partial edit applied ({written_count}/{total_files} file(s) written{unchanged_suffix}; {failed_file_count} file(s) failed — do NOT re-send applied files):"
@@ -717,7 +724,11 @@ pub(super) async fn run_transaction(
         } else {
             ""
         };
-        let partial_header = format!("{partial_header}{}{dry_format_note}", tx.suffix);
+        let partial_header = format!(
+            "{} {partial_header}{}{dry_format_note}",
+            effects.text_tag(),
+            tx.suffix
+        );
         let cleanup_warnings: &[String] = commit_receipt
             .as_ref()
             .map(|r| r.cleanup_warnings.as_slice())
@@ -759,11 +770,6 @@ pub(super) async fn run_transaction(
         if !cleanup_section.is_empty() {
             partial_text.push_str(&cleanup_section);
         }
-        let effects = if batch.dry_run || written_count == 0 {
-            EditEffects::None
-        } else {
-            EditEffects::Partial
-        };
         let verify_status = if batch.verify.is_some() {
             VerifyStatus::Skipped
         } else {

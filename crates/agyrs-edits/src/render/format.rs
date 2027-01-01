@@ -433,6 +433,8 @@ pub(crate) struct PartialResultParams<'a> {
 pub(crate) fn format_best_effort_partial_result(params: &PartialResultParams<'_>) -> String {
     let (failed_heading, success_heading) = if params.dry_run {
         ("Failed:", "Validated:")
+    } else if params.no_op_count == params.summary_lines.len() {
+        ("Failed:", "Unchanged:")
     } else {
         ("Failed:", "Applied:")
     };

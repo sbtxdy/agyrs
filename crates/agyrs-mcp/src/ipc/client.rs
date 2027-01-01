@@ -64,7 +64,21 @@ struct IpcCallRequest<'a> {
 enum CandidateAttempt {
     Handled(ToolOutput),
     Fallback,
+    Disabled,
     DeadEndpoint,
+}
+
+impl CandidateAttempt {
+    fn fallback_for(reply: &Value, tool: &str) -> Self {
+        // A different candidate may still provide a session-only tool.
+        if matches!(tool, "checkpoint" | "changes")
+            && reply.get("disabled_tool").and_then(Value::as_str) == Some(tool)
+        {
+            Self::Disabled
+        } else {
+            Self::Fallback
+        }
+    }
 }
 
 fn collect_candidates(cwd: &Path, runtime_dir_override: Option<&Path>) -> Vec<IpcCandidate> {
@@ -554,20 +568,26 @@ pub async fn connect_named_pipe(
     }
 }
 
-fn is_non_idempotent_write(tool_name: &str, args: &Map<String, Value>) -> bool {
-    (crate::protocol::is_file_write_tool(tool_name)
-        || tool_name == "checkpoint"
-            && args.get("action").and_then(Value::as_str) == Some("rollback"))
-        && args.get("dry_run").and_then(Value::as_bool) != Some(true)
-        || tool_name == "checkpoint" && args.get("action").and_then(Value::as_str) == Some("mark")
+fn uncertain_dispatch(req: IpcCallRequest<'_>, msg: &str) -> Option<ToolOutput> {
+    let dry = req.args.get("dry_run") == Some(&Value::Bool(true));
+    let action = req.args.get("action").and_then(Value::as_str);
+    let recovery = match req.tool_name {
+        "checkpoint" if action == Some("mark") || (!dry && action == Some("rollback")) => {
+            "Reconnect to the same resident session, run 'agyrs checkpoint list' and inspect workspace state before retrying."
+        }
+        "apply_edits" if dry && req.args.get("preview_format") == Some(&Value::Bool(true)) => {
+            "The project formatter may already have run. Check its effects before retrying the preview."
+        }
+        tool if !dry && crate::protocol::is_file_write_tool(tool) => {
+            "Inspect workspace state before retrying."
+        }
+        _ => return None,
+    };
+    Some(ToolOutput::err(format!("{msg} {recovery}")))
 }
 
 fn non_idempotent_or_fallback(req: IpcCallRequest<'_>, msg: &str) -> CandidateAttempt {
-    if is_non_idempotent_write(req.tool_name, req.args) {
-        CandidateAttempt::Handled(ToolOutput::err(msg))
-    } else {
-        CandidateAttempt::Fallback
-    }
+    uncertain_dispatch(req, msg).map_or(CandidateAttempt::Fallback, CandidateAttempt::Handled)
 }
 
 async fn run_handshake_and_call<S>(
@@ -623,7 +643,7 @@ where
                 .unwrap_or("Host IPC denied the request [effects: none]");
             return CandidateAttempt::Handled(ToolOutput::err(reason));
         }
-        return CandidateAttempt::Fallback;
+        return CandidateAttempt::fallback_for(&ack_val, req.tool_name);
     }
     if crate::protocol::is_file_write_tool(req.tool_name)
         && ack_val.get("can_apply") == Some(&Value::Bool(false))
@@ -686,10 +706,7 @@ where
     })
     .await;
     if !matches!(write_call, Ok(Ok(()))) {
-        return non_idempotent_or_fallback(
-            req,
-            "Error: host IPC write failed while dispatching a write; inspect workspace state before retrying (re-run with --no-ipc if needed).",
-        );
+        return non_idempotent_or_fallback(req, "Error: host IPC write failed during dispatch.");
     }
 
     let response_budget = Duration::from_secs(req.timeout_secs.saturating_add(15).min(615));
@@ -701,14 +718,15 @@ where
     {
         Ok(Ok(Some(line))) => line,
         Ok(Err(FrameReadError::TooLarge)) => {
-            return CandidateAttempt::Handled(ToolOutput::err(
-                "Error: host IPC response exceeded 4 MiB frame limit.",
-            ));
+            let msg = "Error: host IPC response exceeded 4 MiB frame limit.";
+            return CandidateAttempt::Handled(
+                uncertain_dispatch(req, msg).unwrap_or_else(|| ToolOutput::err(msg)),
+            );
         }
         _ => {
             return non_idempotent_or_fallback(
                 req,
-                "Error: host IPC connection dropped after dispatching a write; check workspace state before retrying (re-run with --no-ipc if needed).",
+                "Error: host IPC connection dropped after dispatch.",
             );
         }
     };
@@ -716,7 +734,7 @@ where
     let Ok(resp_val) = serde_json::from_str::<Value>(&resp_line) else {
         return non_idempotent_or_fallback(
             req,
-            "Error: malformed host IPC response after a write; inspect workspace before retrying.",
+            "Error: malformed host IPC response after dispatch.",
         );
     };
 
@@ -735,7 +753,7 @@ where
     }
 
     if resp_val.get("fallback").and_then(Value::as_bool) == Some(true) {
-        return CandidateAttempt::Fallback;
+        return CandidateAttempt::fallback_for(&resp_val, req.tool_name);
     }
 
     if resp_val.get("fallback").and_then(Value::as_bool) == Some(false) {
@@ -746,10 +764,7 @@ where
         return CandidateAttempt::Handled(ToolOutput::err(format!("Error: {err_msg}")));
     }
 
-    non_idempotent_or_fallback(
-        req,
-        "Error: ambiguous host IPC response after dispatching a write; inspect workspace before retrying.",
-    )
+    non_idempotent_or_fallback(req, "Error: ambiguous host IPC response after dispatch.")
 }
 
 async fn try_candidate(candidate: &IpcCandidate, req: IpcCallRequest<'_>) -> CandidateAttempt {
@@ -766,8 +781,8 @@ async fn try_candidate(candidate: &IpcCandidate, req: IpcCallRequest<'_>) -> Can
 }
 
 /// Attempts to forward a CLI tool invocation to a warm resident `agyrs` MCP session via local IPC.
-/// Returns `None` on opt-out, no matching session, auth/tool rejection, or `<= 50 ms` handshake
-/// timeout so callers seamlessly fall back to stateless local execution.
+/// Returns `None` for opt-out, unavailable peers or eligible local fallback.
+/// Preserve policy denials and disabled session-only tool errors.
 pub async fn try_forward_tool(
     tool_name: &str,
     args: &Map<String, Value>,
@@ -913,14 +928,63 @@ pub async fn try_forward_tool_in_dir(
     } else {
         &candidates[..]
     };
+    let mut disabled = false;
     for candidate in routes.iter().take(MAX_DISCOVERY_CANDIDATES) {
         match try_candidate(candidate, req).await {
             CandidateAttempt::Handled(out) => return Some(out),
+            CandidateAttempt::Disabled => disabled = true,
             CandidateAttempt::DeadEndpoint => {
                 maybe_reclaim_stale_discovery(candidate);
             }
             CandidateAttempt::Fallback => {}
         }
     }
-    None
+    disabled.then(|| ToolOutput::err(format!(
+        "The resident MCP server has '{tool_name}' disabled. Check its --tools selection and --read-only setting. [effects: none]"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_pure_edit_previews_can_be_replayed_after_dispatch() {
+        for preview_format in [false, true] {
+            let args = json!({"dry_run":true,"format":true,"preview_format":preview_format});
+            let req = IpcCallRequest {
+                tool_name: "apply_edits",
+                args: args.as_object().unwrap(),
+                cwd: Path::new("."),
+                max_bytes: 9800,
+                timeout_secs: 30,
+            };
+            match non_idempotent_or_fallback(req, "Dropped.") {
+                CandidateAttempt::Fallback => assert!(!preview_format),
+                CandidateAttempt::Handled(out) => {
+                    assert!(preview_format && out.is_error && out.text.contains("formatter"));
+                }
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn uncertain_checkpoint_writes_require_the_original_session() {
+        for action in ["mark", "rollback"] {
+            let args = Map::from_iter([("action".into(), json!(action))]);
+            let req = IpcCallRequest {
+                tool_name: "checkpoint",
+                args: &args,
+                cwd: Path::new("."),
+                max_bytes: 9800,
+                timeout_secs: 30,
+            };
+            let CandidateAttempt::Handled(out) = non_idempotent_or_fallback(req, "Dropped.") else {
+                panic!("must not replay {action}");
+            };
+            assert!(out.is_error && out.text.contains("agyrs checkpoint list"));
+            assert!(!out.text.contains("--no-ipc"));
+        }
+    }
 }

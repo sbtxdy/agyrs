@@ -434,6 +434,11 @@ async fn best_effort_commits_valid_files_and_reports_failed_ones() {
 
     assert!(out.is_error);
     assert!(out.text.contains("Partial edit applied"));
+    assert!(out.text.contains("[effects: partial]"), "{}", out.text);
+    assert_eq!(
+        out.structured_content.as_ref().unwrap()["effects"],
+        "partial"
+    );
     assert!(out.text.contains("Applied:\n") && !out.text.contains("Validated:"));
     assert!(out.text.contains("ok.txt"));
     assert!(out.text.contains("bad.txt"));

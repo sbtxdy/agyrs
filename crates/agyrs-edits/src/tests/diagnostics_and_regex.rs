@@ -87,7 +87,9 @@ async fn regex_backslash_backreferences_expand_safely_and_preserve_paths() {
     assert!(
         oob.text.contains("out-of-range backreference '\\3'")
             && oob.text.contains("2 capture group(s)")
-            && oob.text.contains("$1..$2"),
+            && oob.text.contains("$1..$2")
+            && oob.text.contains("all backslashes are literal")
+            && !oob.text.contains("escape as"),
         "unexpected out-of-range backref error: {}",
         oob.text
     );

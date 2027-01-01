@@ -381,12 +381,11 @@ pub(crate) fn match_anchored_range_hunk(
             start_matches[chosen_idx]
         } else {
             let lines = format_anchor_hit_lines(&start_matches, s_len, "", 10);
-            let disambig_advice = if ctx.hunk.symbol.is_some() {
-                "Omit 'symbol' or provide a more specific target."
-            } else {
-                "Provide start_line/end_line or a more specific target."
-            };
-            let details = format_hunk_ambiguity(ctx, &start_matches, disambig_advice);
+            let details = format_hunk_ambiguity(
+                ctx,
+                &start_matches,
+                "Provide start_line/end_line or a more specific target.",
+            );
             return SingleHunkOutcome::Error(format!(
                 "{label}: start target matched {} times (lines: {lines}).{details}",
                 start_matches.len()
@@ -433,9 +432,7 @@ pub(crate) fn match_anchored_range_hunk(
 
     if end_matches.len() > 1 {
         let lines = format_anchor_hit_lines(&end_matches, e_len, "", 10);
-        let advice = if ctx.hunk.symbol.is_some() {
-            "Provide a more specific end_target or omit 'symbol'."
-        } else if ctx.hunk.end_line.is_some() {
+        let advice = if ctx.hunk.end_line.is_some() {
             "Set end_line to the last line of the intended match or provide a more specific end_target."
         } else {
             "Provide end_line or a more specific end_target to disambiguate."

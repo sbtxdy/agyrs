@@ -39,6 +39,24 @@ async fn edit_field_aliases_suggest_canonical_keys_without_applying_them() {
 }
 
 #[tokio::test]
+async fn edit_conflict_identifies_the_requested_operation() {
+    let dir = TestDir::new("edit-conflict");
+    for (edit, expected) in [
+        (
+            json!({"path":"a.rs", "create":"new", "symbol_edits":[{"delete_symbol":"old"}]}),
+            "'create' cannot be combined with 'symbol_edits'",
+        ),
+        (
+            json!({"path":"a.json", "delete":true, "config_path":"/key", "replacement":"1"}),
+            "'delete: true' cannot be combined with 'config_path'",
+        ),
+    ] {
+        let out = run_apply_edits(json!({"edits":[edit]}), dir.path(), default_cfg()).await;
+        assert!(out.is_error && out.text.contains(expected), "{}", out.text);
+    }
+}
+
+#[tokio::test]
 async fn invalid_revision_type_reports_the_entry_without_writing_any_edit() {
     let dir = TestDir::new("bad-rev-type");
     let file = dir.path().join("first.txt");

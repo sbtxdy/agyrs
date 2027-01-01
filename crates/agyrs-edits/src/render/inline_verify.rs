@@ -188,7 +188,7 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
             let max_sig_cap = (budget_after_warnings / 4)
                 .max(160)
                 .min(budget_after_warnings.saturating_sub(header_floor));
-            format_sig_impact_hint(ctx.sig_deltas, max_sig_cap).len()
+            format_sig_impact_hint(ctx.sig_deltas, false, max_sig_cap).len()
         };
         let content_budget = budget_after_warnings.saturating_sub(sig_reserve);
         let applied_budget =
@@ -221,8 +221,11 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
         };
         let mut text =
             format!("{notice}{applied_section}{fitted_diff}{warnings_section}{cleanup_section}");
-        let sig_hint =
-            format_sig_impact_hint(ctx.sig_deltas, ctx.max_bytes.saturating_sub(text.len()));
+        let sig_hint = format_sig_impact_hint(
+            ctx.sig_deltas,
+            false,
+            ctx.max_bytes.saturating_sub(text.len()),
+        );
         text.push_str(&sig_hint);
 
         let mut output = with_edit_state(
@@ -540,7 +543,11 @@ fn render_forward_result(
         }
     }
 
-    let sig_hint = format_sig_impact_hint(ctx.sig_deltas, max_bytes.saturating_sub(combined.len()));
+    let sig_hint = format_sig_impact_hint(
+        ctx.sig_deltas,
+        false,
+        max_bytes.saturating_sub(combined.len()),
+    );
     combined.push_str(&sig_hint);
 
     let clipped = !prepared.is_unclipped_render(&formatted) || combined.len() > max_bytes;

@@ -215,8 +215,15 @@ fn append_callable_context(out: &mut String, ctx: &HunkMatchContext<'_>, hits: &
 pub(super) fn format_hunk_ambiguity(
     ctx: &HunkMatchContext<'_>,
     match_lines: &[usize],
-    advice: &str,
+    unscoped_advice: &str,
 ) -> String {
+    let advice = if ctx.hunk.symbol.is_none() {
+        unscoped_advice
+    } else if ctx.hunk.end_target.is_some() {
+        "Make the anchors more specific or replace 'symbol' with start_line/end_line."
+    } else {
+        "Narrow the target, replace 'symbol' with start_line/end_line, or use replace_all: true for all matches in this symbol."
+    };
     let mut distinct = match_lines.chunk_by(|a, b| a == b).map(|chunk| chunk[0]);
     let shown: Vec<_> = distinct.by_ref().take(MAX_AMBIGUOUS_SNIPPETS).collect();
     if let Some((mut out, groups, all_resolvable)) =

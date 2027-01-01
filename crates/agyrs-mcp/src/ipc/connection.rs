@@ -39,7 +39,9 @@ fn unavailable_tool(name: &str) -> Value {
     if crate::protocol::is_file_write_tool(name) {
         protocol_error(&format!("{name} is disabled on this host. [effects: none]"))
     } else {
-        fallback_error(&format!("Tool '{name}' is disabled on host server"))
+        let mut error = fallback_error(&format!("Tool '{name}' is disabled on host server"));
+        error["disabled_tool"] = json!(name);
+        error
     }
 }
 

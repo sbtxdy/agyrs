@@ -223,11 +223,19 @@ impl State {
         batch: &PreparedBatch,
         auto_mark: bool,
         services: EditServices<'_>,
+        max_bytes: usize,
     ) -> Result<Option<(Vec<PlannedWrite>, cache::Guard)>, String> {
         match &mut self.mode {
-            Mode::Preview { spec, frozen, .. } => {
+            Mode::Preview {
+                spec,
+                frozen,
+                request,
+            } => {
                 let captured = disk(|| Frozen::capture(batch, spec, services))?;
                 self.proof.files = captured.evidence();
+                // Reject impossible budgets before running a formatter or test. The
+                // final check also counts candidate bytes and both test reports.
+                cache::candidate_size(&self.proof, request.len(), max_bytes)?;
                 *frozen = Some(captured);
                 Ok(None)
             }

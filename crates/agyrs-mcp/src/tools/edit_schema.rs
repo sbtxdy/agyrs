@@ -108,7 +108,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                     }
                 },
                 "dry_run": {"type":"boolean"},
-                "plan_id": s_str("Reuse dry_run options. Omit cached edits (5 min)."),
+                "plan_id": s_str("Replay without dry_run. Omit cached edits (5 min)."),
                 "preverify": {
                     "type":"object", "additionalProperties":false,
                     "description":"dry_run. Trusted Node .mjs in two copies. Include test in inputs.",
@@ -120,11 +120,11 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                     "required":["test","inputs"]
                 },
                 "candidate_id": s_str("Commit once in 5 min with cwd/session_id only."),
-                "preview_format": s_bool("Needs dry_run + format."),
+                "preview_format": s_bool("Run formatter in dry_run + format for plan_id. Drop both preview flags, keep format."),
                 "auto_mark": s_bool("Mark first-write."),
                 "best_effort": s_bool("Partial writes. No ast/plan_id."),
                 "show_diff": {"type":"boolean"},
-                "format": s_bool("Format before commit."),
+                "format": s_bool("Try formatting before commit."),
                 "syntax_check": s_enum(&["off", "warn", "strict"], "Default warn."),
                 "rollback_on_verify_fail": {"type":"boolean"},
                 "strict_rev": s_bool("Reject stale revs/range shifts."),

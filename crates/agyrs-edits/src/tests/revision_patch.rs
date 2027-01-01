@@ -2301,6 +2301,7 @@ async fn overwrite_truncation_is_per_edit_atomic_and_preserves_encoded_bytes() {
         partial.text
     );
     assert!(!partial.text.contains("Applied:"));
+    assert!(partial.text.contains("[effects: none]"), "{}", partial.text);
     let receipt = partial.structured_content.expect("receipt");
     assert_eq!(receipt["effects"], "none");
     assert_eq!(receipt["applied_edit_indices"], json!([]));

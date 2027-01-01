@@ -620,7 +620,7 @@ async fn format_flag_respects_profile_code_dry_run_preserves_bom_crlf_utf16_and_
 }
 
 #[tokio::test]
-async fn api_impact_hint_recommends_analyze_diff_impact_and_keeps_cli_hint() {
+async fn api_impact_hint_recommends_current_callers_in_preview_and_git_diff_only_after_commit() {
     let dir = TestDir::new("api-impact-hint");
     let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     fs::write(
@@ -629,18 +629,31 @@ async fn api_impact_hint_recommends_analyze_diff_impact_and_keeps_cli_hint() {
     )
     .expect("seed api.rs");
 
-    let out = run_apply_edits_with_provider(
-        json!({
-            "edits": [{
-                "path": "api.rs",
-                "hunks": [{ "target": "val: i32", "replacement": "val: i64" }]
-            }]
-        }),
+    let mut request = json!({
+        "dry_run": true,
+        "edits": [{
+            "path": "api.rs",
+            "hunks": [{ "target": "val: i32", "replacement": "val: i64" }]
+        }]
+    });
+    let preview = run_apply_edits_with_provider(
+        request.clone(),
         dir.path(),
         default_cfg(),
-        Some(analyzer),
+        Some(Arc::clone(&analyzer)),
     )
     .await;
+    assert!(
+        !preview.is_error
+            && preview.text.contains("task_context")
+            && !preview.text.contains("diff_impact")
+            && !preview.text.contains("diff-impact"),
+        "{}",
+        preview.text
+    );
+    request["dry_run"] = false.into();
+    let out =
+        run_apply_edits_with_provider(request, dir.path(), default_cfg(), Some(analyzer)).await;
     assert!(!out.is_error, "{}", out.text);
     assert!(
         out.text.contains("[api-impact:")

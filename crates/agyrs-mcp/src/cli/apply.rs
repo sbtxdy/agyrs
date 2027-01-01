@@ -265,9 +265,9 @@ async fn prepare_apply_cli(
             "--strict-rev" => {
                 strict_rev = Some(parse_inline_bool_flag("--strict-rev", inline_val)?);
             }
-            "--verify" => verify_cmd = Some(take_value(args, &mut i, inline_val, "--verify")?),
+            "--verify" => verify_cmd = Some(take_edit_value(args, &mut i, inline_val, flag)?),
             "--verify-cwd" => {
-                let raw = take_value(args, &mut i, inline_val, "--verify-cwd")?;
+                let raw = take_edit_value(args, &mut i, inline_val, flag)?;
                 if raw.trim().is_empty() {
                     return Err(CliOutcome::usage_err(
                         "Error: option '--verify-cwd' cannot be empty.",
@@ -275,7 +275,9 @@ async fn prepare_apply_cli(
                 }
                 verify_cwd = Some(raw);
             }
-            "--verify-shell" => verify_shell = Some(take_value(args, &mut i, inline_val, flag)?),
+            "--verify-shell" => {
+                verify_shell = Some(take_edit_value(args, &mut i, inline_val, flag)?)
+            }
             "--verify-record" => verify_record = Some(parse_inline_bool_flag(flag, inline_val)?),
             "--verify-foreground-wait-ms" => {
                 verify_foreground_wait_ms = Some(take_int_flag(
@@ -308,7 +310,7 @@ async fn prepare_apply_cli(
                 )?);
             }
             "--read-only-dir" | "--writable-dir" => {
-                let raw = take_value(args, &mut i, inline_val, flag)?;
+                let raw = take_edit_value(args, &mut i, inline_val, flag)?;
                 if raw.trim().is_empty() {
                     return Err(CliOutcome::usage_err(format!(
                         "Error: option '{flag}' cannot be empty."
@@ -320,6 +322,11 @@ async fn prepare_apply_cli(
                     &mut writable_dirs
                 };
                 dirs.push(PathBuf::from(raw.trim()));
+            }
+            // Common path options can also swallow a following --dry-run.
+            "--cwd" => common.cwd = Some(take_edit_value(args, &mut i, inline_val, flag)?),
+            "--json-file" => {
+                common.json_file = Some(take_edit_value(args, &mut i, inline_val, flag)?)
             }
             _ if common.try_parse_flag(flag, inline_val, args, &mut i, false, false)? => {}
             other if other.starts_with('-') => {
@@ -667,6 +674,37 @@ mod tests {
         assert_eq!(out.exit_code, 0, "{out:?}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "line 1\n\n尾\n");
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_option_value_cannot_consume_preview_or_directory_guards() {
+        for option in [
+            "--verify",
+            "--verify-cwd",
+            "--verify-shell",
+            "--read-only-dir",
+            "--writable-dir",
+            "--cwd",
+            "--json-file",
+        ] {
+            for guard in ["--dry-run", "--dry-run=true", "--read-only-dir=src"] {
+                let args = vec_s(&[option, guard]);
+                let Err(error) = prepare_apply_cli(&args, None, true).await else {
+                    panic!("{option} consumed {guard}");
+                };
+                assert_eq!(error.exit_code, 2);
+                assert!(
+                    error.stderr.contains("requires a value before"),
+                    "{error:?}"
+                );
+            }
+            let flag = format!("{option}=--dry-run");
+            let (name, inline) = split_flag(&flag);
+            assert_eq!(
+                take_edit_value(&[], &mut 0, inline, name).unwrap(),
+                "--dry-run"
+            );
+        }
     }
 
     #[tokio::test]

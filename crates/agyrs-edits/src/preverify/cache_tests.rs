@@ -212,6 +212,37 @@ fn truncated_proof_preserves_the_failure_and_recovery_takes_priority() {
 }
 
 #[test]
+fn insufficient_inline_budget_is_rejected_before_staging_or_running_checks() {
+    let dir = TestDir::new("preverify-budget");
+    fs::write(dir.path().join("check.mjs"), "throw new Error()").unwrap();
+    let mut args = json!({
+        "dry_run": true,
+        "edits": [{"path":"new.txt","create":"new"}],
+        "preverify": {"test":"check.mjs","inputs":["check.mjs"]}
+    });
+    let services = EditServices {
+        mcp_response: true,
+        ..Default::default()
+    };
+    let config = agyrs_core::ToolRuntimeConfig {
+        inline_max_bytes: 1024,
+        workspace_engine: Some(agyrs_core::workspace::WorkspaceEngine::global()),
+        ..default_cfg()
+    };
+    let (_, mut state) = crate::preverify::open(&mut args, dir.path(), config, services).unwrap();
+    let batch = prepare_batch_entries(&args, dir.path(), config).unwrap();
+    let error = state
+        .begin(&batch, false, services, config.inline_max_bytes)
+        .err()
+        .expect("reject before prepare");
+    assert!(
+        error.contains("AGYRS_MAX_INLINE_BYTES") && error.contains("limit 1024"),
+        "{error}"
+    );
+    assert!(!dir.path().join("new.txt").exists());
+}
+
+#[test]
 fn cached_scope_is_single_use_and_enforces_expiry_count_and_byte_budgets() {
     let dir = TestDir::new("preverify-resident");
     let root = dir.path();
@@ -237,10 +268,21 @@ fn cached_scope_is_single_use_and_enforces_expiry_count_and_byte_budgets() {
             limit,
         )
     };
-    assert!(issue(&proof, 256).is_err());
+    let error = issue(&proof, 256).unwrap_err();
+    assert!(error.contains("AGYRS_MAX_INLINE_BYTES"), "{error}");
+    proof
+        .files
+        .push(file(&"x".repeat(MAX_EVIDENCE_BYTES), b"", b"", false));
+    let error = issue(&proof, 65536).unwrap_err();
+    assert!(
+        error.contains("evidence") && error.contains("10000"),
+        "{error}"
+    );
+    proof.files.clear();
     proof.files.push(file("big.txt", b"", b"", false));
     proof.files[0].size = BYTE_LIMIT;
-    assert!(issue(&proof, 9800).is_err());
+    let error = issue(&proof, 9800).unwrap_err();
+    assert!(error.contains("16 MiB"), "{error}");
     proof.files[0].size = 16;
     let ids: Vec<_> = (0..=MAX_CANDIDATES)
         .map(|_| issue(&proof, 9800).expect("remember"))

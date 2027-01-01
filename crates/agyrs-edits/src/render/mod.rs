@@ -53,14 +53,14 @@ pub(crate) fn render_syntax_warnings_budgeted(
     format_syntax_warnings_section(warnings, warnings_budget)
 }
 
-fn finish_ok_with_sig_hint(
-    mut text: String,
-    sig_deltas: &[ExportedSigDelta],
-    max_bytes: usize,
-) -> ToolOutput {
-    let sig_hint = format_sig_impact_hint(sig_deltas, max_bytes.saturating_sub(text.len()));
+fn finish_ok_with_sig_hint(mut text: String, params: &SuccessFormatParams<'_>) -> ToolOutput {
+    let sig_hint = format_sig_impact_hint(
+        params.sig_deltas,
+        params.dry_run,
+        params.max_bytes.saturating_sub(text.len()),
+    );
     text.push_str(&sig_hint);
-    clamp_output_to_bytes(ToolOutput::ok(text), max_bytes)
+    clamp_output_to_bytes(ToolOutput::ok(text), params.max_bytes)
 }
 
 pub(crate) fn format_success_without_verify(params: &SuccessFormatParams<'_>) -> ToolOutput {
@@ -73,11 +73,7 @@ pub(crate) fn format_success_without_verify(params: &SuccessFormatParams<'_>) ->
     if !params.show_diff {
         if params.syntax_warnings.is_empty() {
             let applied = truncate_with_byte_notice(params.applied_full, body_budget);
-            return finish_ok_with_sig_hint(
-                format!("{applied}{cleanup_section}"),
-                params.sig_deltas,
-                params.max_bytes,
-            );
+            return finish_ok_with_sig_hint(format!("{applied}{cleanup_section}"), params);
         }
         let header_floor = params.header.len().min(body_budget / 2) + 32;
         let warnings_upper = body_budget.saturating_sub(header_floor);
@@ -103,8 +99,7 @@ pub(crate) fn format_success_without_verify(params: &SuccessFormatParams<'_>) ->
         };
         return finish_ok_with_sig_hint(
             format!("{applied_section}{warnings_section}{cleanup_section}"),
-            params.sig_deltas,
-            params.max_bytes,
+            params,
         );
     }
 
@@ -146,7 +141,6 @@ pub(crate) fn format_success_without_verify(params: &SuccessFormatParams<'_>) ->
     };
     finish_ok_with_sig_hint(
         format!("{chosen_applied}{fitted_diff}{warnings_section}{cleanup_section}"),
-        params.sig_deltas,
-        params.max_bytes,
+        params,
     )
 }

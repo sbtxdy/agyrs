@@ -456,17 +456,29 @@ fn validate_single_entry(
 
     if !has_create && !has_text_edits && !has_delete && !has_rename {
         return Err(format!(
-            "{rel_path}: must specify 'hunks', 'replace_symbol', 'insert_symbol', 'delete_symbol', 'create', 'delete: true', or 'rename_to'"
+            "{rel_path}: must specify 'target' with 'replacement', 'hunks', 'patch', 'config_path', 'ast', 'symbol_edits', 'replace_symbol', 'insert_symbol', 'delete_symbol', 'create', 'delete: true', or 'rename_to'"
         ));
     }
-    if has_delete && (has_create || has_text_edits || has_rename) {
+    if has_delete && has_create {
         return Err(format!(
-            "{rel_path}: 'delete: true' cannot be combined with 'create', 'hunks', 'replace_symbol', 'insert_symbol', or 'rename_to'"
+            "{rel_path}: 'delete: true' cannot be combined with 'create'"
         ));
     }
-    if has_create && (has_text_edits || has_rename) {
+    if (has_delete || has_create) && (has_text_edits || has_rename) {
+        let operation = if has_delete { "delete: true" } else { "create" };
+        let conflict = if has_rename {
+            "rename_to"
+        } else if !symbol_ops.is_empty() {
+            "symbol_edits"
+        } else if entry.ast.is_some() {
+            "ast"
+        } else if hunks.iter().any(|h| h.config_path.is_some()) {
+            "config_path"
+        } else {
+            "hunks"
+        };
         return Err(format!(
-            "{rel_path}: cannot specify 'create' together with 'hunks', 'replace_symbol', 'insert_symbol', or 'rename_to'"
+            "{rel_path}: '{operation}' cannot be combined with '{conflict}'"
         ));
     }
 

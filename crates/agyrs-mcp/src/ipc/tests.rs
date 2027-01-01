@@ -240,6 +240,19 @@ async fn live_ipc_roundtrip_auth_rejection_tool_filter_and_stale_cleanup() {
     assert!(disabled.is_none());
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
+    // Session-only commands cannot use the stateless fallback. Tell the user
+    // about the server's tool selection instead of asking them to start it.
+    let scoped = serde_json::Map::from_iter([("session_id".into(), json!("review"))]);
+    for tool in ["changes", "checkpoint"] {
+        let out = try_forward_tool_in_dir(tool, &scoped, &ws, 9800, 30, Some(&ipc_dir))
+            .await
+            .expect("resident rejected this tool");
+        assert!(
+            out.is_error && out.text.contains(tool) && out.text.contains("--tools"),
+            "{out:?}"
+        );
+    }
+
     // Legacy clients treat a negative hello as permission to run locally. Complete
     // authentication and reject the write at the call stage they already understand.
     let (legacy, host) = tokio::io::duplex(4096);

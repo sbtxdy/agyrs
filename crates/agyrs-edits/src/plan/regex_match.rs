@@ -350,7 +350,7 @@ pub(crate) fn match_regex_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome 
             format!("$1..${group_count}")
         };
         return SingleHunkOutcome::Error(format!(
-            "{} hunk #{}: regex replacement references out-of-range backreference '\\{group}' (pattern has {group_count} capture group(s); use {range_hint} or escape as '\\\\{group}' for a literal backslash)",
+            "{} hunk #{}: regex replacement references out-of-range backreference '\\{group}' (pattern has {group_count} capture group(s)). Use {range_hint}. With a valid $ capture reference, all backslashes are literal.",
             ctx.display_path,
             ctx.idx + 1
         ));
@@ -404,12 +404,11 @@ pub(crate) fn match_regex_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome 
             .map(|sp| format_match_line_range(ctx.line_starts, sp.start, sp.end - sp.start, ""))
             .collect::<Vec<_>>()
             .join(", ");
-        let disambig_advice = if ctx.hunk.symbol.is_some() {
-            "Narrow the pattern, omit 'symbol', or set replace_all: true."
-        } else {
-            "Provide start_line/end_line, narrow the pattern, or set replace_all: true."
-        };
-        let details = format_hunk_ambiguity(ctx, &match_lines, disambig_advice);
+        let details = format_hunk_ambiguity(
+            ctx,
+            &match_lines,
+            "Provide start_line/end_line, narrow the pattern, or set replace_all: true.",
+        );
         return SingleHunkOutcome::Error(format!(
             "{} hunk #{}: regex matched {} times (lines: {lines}).{details}",
             ctx.display_path,

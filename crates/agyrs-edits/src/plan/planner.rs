@@ -417,8 +417,15 @@ pub(crate) fn read_and_plan_text_hunks(
     if (options.strict_rev
         || !item.ast_ops.is_empty()
         || item.hunks.iter().any(|h| h.config_path.is_some()))
-        && let Some((expected, actual)) = stale
+        && let Some((expected, actual)) = stale.as_ref()
     {
+        let policy = if options.strict_rev {
+            "under strict_rev: true"
+        } else if !item.ast_ops.is_empty() {
+            "for 'ast' (requires an exact revision)"
+        } else {
+            "for 'config_path' (requires an exact revision)"
+        };
         let (target_cow, near) =
             item.hunks
                 .first()
@@ -438,7 +445,7 @@ pub(crate) fn read_and_plan_text_hunks(
         let snippet =
             crate::plan::closest_region::revision_context(&normalized_original, &target_cow, near);
         return Err(vec![format!(
-            "{}: 'expected_rev' mismatch under strict_rev: true; expected {expected} [rev:{actual}]\n{snippet}",
+            "{}: 'expected_rev' mismatch {policy}. Expected {expected} [rev:{actual}]\n{snippet}",
             item.rel_path
         )]);
     }

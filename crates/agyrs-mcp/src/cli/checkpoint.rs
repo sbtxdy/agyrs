@@ -198,9 +198,9 @@ async fn forward_session(
         try_forward_cli_ipc(tool, &mut payload, &cwd, &cfg, false)
             .await
             .unwrap_or_else(|| {
-                CliOutcome::tool_err(
-                    "No resident checkpoint session for this workspace. Use agyrs mcp --ipc with the workspace root.",
-                )
+                CliOutcome::tool_err(format!(
+                    "No available resident session for '{tool}' in this workspace. Check the workspace root, --tools and --ipc on the MCP server."
+                ))
             }),
     )
 }

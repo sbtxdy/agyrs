@@ -319,12 +319,11 @@ fn match_literal_text(ctx: &HunkMatchContext<'_>, strict_rev: bool) -> SingleHun
             .map(|&o| format_match_line_range(ctx.line_starts, o, ctx.norm_target.len(), ""))
             .collect::<Vec<_>>()
             .join(", ");
-        let disambig_advice = if ctx.hunk.symbol.is_some() {
-            "Provide more surrounding context, omit 'symbol', or set replace_all: true."
-        } else {
-            "Provide start_line/end_line, more surrounding context, or set replace_all: true."
-        };
-        let details = format_hunk_ambiguity(ctx, &match_lines, disambig_advice);
+        let details = format_hunk_ambiguity(
+            ctx,
+            &match_lines,
+            "Provide start_line/end_line, more surrounding context, or set replace_all: true.",
+        );
         return SingleHunkOutcome::Error(format!(
             "{} hunk #{}: target matched {} times (lines: {lines}).{details}",
             ctx.display_path,
