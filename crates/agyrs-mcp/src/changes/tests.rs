@@ -1026,15 +1026,16 @@ async fn failure_context_captures_once_per_read_and_detects_external_drift() {
     };
     let baseline = record().await;
     let current = record().await;
-    let errors = [r"src\lib.rs:1:1: error: missing name".to_string()];
+    let errors = ["lib.rs:1:1: error: missing name".to_string()];
     let read = |id: &str| {
         let before = SNAPSHOT_CAPTURES.get();
-        let (files, report) = diagnostic_files_for_run(&root, &errors, session, id);
+        let (files, report) = diagnostic_files_for_run(&root, &src, &errors, session, id);
         assert_eq!(SNAPSHOT_CAPTURES.get() - before, 1);
         (files, report.expect("read verification"))
     };
 
-    let expected_source = diagnostic_files(&root, &errors);
+    let workspace_relative = [r"src\lib.rs:1:1: error: missing name".to_string()];
+    let expected_source = diagnostic_files(&root, &src, &workspace_relative);
     let (initial, report) = read(&current);
     assert_eq!(report.state, "compared");
     assert_eq!(report.baseline.as_ref(), Some(&baseline));

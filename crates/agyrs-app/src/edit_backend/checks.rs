@@ -16,7 +16,7 @@ struct CheckLink {
     audit_id: String,
     root: PathBuf,
     run: Option<(String, String)>,
-    rerun: String,
+    rerun: Option<String>,
     go_test_listing: bool,
 }
 
@@ -106,6 +106,19 @@ async fn begin_recording(
     Ok((session, run))
 }
 
+// A redacted or partial command can do something different from the original check.
+fn rerun_command(request: &CheckRequest<'_>) -> Option<String> {
+    if request.args.is_some()
+        || request.stdin.is_some()
+        || request.login
+        || request.command.chars().nth(384).is_some()
+    {
+        return None;
+    }
+    let preview = agyrs_shell::audit::redact_command(request.command, request.runtime);
+    (preview == request.command).then_some(preview)
+}
+
 impl CheckBackend for AgyrsVerifyCompactor {
     fn start<'a>(&'a self, request: CheckRequest<'a>) -> CheckFuture<'a, Option<PendingCheck>> {
         Box::pin(async move {
@@ -123,7 +136,7 @@ impl CheckBackend for AgyrsVerifyCompactor {
                 .as_ref()
                 .and_then(|r| r.as_ref().ok())
                 .map(|(session, run)| (session.clone(), run.id().to_owned()));
-            let rerun = agyrs_shell::audit::redact_command(request.command, request.runtime);
+            let rerun = rerun_command(&request);
             let go_test_listing =
                 agyrs_verify::runner::go_test_listing(request.command, request.args);
             let mut links = self.links.lock();
@@ -134,7 +147,7 @@ impl CheckBackend for AgyrsVerifyCompactor {
                 audit_id: request.audit_id.into(),
                 root,
                 run,
-                rerun: rerun.chars().take(384).collect(),
+                rerun,
                 go_test_listing,
             });
             let Ok((_, run)) = pending? else {
@@ -190,7 +203,9 @@ impl CheckBackend for AgyrsVerifyCompactor {
                 "distinct":observation.fingerprints.len(),"truncated":capture.truncated,
                 "errors":errors,"verification":"unavailable"});
             let (root, run) = if let Some(link) = link {
-                context["rerun"] = json!(link.rerun);
+                if let Some(command) = link.rerun {
+                    context["rerun"] = json!(command);
+                }
                 (link.root, link.run)
             } else {
                 (self.workspace(cwd), None)
@@ -198,8 +213,10 @@ impl CheckBackend for AgyrsVerifyCompactor {
             let cwd = cwd.to_owned();
             let (files, report, summary) = tokio::task::spawn_blocking(move || {
                 let (files, report) = match run {
-                    Some((session, id)) => diagnostic_files_for_run(&root, &errors, &session, &id),
-                    None => (diagnostic_files(&root, &errors), None),
+                    Some((session, id)) => {
+                        diagnostic_files_for_run(&root, &cwd, &errors, &session, &id)
+                    }
+                    None => (diagnostic_files(&root, &cwd, &errors), None),
                 };
                 let mut prepared = executed.prepared;
                 prepared.attach_source_context_with_budget(&cwd, 2400);
@@ -281,6 +298,25 @@ mod tests {
             login: false,
             record: Some(record),
         }
+    }
+
+    #[test]
+    fn rerun_requires_a_complete_unredacted_command() {
+        let args = ["check.js".to_owned()];
+        let long = "x".repeat(385);
+        let mut request = check_request(Path::new("."), "preview", false);
+        assert_eq!(rerun_command(&request).as_deref(), Some("cargo check"));
+        request.command = &long;
+        assert!(rerun_command(&request).is_none());
+        request.command = "node";
+        request.args = Some(&args);
+        assert!(rerun_command(&request).is_none());
+        request.args = None;
+        request.stdin = Some("input");
+        assert!(rerun_command(&request).is_none());
+        request.stdin = None;
+        request.runtime = "python";
+        assert!(rerun_command(&request).is_none());
     }
 
     fn failed_capture() -> CheckCapture {
@@ -446,9 +482,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failure_context_only_attributes_unique_diagnostic_paths() {
+        let root = env::temp_dir().join(format!("agyrs-log-diagnostic-{}", std::process::id()));
+        let ws = LogWorkspace::new(root);
+        let checks = AgyrsVerifyCompactor::default();
+        let (_, roots) = watch::channel(vec![ws.root.clone()]);
+        checks.bind_roots(roots, None, Arc::default());
+        let read = |path: &Path| {
+            let mut capture = failed_capture();
+            capture.output.stderr =
+                format!("error[E0425]: missing name\n --> {}:1:1\n", path.display());
+            checks.failure_context(&ws.cwd, None, capture, 9800)
+        };
+        let relative = Path::new("lib.rs");
+        let unique = read(relative).await;
+        assert_eq!(unique["current_source"]["files"][0]["path"], "src/lib.rs");
+
+        fs::write(ws.root.join(relative), "unrelated();").expect("same basename at root");
+        let ambiguous = read(relative).await;
+        assert_eq!(ambiguous["current_source"]["files"], json!([]));
+        let absolute = read(&ws.cwd.join(relative)).await;
+        assert_eq!(
+            absolute["current_source"]["files"],
+            unique["current_source"]["files"]
+        );
+        let outside = read(&ws.root.parent().unwrap().join(relative)).await;
+        assert_eq!(outside["current_source"]["files"], json!([]));
+    }
+
+    #[tokio::test]
     async fn failure_context_without_record_uses_linked_or_current_root_and_honors_budget() {
         let root = env::temp_dir().join(format!("agyrs-log-unrecorded-{}", std::process::id()));
         let ws = LogWorkspace::new(root);
+        fs::write(ws.root.join("lib.rs"), "unrelated();").expect("same basename at root");
         let checks = AgyrsVerifyCompactor::default();
         let (sender, roots) = watch::channel(vec![ws.root.clone()]);
         checks.bind_roots(roots, None, Arc::default());
@@ -462,10 +528,23 @@ mod tests {
             .await;
         assert_eq!(linked["verification"], "unavailable");
         assert_eq!(linked["rerun"], "cargo check");
+        assert_eq!(
+            linked["current_source"]["files"].as_array().unwrap().len(),
+            1
+        );
         assert_eq!(linked["current_source"]["files"][0]["path"], "src/lib.rs");
-        let unlinked = checks
+        // The relative path in the original error is now outside the inventory
+        // of the selected root. A basename alone cannot identify the source.
+        let missing = checks
             .failure_context(&ws.cwd, None, failed_capture(), 9800)
             .await;
+        assert_eq!(missing["current_source"]["files"], json!([]));
+        let mut absolute = failed_capture();
+        absolute.output.stderr = format!(
+            "error[E0425]: missing name\n --> {}:1:1\n",
+            ws.cwd.join("lib.rs").display()
+        );
+        let unlinked = checks.failure_context(&ws.cwd, None, absolute, 9800).await;
         assert_eq!(unlinked["verification"], "unavailable");
         assert!(unlinked.get("rerun").is_none());
         assert_eq!(unlinked["current_source"]["files"][0]["path"], "lib.rs");

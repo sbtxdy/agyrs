@@ -449,41 +449,56 @@ fn complete_files(evidence: WorktreeEvidence) -> Option<BTreeMap<String, String>
 
 /// Bounded, current workspace evidence for retained diagnostic logs. Paths are matched
 /// against the inventory rather than opened based on untrusted compiler output.
-pub fn diagnostic_files(root: &Path, diagnostics: &[String]) -> Value {
-    diagnostic_snapshot(root, diagnostics).1
+pub fn diagnostic_files(root: &Path, cwd: &Path, diagnostics: &[String]) -> Value {
+    diagnostic_snapshot(root, cwd, diagnostics).1
 }
 
 /// Read a linked verification and diagnostic files from one bounded worktree scan.
 /// Unreadable history leaves the diagnostic files available to the log reader.
 pub fn diagnostic_files_for_run(
     root: &Path,
+    cwd: &Path,
     diagnostics: &[String],
     session_id: &str,
     current_id: &str,
 ) -> (Value, Option<Report>) {
     let (report, files) = report_run_with_snapshot(root, session_id, current_id, |canonical| {
-        diagnostic_snapshot(canonical, diagnostics)
+        diagnostic_snapshot(canonical, cwd, diagnostics)
     });
     (files, report.ok())
 }
 
 fn diagnostic_snapshot(
     root: &Path,
+    cwd: &Path,
     diagnostics: &[String],
 ) -> (Option<BTreeMap<String, String>>, Value) {
     let evidence = worktree_snapshot(root);
-    let mut files = Vec::new();
-    let normalized = diagnostics.join("\n").replace('\\', "/");
-    for (path, digest) in &evidence.files {
-        if files.len() == 8 {
-            break;
-        }
-        if normalized.contains(&format!("{path}:")) || normalized.contains(&format!("{path}(")) {
-            files.push(
-                serde_json::json!({"path":path,"sha256":digest,"change":evidence.dirty.get(path)}),
-            );
-        }
-    }
+    let paths = diagnostics
+        .iter()
+        .flat_map(|diagnostic| diagnostic.lines())
+        .filter_map(|line| {
+            // Compilers can emit command-relative or workspace-relative paths.
+            // Only attribute a line when all inventory matches agree.
+            let mut matches = agyrs_verify::diagnostic_locations(line)
+                .into_iter()
+                .flat_map(|(raw, _)| {
+                    [cwd, root].into_iter().filter_map(move |base| {
+                        agyrs_core::paths::rel_posix_under(root, &base.join(&raw))
+                    })
+                })
+                .filter_map(|path| evidence.files.get_key_value(&path));
+            let first = matches.next()?;
+            matches.all(|other| first.0 == other.0).then_some(first)
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let files: Vec<_> = paths
+        .into_iter()
+        .take(8)
+        .map(|(path, digest)| {
+            serde_json::json!({"path":path,"sha256":digest,"change":evidence.dirty.get(path)})
+        })
+        .collect();
     let context = serde_json::json!({"head":evidence.head,"partial":evidence.partial,"files":files,
         "dirty_count":evidence.dirty.len(),"dirty":evidence.dirty.iter().take(6).collect::<Vec<_>>()});
     (complete_files(evidence), context)

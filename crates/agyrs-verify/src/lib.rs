@@ -19,3 +19,4 @@ pub use runner::{
     ExecutedVerify, StandaloneVerifyConfig, VERIFY_MAX_CAPTURE_BYTES, execute_and_prepare_verify,
     prepare_executed_verify, prepare_executed_verify_in_dir, run_standalone_verify,
 };
+pub use source_context::extract_line_candidates as diagnostic_locations;

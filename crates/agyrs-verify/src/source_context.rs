@@ -258,7 +258,9 @@ pub(crate) fn is_dependency_frame_line(line: &str, cwd: Option<&Path>) -> bool {
     })
 }
 
-fn extract_line_candidates(line: &str) -> Vec<(String, usize)> {
+/// Parse candidate source paths and one-based line numbers without opening files.
+/// The paths come from untrusted diagnostic output and still need workspace checks.
+pub fn extract_line_candidates(line: &str) -> Vec<(String, usize)> {
     let bytes = line.as_bytes();
     let has_colon = bytes.contains(&b':');
     let has_paren = bytes.contains(&b'(');
