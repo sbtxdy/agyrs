@@ -116,7 +116,7 @@ impl Selector {
         })
     }
 
-    fn resolve(&self, graph: &Graph) -> Result<usize, String> {
+    fn resolve(&self, graph: &Graph, location: &str) -> Result<usize, String> {
         let (owner, name) = self
             .name
             .rsplit_once("::")
@@ -154,7 +154,7 @@ impl Selector {
                     .collect::<Vec<_>>()
                     .join(", ");
                 Err(format!(
-                    "[static] Ambiguous function '{}': {choices}. Specify path and line, or Type::method.",
+                    "[static] Ambiguous function '{}': {choices}. Specify {location}, or Type::method.",
                     self.name
                 ))
             }
@@ -265,13 +265,17 @@ impl Request {
                 &cancelled,
             )
             .map_err(ToolOutput::err)?;
-            let resolve = |selector: &Selector| {
+            let resolve = |selector: &Selector, location: &str| {
                 selector
-                    .resolve(scan.graph())
+                    .resolve(scan.graph(), location)
                     .map_err(|error| report_grammar_gaps(ToolOutput::err(error), scan.graph()))
             };
-            let start = resolve(&self.start)?;
-            let target = self.target.as_ref().map(resolve).transpose()?;
+            let start = resolve(&self.start, "path and line")?;
+            let target = self
+                .target
+                .as_ref()
+                .map(|target| resolve(target, "to_path and to_line (--to-path and --to-line)"))
+                .transpose()?;
             let forward_query = forward.then_some(Forward {
                 start,
                 depth: self.depth,

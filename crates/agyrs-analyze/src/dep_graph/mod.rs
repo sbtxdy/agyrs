@@ -12,6 +12,7 @@ pub(crate) use cache_state::{
     ManifestFingerprints, are_manifest_fingerprints_stale, is_dep_graph_manifest_rel,
     snapshot_manifest_fingerprints,
 };
+pub(super) use query::parse_args;
 pub use query::{parse_dep_graph_from_json, run_dep_graph};
 
 use crate::workspace_io::{

@@ -302,6 +302,22 @@ async fn run_analyze_dispatches_all_static_actions() {
     let cfg = ToolRuntimeConfig::default();
     let ast = analyzer();
 
+    for invalid in [
+        json!({"action":"dep_graph"}),
+        json!({"action":"symbol_refs"}),
+        json!({"action":"symbol_refs","symbol":"compute","paths":[""]}),
+        json!({"action":"diff_impact","base":42}),
+        json!({"action":"affected_tests","paths":[""]}),
+    ] {
+        let error = run_analyze(invalid.clone(), ws.path(), cfg, Arc::clone(&ast)).await;
+        assert!(error.is_error, "{}", error.text);
+        let example = error.text.split_once("\nExample: ").unwrap().1;
+        let retry: serde_json::Value = serde_json::from_str(example).unwrap();
+        assert_eq!(retry["action"], invalid["action"]);
+        let replay = run_analyze(retry, ws.path(), cfg, Arc::clone(&ast)).await;
+        assert!(!replay.is_error, "{example} => {}", replay.text);
+    }
+
     let diff_out = run_analyze(
         json!({ "action": "diff_impact" }),
         ws.path(),
@@ -354,6 +370,47 @@ async fn run_analyze_dispatches_all_static_actions() {
     assert!(pack_out.text.contains("pub fn entry"), "{}", pack_out.text);
     let overview = run_analyze(json!({"action":"task_context"}), ws.path(), cfg, analyzer()).await;
     assert!(overview.text.contains("src/lib.rs"), "{}", overview.text);
+}
+
+#[tokio::test]
+async fn task_context_marks_omitted_definitions_before_comparing_revisions() {
+    let ws = TempDirGuard::new("analyze-ambiguous-definitions");
+    for i in 0..8 {
+        ws.write(&format!("src/d{i}.rs"), "pub fn ping() {}\n");
+    }
+    let mut args = json!({"action":"task_context","symbol":"ping"});
+    let first = run_analyze(
+        args.clone(),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    let (revision, _) = first
+        .text
+        .split_once("[view_rev:")
+        .unwrap()
+        .1
+        .split_once(']')
+        .unwrap();
+    args["since_rev"] = json!(revision);
+    ws.write("src/d8.rs", "pub fn ping() {}\n");
+    let more = run_analyze(args, ws.path(), ToolRuntimeConfig::default(), analyzer()).await;
+    assert!(
+        !more.is_error && more.text.contains("+1 more definition"),
+        "{}",
+        more.text
+    );
+    assert!(
+        !more.text.contains("Unchanged") && !more.text.contains("view_rev:"),
+        "{}",
+        more.text
+    );
+    let meta = more.structured_content.unwrap();
+    assert_eq!(meta["complete"], false);
+    assert_eq!(meta["scan_complete"], true);
+    assert_eq!(meta["results_omitted"], true);
+    assert_eq!(meta["reasons"], json!(["definition_limit"]));
 }
 
 #[tokio::test]

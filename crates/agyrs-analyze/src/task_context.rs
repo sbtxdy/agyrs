@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_DISPLAY_DEFS: usize = 8;
 
 struct Context<'a> {
     root: &'a Path,
@@ -544,9 +545,9 @@ pub(super) async fn run(
             );
             context.missing_grammars = missing;
             context.incomplete |= truncated;
-            let code = defs
+            let mut code: Vec<_> = defs
                 .iter()
-                .take(8)
+                .take(MAX_DISPLAY_DEFS)
                 .map(|def| {
                     format!(
                         "{}:{}  {}",
@@ -554,6 +555,16 @@ pub(super) async fn run(
                     )
                 })
                 .collect();
+            if defs.len() > code.len() {
+                context.impact_coverage.omit("definition_limit");
+                let omitted = defs.len() - code.len();
+                let noun = if omitted == 1 {
+                    "definition"
+                } else {
+                    "definitions"
+                };
+                code.push(format!("+{omitted} more {noun}"));
+            }
             match defs.as_slice() {
                 [def] if !truncated => {
                     let owner = context.owner(&root.join(&def.rel_path), def.start_line);

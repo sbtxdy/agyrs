@@ -444,6 +444,26 @@ impl Client {
         out.text
     );
 
+    dir.write("tests/helper.rs", "pub fn helper() {}\n");
+    dir.write("src/use_helper.rs", "pub fn run() { helper(); }\n");
+    let pinned = block_on(run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: "helper".into(),
+            def_file: Some("tests/helper.rs".into()),
+            exclude_tests: true,
+            ..Default::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    ));
+    assert!(
+        !pinned.is_error && pinned.text.contains("src/use_helper.rs:1"),
+        "{}",
+        pinned.text
+    );
+    assert!(!pinned.text.contains("tests/helper.rs"), "{}", pinned.text);
+
     let scoped = block_on(run_symbol_refs_request(
         SymbolRefsRequest {
             symbol: "Client::new".to_string(),
@@ -461,6 +481,31 @@ impl Client {
         "scoped path must exclude src/client.rs caller:\n{}",
         scoped.text
     );
+}
+
+#[test]
+fn symbol_refs_path_examples_match_the_calling_tool() {
+    let invalid = json!([""]);
+    for (parsed, action) in [
+        (SymbolRefsRequest::parse_paths(Some(&invalid)), None),
+        (
+            SymbolRefsRequest::parse_semantic_paths(Some(&invalid), false),
+            None,
+        ),
+        (
+            SymbolRefsRequest::parse_semantic_paths(Some(&invalid), true),
+            Some("semantic_refs"),
+        ),
+    ] {
+        let error = parsed.unwrap_err();
+        let example = error.text.split_once("\nExample: ").unwrap().1;
+        let payload: serde_json::Value = serde_json::from_str(example).unwrap();
+        assert_eq!(
+            payload.get("action").and_then(serde_json::Value::as_str),
+            action
+        );
+        assert!(payload["symbol"].is_string());
+    }
 }
 
 #[test]

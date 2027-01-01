@@ -79,14 +79,35 @@ impl Default for SymbolRefsRequest {
 impl SymbolRefsRequest {
     /// Use the same path forms and limits for LSP scopes and static searches.
     pub fn parse_paths(raw: Option<&Value>) -> Result<Vec<String>, ToolOutput> {
+        Self::parse_paths_for(raw, "symbol_refs", EXAMPLE_SYMBOL_REFS)
+    }
+
+    /// Report the calling semantic entry point, including its required action when routed.
+    pub fn parse_semantic_paths(
+        raw: Option<&Value>,
+        analyze: bool,
+    ) -> Result<Vec<String>, ToolOutput> {
+        let example = if analyze {
+            r#"{"action":"semantic_refs","symbol":"resolve_tool_cwd","paths":["src"]}"#
+        } else {
+            r#"{"symbol":"resolve_tool_cwd","paths":["src"]}"#
+        };
+        Self::parse_paths_for(raw, "semantic_refs", example)
+    }
+
+    fn parse_paths_for(
+        raw: Option<&Value>,
+        tool_name: &str,
+        example: &str,
+    ) -> Result<Vec<String>, ToolOutput> {
         let Some(raw) = raw.filter(|value| !value.is_null()) else {
             return Ok(Vec::new());
         };
         parse_path_list(
             raw,
             &PathListOptions {
-                tool_name: "symbol_refs",
-                example_json: EXAMPLE_SYMBOL_REFS,
+                tool_name,
+                example_json: example,
                 fallback_advice: "supply file or directory paths.",
                 max_items: MAX_REFS_PATHS,
                 item_label: "path string",
@@ -114,10 +135,14 @@ impl SymbolRefsRequest {
 }
 
 pub fn parse_symbol_refs_from_json(args: &Value) -> Result<SymbolRefsRequest, ToolOutput> {
+    parse_args(args, EXAMPLE_SYMBOL_REFS)
+}
+
+pub(super) fn parse_args(args: &Value, example: &str) -> Result<SymbolRefsRequest, ToolOutput> {
     let Value::Object(obj) = args else {
         return Err(ToolOutput::err(with_validation_example(
             "Error: 'symbol_refs' arguments must be a JSON object.",
-            EXAMPLE_SYMBOL_REFS,
+            example,
         )));
     };
 
@@ -138,7 +163,7 @@ pub fn parse_symbol_refs_from_json(args: &Value) -> Result<SymbolRefsRequest, To
         _ => {
             return Err(ToolOutput::err(with_validation_example(
                 "Error: 'symbol' must be a non-empty string.",
-                EXAMPLE_SYMBOL_REFS,
+                example,
             )));
         }
     };
@@ -151,7 +176,7 @@ pub fn parse_symbol_refs_from_json(args: &Value) -> Result<SymbolRefsRequest, To
             ));
         }
     };
-    let paths = SymbolRefsRequest::parse_paths(obj.get("paths"))?;
+    let paths = SymbolRefsRequest::parse_paths_for(obj.get("paths"), "symbol_refs", example)?;
     let exclude_tests = parse_strict_optional_bool(obj.get("exclude_tests"), "exclude_tests")
         .map_err(ToolOutput::err)?
         .unwrap_or(false);
@@ -860,7 +885,12 @@ async fn run_refs(
         hits.truncate(max_results);
 
         let displayed_defs = match declarations {
-            DeclarationDisplay::All => Some(defs.as_slice()),
+            DeclarationDisplay::All => {
+                // A pinned test definition can guide ranking even when its path is hidden.
+                let hidden =
+                    exclude_tests && def_refs.is_some_and(|(_, rel)| is_test_path(Path::new(rel)));
+                (!hidden).then_some(defs.as_slice())
+            }
             DeclarationDisplay::InScope => {
                 defs.retain(|def| file_filter(&def.rel_path));
                 (!defs.is_empty() || scope_note.is_none()).then_some(defs.as_slice())

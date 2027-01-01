@@ -62,6 +62,13 @@ pub struct AffectedTestsRequest {
 pub fn parse_affected_tests_from_json(
     args: &serde_json::Value,
 ) -> Result<AffectedTestsRequest, agyrs_core::ToolOutput> {
+    parse_affected_tests_args(args, r#"{"paths":["src/lib.rs"]}"#)
+}
+
+fn parse_affected_tests_args(
+    args: &serde_json::Value,
+    example: &str,
+) -> Result<AffectedTestsRequest, agyrs_core::ToolOutput> {
     let empty = serde_json::Map::new();
     let obj = match args {
         serde_json::Value::Object(map) => map,
@@ -104,7 +111,7 @@ pub fn parse_affected_tests_from_json(
         Some(raw) => {
             let opts = agyrs_core::args::PathListOptions {
                 tool_name: "affected_tests",
-                example_json: r#"{"paths":["src/lib.rs"]}"#,
+                example_json: example,
                 fallback_advice: "supply file paths or a valid git diff scope.",
                 max_items: diff_impact::MAX_DIFF_IMPACT_PATHS,
                 item_label: "path string",

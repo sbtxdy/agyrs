@@ -1428,6 +1428,11 @@ async fn unborn_head_guides_to_staged_and_affected_tests_staged_finds_new_tests(
         "expected error for --base HEAD on unborn"
     );
     assert!(err_head.text.contains("--staged"), "{}", err_head.text);
+    assert!(
+        err_head.text.contains("Omit --base HEAD"),
+        "{}",
+        err_head.text
+    );
 
     // 2. Default unstaged diff-impact with staged files on unborn HEAD appends the `--staged` hint.
     let hint_diff = run_diff_impact_request(

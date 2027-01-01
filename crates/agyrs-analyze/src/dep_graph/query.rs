@@ -15,10 +15,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOutput> {
+    parse_args(args, EXAMPLE_DEP_GRAPH)
+}
+
+pub(crate) fn parse_args(args: &Value, example: &str) -> Result<DepGraphRequest, ToolOutput> {
     let missing_paths = || {
         ToolOutput::err(with_validation_example(
             &format!("Error: provide 1-{MAX_DEP_GRAPH_PATHS} file or directory paths in 'paths'."),
-            EXAMPLE_DEP_GRAPH,
+            example,
         ))
     };
     let obj = args.as_object().ok_or_else(missing_paths)?;
@@ -39,7 +43,7 @@ pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOu
 
     let path_opts = PathListOptions {
         tool_name: "dep_graph",
-        example_json: EXAMPLE_DEP_GRAPH,
+        example_json: example,
         fallback_advice: FALLBACK_ADVICE,
         max_items: MAX_DEP_GRAPH_PATHS,
         item_label: "path string",
@@ -49,7 +53,7 @@ pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOu
         Ok(_) => {
             return Err(ToolOutput::err(with_validation_example(
                 "Error: provide at least one file or directory path in 'paths'.",
-                EXAMPLE_DEP_GRAPH,
+                example,
             )));
         }
         Err(err) => return Err(ToolOutput::err(err)),
@@ -64,13 +68,13 @@ pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOu
                     "Error: invalid direction '{}'. Expected 'both', 'deps', or 'rdeps'.",
                     s.trim().to_ascii_lowercase()
                 ),
-                EXAMPLE_DEP_GRAPH,
+                example,
             ))
         })?,
         Some(_) => {
             return Err(ToolOutput::err(with_validation_example(
                 "Error: 'direction' must be 'both', 'deps', or 'rdeps'.",
-                EXAMPLE_DEP_GRAPH,
+                example,
             )));
         }
     };

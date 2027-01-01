@@ -578,6 +578,8 @@ pub(crate) struct ChangedRepoFiles {
     pub incomplete_reason: Option<String>,
 }
 
+pub(super) const UNBORN_HEAD_HINT: &str = "Error: repository has no HEAD commit yet. Omit --base HEAD and use --staged (JSON: omit 'base' and set 'staged' to true).";
+
 /// Lists deduplicated, sorted repo-relative POSIX paths for files added/copied/modified/renamed
 /// (plus untracked files when comparing against worktree) that currently exist on disk.
 pub(crate) async fn list_changed_repo_files(
@@ -591,10 +593,7 @@ pub(crate) async fn list_changed_repo_files(
         && ref_name == "HEAD"
         && !git_has_head(repo_root, deadline).await
     {
-        return Err(
-            "Error: repository has no HEAD commit yet; use --staged to inspect staged changes before the first commit."
-                .to_string(),
-        );
+        return Err(UNBORN_HEAD_HINT.to_string());
     }
 
     let mut diff_args: Vec<String> = [

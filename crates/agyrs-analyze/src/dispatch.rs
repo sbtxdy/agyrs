@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 macro_rules! static_actions {
-    ($($variant:ident: $name:literal => $handler:path),+ $(,)?) => {
+    ($($variant:ident: $name:literal => $handler:path $([$parse:path, $example:literal])?),+ $(,)?) => {
         pub const STATIC_ANALYZE_ACTIONS: &[&str] = &[$($name),+];
 
         #[derive(Clone, Copy)]
@@ -27,7 +27,15 @@ macro_rules! static_actions {
 
             async fn run(self, args: Value, cwd: &Path, cfg: ToolRuntimeConfig, analyzer: Arc<dyn AstAnalyzer>) -> ToolOutput {
                 match self {
-                    $(Self::$variant => $handler(args, cwd, cfg, analyzer).await,)+
+                    $(Self::$variant => {
+                        // Typed CLI parsers share validation but need the full analyze
+                        // envelope in any JSON example shown through this router.
+                        $(let args = match $parse(&args, $example) {
+                            Ok(request) => request,
+                            Err(error) => return error,
+                        };)?
+                        $handler(args, cwd, cfg, analyzer).await
+                    },)+
                 }
             }
         }
@@ -35,11 +43,15 @@ macro_rules! static_actions {
 }
 
 static_actions! {
-    DiffImpact: "diff_impact" => crate::run_diff_impact,
+    DiffImpact: "diff_impact" => crate::run_diff_impact_request
+        [crate::diff_impact::parse_args, r#"{"action":"diff_impact","with_callers":true}"#],
     PatchImpact: "patch_impact" => crate::diff_impact::patch::run,
-    DepGraph: "dep_graph" => crate::run_dep_graph,
-    AffectedTests: "affected_tests" => crate::run_affected_tests_json,
-    SymbolRefs: "symbol_refs" => crate::run_symbol_refs,
+    DepGraph: "dep_graph" => crate::run_dep_graph_request
+        [crate::dep_graph::parse_args, r#"{"action":"dep_graph","paths":["src/lib.rs"],"direction":"both"}"#],
+    AffectedTests: "affected_tests" => crate::run_affected_tests_request_with_budget
+        [crate::parse_affected_tests_args, r#"{"action":"affected_tests","paths":["src/lib.rs"]}"#],
+    SymbolRefs: "symbol_refs" => crate::run_symbol_refs_request
+        [crate::refs::parse_args, r#"{"action":"symbol_refs","symbol":"resolve_tool_cwd","exclude_tests":true}"#],
     PackContext: "pack_context" => crate::pack::run_analyze_pack,
     TaskContext: "task_context" => crate::task_context::run,
 }

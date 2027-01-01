@@ -113,6 +113,10 @@ fn validate_base_and_staged(
 }
 
 pub fn parse_diff_impact_from_json(args: &Value) -> Result<DiffImpactRequest, ToolOutput> {
+    parse_args(args, EXAMPLE_DIFF_IMPACT)
+}
+
+pub(super) fn parse_args(args: &Value, example: &str) -> Result<DiffImpactRequest, ToolOutput> {
     let empty = serde_json::Map::new();
     let obj = match args {
         Value::Object(map) => map,
@@ -120,7 +124,7 @@ pub fn parse_diff_impact_from_json(args: &Value) -> Result<DiffImpactRequest, To
         _ => {
             return Err(ToolOutput::err(with_validation_example(
                 "Error: 'diff_impact' arguments must be a JSON object.",
-                EXAMPLE_DIFF_IMPACT,
+                example,
             )));
         }
     };
@@ -159,7 +163,7 @@ pub fn parse_diff_impact_from_json(args: &Value) -> Result<DiffImpactRequest, To
         Some(_) => {
             return Err(ToolOutput::err(with_validation_example(
                 "Error: 'base' must be a git ref or range string.",
-                EXAMPLE_DIFF_IMPACT,
+                example,
             )));
         }
     };
@@ -169,7 +173,7 @@ pub fn parse_diff_impact_from_json(args: &Value) -> Result<DiffImpactRequest, To
         Some(raw) => {
             let opts = PathListOptions {
                 tool_name: "diff_impact",
-                example_json: EXAMPLE_DIFF_IMPACT,
+                example_json: example,
                 fallback_advice: FALLBACK_ADVICE,
                 max_items: MAX_DIFF_IMPACT_PATHS,
                 item_label: "path string",
@@ -336,9 +340,7 @@ pub(crate) async fn run_diff_analysis(
         && ref_name == "HEAD"
         && !git_has_head(&repo_root, deadline).await
     {
-        return ToolOutput::err(
-            "Error: repository has no HEAD commit yet; use --staged to inspect staged changes before the first commit.",
-        );
+        return ToolOutput::err(git::UNBORN_HEAD_HINT);
     }
 
     let (old_source, new_source, scope_label, check_untracked) = if staged {

@@ -405,6 +405,13 @@ async fn trace_ambiguity_boundaries_and_unresolved_dispatch() {
     .unwrap();
     let ambiguous = fixture.query(json!({"symbol":"mid"})).await;
     assert!(ambiguous.is_error && ambiguous.text.contains("Ambiguous"));
+    assert!(ambiguous.text.contains("Specify path and line"));
+    let destination = fixture.query(json!({"symbol":"entry", "to":"mid"})).await;
+    assert!(
+        destination.is_error && destination.text.contains("Specify to_path and to_line"),
+        "{}",
+        destination.text
+    );
     let out = fixture.query(json!({"symbol":"entry"})).await;
     assert!(out.text.contains("ambiguous calls skipped") && !out.text.contains("-> mid"));
     let scoped = fixture
