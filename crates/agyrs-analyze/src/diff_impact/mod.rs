@@ -678,7 +678,7 @@ pub(crate) async fn run_diff_analysis(
             for path in sides {
                 if let Some(name) = agyrs_core::lang::missing_grammar(ast_analyzer.as_ref(), path) {
                     missing_grammars.insert(name);
-                    reason = Some("grammar unavailable in this build".to_owned());
+                    reason = Some("grammar unavailable in the active analyzer".to_owned());
                 }
             }
             pairs.push(skipped_pair(diff, ast_supported, reason));

@@ -2,10 +2,9 @@
 //!
 //! Strictly conservative: any query using options outside the default workspace snapshot
 //! (`include_ignored`, hidden/unignored-dir globs, non-UTF-8 explicit encodings, symlinked
-//! scopes, or repos exceeding the 512 MiB default content ceiling (overridable via
-//! `AGYRS_MAX_ENGINE_BYTES`, `content_partial`) / 100_000-file engine cap (`catalog_truncated`))
-//! returns `None` and transparently falls back to the parallel disk scanner with zero
-//! behavioral change.
+//! scopes, partial content or a truncated catalog) falls back to the disk scanner.
+//! By default the 512 MiB engine budget reserves 128 MiB for ASTs and leaves
+//! 384 MiB for repositories and indexes. The catalog holds up to 100,000 files.
 
 use super::accumulator::ScanStats;
 use super::discover::{TargetFile, TextFileMatch, classify_text_file, map_walked_display_path};

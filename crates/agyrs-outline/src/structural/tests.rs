@@ -17,7 +17,7 @@ fn find(pattern: &dyn StructuralPattern, path: &str, source: &str) -> Structural
 }
 
 #[test]
-fn grammar_profile_distinguishes_unsupported_languages_from_missing_parsers() {
+fn structural_search_rejects_markdown_and_accepts_csharp_aliases() {
     let Err(message) = TreeSitterAstAnalyzer.compile_ast("md", "f($X)") else {
         panic!("unexpected AST support for md");
     };
@@ -29,10 +29,7 @@ fn grammar_profile_distinguishes_unsupported_languages_from_missing_parsers() {
     assert!(message.contains(", cs,"), "{message}");
     for language in ["c#", "cs", "csharp"] {
         let result = TreeSitterAstAnalyzer.compile_ast(language, "f($X)");
-        assert!(result.is_ok());
-        if let Err(message) = result {
-            assert_eq!(message, agyrs_core::lang::grammar_unavailable("c-sharp"));
-        }
+        result.unwrap_or_else(|err| panic!("{language}: {err}"));
     }
 }
 

@@ -320,7 +320,7 @@ async fn patch_impact_reserves_versions_through_the_mcp_wire_clamp() {
 }
 
 #[tokio::test]
-async fn patch_impact_reports_skipped_grammars_in_unchanged_files() {
+async fn patch_impact_includes_unchanged_csharp_php_and_ruby_files() {
     let ws = TempDirGuard::new("patch-grammar");
     ws.write("api.ts", "export function greet() {}\n");
     ws.write(
@@ -337,29 +337,12 @@ async fn patch_impact_reports_skipped_grammars_in_unchanged_files() {
 +export function greet(name: string) {}
 *** End Patch";
     let out = preview(&ws, patch, 4000).await;
-    let full = true;
     assert!(!out.is_error, "{}", out.text);
-    for language in ["c-sharp", "php", "ruby"] {
-        assert_eq!(
-            out.text.matches(&format!("grammar '{language}'")).count(),
-            usize::from(!full),
-            "{}",
-            out.text
-        );
-    }
-    let metadata = out.structured_content.unwrap();
-    assert_eq!(metadata["scan_complete"], full, "{}", out.text);
-    assert_eq!(
-        metadata["reasons"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("missing_grammar")),
-        !full
-    );
+    super::grammar_profile::assert_complete_grammars(&out);
 }
 
 #[tokio::test]
-async fn patch_impact_keeps_missing_grammar_notice_under_tight_budget() {
+async fn patch_impact_keeps_csharp_revision_under_tight_budget() {
     let ws = TempDirGuard::new("patch-grammar-tight");
     let source = "class Api { void Greet() {} }\n";
     ws.write("Api.cs", source);
@@ -370,7 +353,6 @@ async fn patch_impact_keeps_missing_grammar_notice_under_tight_budget() {
 -class Api { void Greet() {} }
 +class Api { void Greet(string name) {} }
 *** End Patch";
-    let full = true;
     for (with_tests, max_chars) in [(false, 260), (true, 300)] {
         let out = run_analyze(
             json!({
@@ -392,25 +374,8 @@ async fn patch_impact_keeps_missing_grammar_notice_under_tight_budget() {
             out.text
         );
         let metadata = out.structured_content.unwrap();
-        if full {
-            assert_eq!(metadata["scan_complete"], true, "{}", out.text);
-            assert!(!out.text.contains("grammar 'c-sharp'"), "{}", out.text);
-        } else {
-            assert!(
-                out.text.contains("[partial]") && out.text.contains("grammar 'c-sharp'"),
-                "{}",
-                out.text
-            );
-            assert_eq!(metadata["scan_complete"], false, "{}", out.text);
-            assert!(
-                metadata["reasons"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("missing_grammar")),
-                "{}",
-                out.text
-            );
-        }
+        assert_eq!(metadata["scan_complete"], true, "{}", out.text);
+        assert!(!out.text.contains("grammar 'c-sharp'"), "{}", out.text);
     }
 }
 

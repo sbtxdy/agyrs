@@ -36,30 +36,28 @@ async fn query(ws: &TempDirGuard, args: Value, warm: bool) -> ToolOutput {
     out
 }
 
-fn check_grammars(out: &ToolOutput, expected: bool) {
+pub(super) fn assert_complete_grammars(out: &ToolOutput) {
     for name in ["c-sharp", "php", "ruby"] {
-        assert_eq!(
-            out.text.matches(&format!("grammar '{name}'")).count(),
-            usize::from(expected),
+        assert!(
+            !out.text.contains(&format!("grammar '{name}'")),
             "{}",
             out.text
         );
     }
     let meta = out.structured_content.as_ref().unwrap();
-    assert_eq!(meta["scan_complete"], !expected, "{meta}: {}", out.text);
-    assert_eq!(
-        meta["reasons"]
+    assert_eq!(meta["scan_complete"], true, "{meta}: {}", out.text);
+    assert!(
+        !meta["reasons"]
             .as_array()
             .unwrap()
             .contains(&json!("missing_grammar")),
-        expected,
         "{meta}: {}",
         out.text
     );
 }
 
 #[tokio::test]
-async fn caller_scans_report_missing_grammars_even_with_an_explicit_definition() {
+async fn caller_scans_cover_all_grammars_with_and_without_an_explicit_definition() {
     let ws = fixture();
     for warm in [false, true] {
         for action in ["symbol_refs", "task_context"] {
@@ -70,7 +68,7 @@ async fn caller_scans_report_missing_grammars_even_with_an_explicit_definition()
                 }
                 let out = query(&ws, args, warm).await;
                 assert!(out.text.contains("app.ts"), "{}", out.text);
-                check_grammars(&out, false);
+                assert_complete_grammars(&out);
             }
         }
         let scoped = query(
@@ -78,7 +76,7 @@ async fn caller_scans_report_missing_grammars_even_with_an_explicit_definition()
             json!({"action":"symbol_refs", "symbol":"computeTotal", "def_file":"api.ts", "paths":["app.ts"]}),
             warm,
         ).await;
-        check_grammars(&scoped, false);
+        assert_complete_grammars(&scoped);
     }
 }
 
@@ -93,7 +91,7 @@ async fn diff_impact_checks_unchanged_callers_in_the_selected_snapshot() {
     for warm in [false, true] {
         let out = query(&ws, args.clone(), warm).await;
         assert!(out.text.contains("app.ts"), "{}", out.text);
-        check_grammars(&out, false);
+        assert_complete_grammars(&out);
     }
     let without_callers = query(
         &ws,
@@ -101,13 +99,13 @@ async fn diff_impact_checks_unchanged_callers_in_the_selected_snapshot() {
         false,
     )
     .await;
-    check_grammars(&without_callers, false);
+    assert_complete_grammars(&without_callers);
     run_git_sync(ws.path(), &["add", "api.ts"]);
     let mut staged = args;
     staged["staged"] = json!(true);
     let out = query(&ws, staged.clone(), false).await;
-    check_grammars(&out, false);
-    // Keep the optional languages on disk, but remove them from the right-hand tree.
+    assert_complete_grammars(&out);
+    // Keep the C#, PHP and Ruby fixtures on disk, but remove them from the right-hand tree.
     run_git_sync(
         ws.path(),
         &[
@@ -119,7 +117,7 @@ async fn diff_impact_checks_unchanged_callers_in_the_selected_snapshot() {
             "service.rb",
         ],
     );
-    check_grammars(&query(&ws, staged, false).await, false);
+    assert_complete_grammars(&query(&ws, staged, false).await);
 }
 
 #[tokio::test]
@@ -147,13 +145,13 @@ async fn diff_impact_checks_both_grammars_before_comparing_a_staged_rename() {
 }
 
 #[tokio::test]
-async fn pack_reports_missing_grammars_only_when_skeletons_are_requested() {
+async fn pack_covers_all_grammars_with_and_without_skeletons() {
     let ws = fixture();
     let mut args = json!({"action":"pack_context", "paths":["."], "compress":"skeleton"});
     let out = query(&ws, args.clone(), false).await;
     assert!(out.text.contains("computeTotal"), "{}", out.text);
     assert!(!out.text.contains("non-AST file"), "{}", out.text);
-    check_grammars(&out, false);
+    assert_complete_grammars(&out);
 
     args["compress"] = json!("none");
     let out = query(&ws, args, false).await;
@@ -162,5 +160,5 @@ async fn pack_reports_missing_grammars_only_when_skeletons_are_requested() {
         "{}",
         out.text
     );
-    check_grammars(&out, false);
+    assert_complete_grammars(&out);
 }

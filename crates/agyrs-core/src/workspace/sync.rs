@@ -189,8 +189,6 @@ fn load_with_cache(
             (target, cached)
         })
         .collect();
-    let ast_cache = Arc::clone(&repo.ast_cache);
-    let token = ast_cache.read_token();
     let (loaded, count) = run_on_sync_pool(move || {
         let count = std::sync::atomic::AtomicU64::new(0);
         let loaded = targets
@@ -209,17 +207,11 @@ fn load_with_cache(
                         // The on-disk schema does not record the original read time.
                         stamp_stable_at_read: false,
                         decode_kind: entry.decode_kind,
-                        trigrams: match (entry.text.as_ref(), entry.derived) {
-                            (Some(text), Some(derived)) => derived.restore(
-                                &ast_cache,
-                                &target.abs_path,
-                                text,
-                                entry.fingerprint,
-                                (token, entry.stamp),
-                            ),
-                            (Some(text), None) => extract_unique_trigrams(text.as_bytes()),
-                            (None, _) => None,
-                        },
+                        // V2 persists source text and metadata only. Derive the index in memory.
+                        trigrams: entry
+                            .text
+                            .as_deref()
+                            .and_then(|text| extract_unique_trigrams(text.as_bytes())),
                         text: entry.text,
                     };
                     (target, item)

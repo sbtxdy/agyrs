@@ -406,7 +406,7 @@ pub trait AstAnalyzer: Send + Sync {
         None
     }
 
-    /// Persistent symbol compatibility. Providers opt in only for stable, deterministic grammars.
+    /// Symbol compatibility for shared outline queries. Providers opt in only for stable, deterministic grammars.
     fn snapshot_abi(&self) -> Option<&'static str> {
         None
     }

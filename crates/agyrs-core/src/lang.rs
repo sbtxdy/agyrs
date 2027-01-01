@@ -160,7 +160,7 @@ pub fn symbol_name_eq(lang: Option<FileLang>, a: &str, b: &str) -> bool {
         || (!a.is_ascii() || !b.is_ascii()) && a.to_lowercase() == b.to_lowercase()
 }
 
-/// A recognized source language can lack a parser in a reduced build.
+/// A custom analyzer may lack a parser for a recognized source language.
 /// File detection, text search and project discovery still recognize its paths.
 pub fn missing_grammar(analyzer: &dyn crate::AstAnalyzer, path: &Path) -> Option<&'static str> {
     let name = detect_file_lang(path)?.optional_grammar()?;
@@ -168,7 +168,7 @@ pub fn missing_grammar(analyzer: &dyn crate::AstAnalyzer, path: &Path) -> Option
 }
 
 pub fn grammar_unavailable(name: &str) -> String {
-    format!("Tree-sitter grammar '{name}' unavailable in this build (use the full build)")
+    format!("Tree-sitter grammar '{name}' unavailable in the active analyzer")
 }
 
 impl FileLang {

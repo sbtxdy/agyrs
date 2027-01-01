@@ -392,7 +392,7 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
             missing_grammars.insert(name);
             skipped.push(SkippedFile {
                 rel_path: rel,
-                reason: "grammar unavailable in this build",
+                reason: "grammar unavailable in the active analyzer",
             });
             continue;
         }

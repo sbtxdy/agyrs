@@ -198,12 +198,8 @@ impl WorkspaceEngine {
         &self.ast_cache
     }
 
-    /// Bind one parser to the resident engine. Does no disk I/O or background work.
-    pub fn register_snapshot_parser(&self, parser: Arc<dyn crate::AstAnalyzer>) {
-        if parser.snapshot_abi().is_some() {
-            let _ = self.ast_cache.snapshot_parser.set(parser);
-        }
-    }
+    /// Kept for source compatibility. Source-only disk snapshots need no parser.
+    pub fn register_snapshot_parser(&self, _parser: Arc<dyn crate::AstAnalyzer>) {}
 
     /// Resolves the canonical workspace root to track for `target_dir`: prefers an already-tracked
     /// ancestor repo or the enclosing git root so subdirectory queries share one live index.

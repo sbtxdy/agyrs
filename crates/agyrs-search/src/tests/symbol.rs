@@ -23,7 +23,7 @@ fn warm() -> ToolRuntimeConfig {
 }
 
 #[tokio::test]
-async fn grammar_profile_preserves_text_and_marks_incomplete_ast_results() {
+async fn ruby_and_csharp_search_keep_grammar_coverage() {
     let workspace = TempWorkspace::new("grammar-profile-search");
     workspace.write_file("api.rb", "def lookup\nend\n");
     workspace.write_file("lib.rs", "pub fn lookup() {}\n");
@@ -66,7 +66,7 @@ async fn grammar_profile_preserves_text_and_marks_incomplete_ast_results() {
 }
 
 #[tokio::test]
-async fn grammar_profile_only_reports_missing_parsers_for_lexical_hits() {
+async fn ruby_lexical_hits_and_misses_keep_ast_filters_available() {
     let workspace = TempWorkspace::new("grammar-profile-lexical");
     workspace.write_file("api.rb", "def unrelated\nend\n");
     workspace.write_file("lib.rs", "pub fn retained() {}\n");

@@ -60,27 +60,6 @@ pub(super) struct DiskCacheEntry {
     pub(super) stamp: FileChangeStamp,
     pub(super) decode_kind: IndexedDecodeKind,
     pub(super) text: Option<Arc<str>>,
-    // Kept as an optional derived field for the sync loader contract. V2 stores
-    // only source text and reconstructs trigrams from that text.
-    pub(super) derived: Option<Derived>,
-}
-
-/// Compatibility placeholder for the workspace sync loader. V2 snapshots do
-/// not persist derived trigram or symbol sections, so normal loads leave this
-/// field empty and rebuild trigrams from the cached source text.
-pub(in crate::workspace) struct Derived;
-
-impl Derived {
-    pub(in crate::workspace) fn restore(
-        self,
-        _cache: &super::ast_cache::FileAstCache,
-        _path: &Path,
-        text: &Arc<str>,
-        _fingerprint: FileFingerprint,
-        _read: (u64, FileChangeStamp),
-    ) -> Option<Vec<u32>> {
-        super::trigram::extract_unique_trigrams(text.as_bytes())
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -351,7 +330,6 @@ fn deserialize_repo_cache(
                 stamp,
                 decode_kind,
                 text: text.map(Arc::from),
-                derived: None,
             },
         );
     }

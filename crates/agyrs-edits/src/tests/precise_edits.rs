@@ -551,9 +551,8 @@ async fn formatter_preview_is_explicit_permission_checked_and_binds_final_bytes(
 }
 
 #[tokio::test]
-async fn grammar_profile_gates_plain_edits_and_reports_unchecked_writes() {
+async fn syntax_modes_cover_csharp_php_and_ruby_edits() {
     let dir = TestDir::new("grammar-profile-edits");
-    let full = TreeSitterAstAnalyzer::GRAMMAR_PROFILE == "full";
     for (path, name, source) in [
         ("Main.cs", "c-sharp", "public class Main {}\n"),
         ("api.php", "php", "<?php\nfunction Main() {}\n"),
@@ -575,27 +574,16 @@ async fn grammar_profile_gates_plain_edits_and_reports_unchecked_writes() {
                 ]}),
             )
             .await;
-            let rejected = !full && mode == "strict";
-            assert_eq!(out.is_error, rejected, "{}", out.text);
-            assert_eq!(
-                out.text.contains(&note),
-                !full && mode != "off",
-                "{}",
-                out.text
-            );
-            let status = match mode {
-                "off" => "not_run",
-                _ if full => "passed",
-                "strict" => "failed",
-                _ => "warning",
-            };
+            assert!(!out.is_error, "{}", out.text);
+            assert!(!out.text.contains(&note), "{}", out.text);
+            let status = if mode == "off" { "not_run" } else { "passed" };
             assert_eq!(
                 out.structured_content.unwrap()["syntax"],
                 status,
                 "{}",
                 out.text
             );
-            let expected = if dry_run || rejected {
+            let expected = if dry_run {
                 source.to_owned()
             } else {
                 source.replace("Main", "Updated")
@@ -606,12 +594,11 @@ async fn grammar_profile_gates_plain_edits_and_reports_unchecked_writes() {
 }
 
 #[tokio::test]
-async fn grammar_profile_preserves_symbol_error_reason_and_revision() {
+async fn ruby_symbol_dry_runs_resolve_with_syntax_checks_off() {
     let dir = TestDir::new("grammar-profile-symbols");
     let file = dir.path().join("api.rb");
     let source = "def lookup\n  1\nend\n";
     fs::write(&file, source).unwrap();
-    let full = TreeSitterAstAnalyzer::GRAMMAR_PROFILE == "full";
     for edit in [
         json!({"path":"api.rb", "symbol":"lookup", "target":"1", "replacement":"2"}),
         json!({"path":"api.rb", "symbol_edits":[{"delete_symbol":"lookup"}]}),
@@ -621,16 +608,9 @@ async fn grammar_profile_preserves_symbol_error_reason_and_revision() {
             json!({"dry_run":true,"syntax_check":"off","edits":[edit]}),
         )
         .await;
-        assert_eq!(out.is_error, !full, "{}", out.text);
-        if !full {
-            assert!(
-                out.text
-                    .contains(&agyrs_core::lang::grammar_unavailable("ruby")),
-                "{}",
-                out.text
-            );
-            assert!(out.text.contains(&content_rev(source)), "{}", out.text);
-        }
+        assert!(!out.is_error, "{}", out.text);
+        assert!(!out.text.contains("grammar 'ruby'"), "{}", out.text);
+        assert!(out.text.contains(&content_rev(source)), "{}", out.text);
         assert_eq!(fs::read_to_string(&file).unwrap(), source);
     }
 }
