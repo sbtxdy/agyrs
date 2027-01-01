@@ -17,15 +17,15 @@ const allTools = [...codeTools, 'verify_delta', 'exec', 'exec_batch', 'log_read'
 // Archived replays use the original manifest and digest in each recorded plan.
 const frozen = {
   batch: {
-    rules: '39694304d14ba7f68ddace494d93acf8547894e824b34cb9d158cca34c5dbc81',
+    rules: '1c5330ebdb1f9dc93caaac98b4342b151753c889658c4bf4dc07e15459e67e02',
     skill: '787f13023d075465ce96e63ecc119da58e5db598dd2769af1b2122dca289ba85',
   },
   parallel: {
-    rules: '74d4ac7cfd1e61b17e425f65ff4f0bbc1802ab152422fd475d2e6c33bd8664ea',
+    rules: '55f245d401a9a941ff2d201415a31600bef42e2fe61d52d84511b6fc7b120610',
     skill: 'b26132ac88e170f1f6518ef99f76849a939a8e414006bbe9f164860d471340f4',
   },
   narrow: {
-    rules: '999562637d18b800168f7b45e75ab1286fd987092972a2ea58a6f02f74758094',
+    rules: '2d1ac273a73e92cd5cb9142dc32aba23d87d469cc71a9489416a6501e2bc542b',
     skill: '0afc0a4ba5d9eddee7b6245a4b4bd946e299922693c0602be2f72a86a32b3f2f',
   },
 }
@@ -40,7 +40,7 @@ for (const [reading, expected] of Object.entries(frozen)) {
         assert.equal(digest(rendered), expected.rules)
         assert.equal(digest(guide), expected.skill)
       }
-      assert.ok(Buffer.byteLength(rules) <= 3000)
+      assert.ok(Buffer.byteLength(rules) <= 1500)
       assert.ok(Buffer.byteLength(template.rules) <= 3000)
       assert.ok(Buffer.byteLength(rendered) <= 3000)
       assert.doesNotMatch(rendered, /Repo\/dir `context_lines:0`/)

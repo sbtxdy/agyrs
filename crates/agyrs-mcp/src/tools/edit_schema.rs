@@ -1,9 +1,9 @@
 //! Edit request schema and inline verification limits.
 
-use crate::schema::{s_bool, s_enum, s_int, s_str, tool_annotations_with_open_world};
+use crate::schema::{s_bool, s_int, tool_annotations_with_open_world};
 use agyrs_core::limits::{
-    DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS,
-    MIN_VERIFY_MAX_CHARS, MIN_VERIFY_TIMEOUT_MS, compute_max_verify_chars_upper,
+    MAX_VERIFY_TIMEOUT_MS, MIN_VERIFY_MAX_CHARS, MIN_VERIFY_TIMEOUT_MS,
+    compute_max_verify_chars_upper,
 };
 use agyrs_edits::{MAX_EDITS_PER_CALL, MAX_PREVERIFY_FILES};
 use serde_json::{Map, Value, json};
@@ -11,7 +11,6 @@ use serde_json::{Map, Value, json};
 pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
     let max_verify_chars_upper = compute_max_verify_chars_upper(inline_max_bytes);
     let min_verify_chars = MIN_VERIFY_MAX_CHARS.min(max_verify_chars_upper);
-    let default_verify_chars = DEFAULT_VERIFY_MAX_CHARS.min(max_verify_chars_upper);
     let hunk = json!({
         "config_path": {"type":"string"},
         "target": {"type":"string"},
@@ -43,16 +42,11 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
     edit_item_props.insert("create".into(), json!({"type":"string"}));
     edit_item_props.insert("overwrite".into(), json!({"type":"boolean"}));
     edit_item_props.insert("allow_truncation".into(), json!({"type":"boolean"}));
-    edit_item_props.insert("expected_rev".into(), s_str("12-hex source rev."));
-    edit_item_props.insert(
-        "config_path".into(),
-        s_str("JSON Pointer for JSON(C)/TOML. Literal replacement."),
-    );
+    edit_item_props.insert("expected_rev".into(), json!({"type":"string"}));
     edit_item_props.insert(
         "ast".into(),
         json!({
             "type":"object", "additionalProperties":false,
-            "description":"Needs expected_rev. Language by path. Omit match_id for all.",
             "properties":{
                 "language":{"type":"string"},
                 "pattern":{"type":"string"},
@@ -63,10 +57,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
             "required":["pattern","replacement"]
         }),
     );
-    edit_item_props.insert(
-        "patch".into(),
-        s_str("Single-file diff, @@ or @@ <anchor>."),
-    );
+    edit_item_props.insert("patch".into(), json!({"type":"string"}));
     edit_item_props.insert("delete".into(), json!({"type":"boolean"}));
     edit_item_props.insert("rename_to".into(), json!({"type":"string"}));
     let mut symbol_fields = Map::new();
@@ -88,7 +79,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
         "name": "apply_edits",
         "title": "Apply atomic edits",
         "description": format!(
-            "Atomic CAS. One snapshot. path, expected_rev, target, replacement. symbol scopes target. end_target=whole-line range, insert=before|after (whole-line). {inline_max_bytes}B."
+            "Atomic CAS. end_target=whole-line range, insert=before|after (whole-line). {inline_max_bytes}B."
         ),
         "annotations": tool_annotations_with_open_world(false, true),
         "inputSchema": {
@@ -108,10 +99,9 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                     }
                 },
                 "dry_run": {"type":"boolean"},
-                "plan_id": s_str("Replay without dry_run. Omit cached edits (5 min)."),
+                "plan_id": {"type":"string"},
                 "preverify": {
                     "type":"object", "additionalProperties":false,
-                    "description":"dry_run. Trusted Node .mjs in two copies. Include test in inputs.",
                     "properties":{
                         "test":{"type":"string"},
                         "inputs":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":MAX_PREVERIFY_FILES},
@@ -119,22 +109,22 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                     },
                     "required":["test","inputs"]
                 },
-                "candidate_id": s_str("Commit once in 5 min with cwd/session_id only."),
-                "preview_format": s_bool("Run formatter in dry_run + format for plan_id. Drop both preview flags, keep format."),
-                "auto_mark": s_bool("Mark first-write."),
-                "best_effort": s_bool("Partial writes. No ast/plan_id."),
+                "candidate_id": {"type":"string"},
+                "preview_format": {"type":"boolean"},
+                "auto_mark": {"type":"boolean"},
+                "best_effort": {"type":"boolean"},
                 "show_diff": {"type":"boolean"},
-                "format": s_bool("Try formatting before commit."),
-                "syntax_check": s_enum(&["off", "warn", "strict"], "Default warn."),
+                "format": s_bool("Try before commit."),
+                "syntax_check": {"type":"string","enum":["off","warn","strict"]},
                 "rollback_on_verify_fail": {"type":"boolean"},
-                "strict_rev": s_bool("Reject stale revs/range shifts."),
-                "verify": s_str("Post-commit command."),
-                "verify_record": s_bool("Record sync verify."),
+                "strict_rev": {"type":"boolean"},
+                "verify": {"type":"string"},
+                "verify_record": {"type":"boolean"},
                 "verify_cwd": {"type":"string"},
                 "verify_shell": {"type":"string", "enum":["bash", "pwsh", "python"]},
                 "verify_foreground_wait_ms": s_int(1, Some(MAX_VERIFY_TIMEOUT_MS as usize), "job_wait handoff excludes rollback_on_verify_fail and verify_record."),
-                "verify_timeout_ms": s_int(MIN_VERIFY_TIMEOUT_MS as usize, Some(MAX_VERIFY_TIMEOUT_MS as usize), format!("Default {DEFAULT_VERIFY_TIMEOUT_MS}.")),
-                "max_verify_chars": s_int(min_verify_chars, Some(max_verify_chars_upper), format!("Default {default_verify_chars}.")),
+                "verify_timeout_ms": {"type":"integer","minimum":MIN_VERIFY_TIMEOUT_MS,"maximum":MAX_VERIFY_TIMEOUT_MS},
+                "max_verify_chars": {"type":"integer","minimum":min_verify_chars,"maximum":max_verify_chars_upper},
                 "session_id": {"type":"string"}
             }
         }

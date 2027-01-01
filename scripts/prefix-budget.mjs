@@ -27,11 +27,11 @@ const ROOT = path.resolve(__dirname, "..");
 
 const LIMITS = {
   singleRuleFileBytes: 24_000,
-  pluginRuleTemplateBytes: 3_000,
+  pluginRuleTemplateBytes: 1_900,
   skillFrontmattersTotalBytes: 1_000,
-  eagerToolsSchemaBytes: 14_000,
+  eagerToolsSchemaBytes: 10_000,
   snapshotPayloadBytes: 4_000,
-  turn0TotalBytes: 22_000,
+  turn0TotalBytes: 13_250,
 };
 
 const EXPECTED_SKILLS = ["agyrs-code-intel", "agyrs-edit-shell"];

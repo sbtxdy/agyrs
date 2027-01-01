@@ -51,14 +51,39 @@ pub fn tool_definition_for(name: &str, filter: &ToolFilter) -> Option<Value> {
         let props = &mut tool["inputSchema"]["properties"];
         props.as_object_mut()?.remove("foreground_wait_ms");
         props["timeout_ms"]["maximum"] = json!(FOREGROUND_MS);
-        props["timeout_ms"]["description"] = json!(format!(
-            "Runs synchronously for up to {FOREGROUND_MS} ms (default {DEFAULT_TIMEOUT_MS})."
-        ));
         if name == "exec_batch" {
+            props["timeout_ms"]["description"] = json!(format!(
+                "Runs synchronously for up to {FOREGROUND_MS} ms (default {DEFAULT_TIMEOUT_MS})."
+            ));
             let item = &mut props["commands"]["items"]["properties"];
             item["timeout_ms"]["maximum"] = json!(FOREGROUND_MS);
         } else {
-            tool["description"] = json!("Run command or program + args synchronously.");
+            // Fold repeated hints into the synchronous exec and options descriptions.
+            for key in ["command", "shell", "cwd", "login", "args", "verify_record"] {
+                props[key].as_object_mut()?.remove("description");
+            }
+            props["timeout_ms"]["description"] = json!(format!("Default {DEFAULT_TIMEOUT_MS}."));
+            props["program"]["description"] =
+                json!("Local .exe/.cmd/.bat. No shell/login, shells or wrappers.");
+            let options = &mut props["options"];
+            options["description"] = json!("Per stream. case_sensitive/strip_ansi default on.");
+            for key in [
+                "tail_bytes",
+                "tail_lines",
+                "context_lines",
+                "case_sensitive",
+                "strip_ansi",
+                "max_output_bytes",
+                "merge_stderr",
+                "encoding",
+            ] {
+                options["properties"][key]
+                    .as_object_mut()?
+                    .remove("description");
+            }
+            tool["description"] = json!(
+                "Run command (bash default, login=-lc) or program + args (literal, []) synchronously."
+            );
         }
     }
     if !filter.is_enabled("log_read") {

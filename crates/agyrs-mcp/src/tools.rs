@@ -24,9 +24,8 @@ use agyrs_outline::{
     MAX_SYMBOLS_FILTER, TreeSitterAstAnalyzer, run_quick_outline_with_budget,
 };
 use agyrs_search::{
-    DEFAULT_FUZZY_MAX_RESULTS, DEFAULT_MAX_RESULTS, MAX_CONTEXT_LINES, MAX_MAX_DEPTH,
-    MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS, MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS,
-    MIN_MAX_RESULTS, run_batch_search_with_cancel,
+    MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS, MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH,
+    MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS, run_batch_search_with_cancel,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -485,7 +484,7 @@ const SOURCE_ENCODINGS: &str = "auto, utf-8, utf-16le, utf-16be, gb18030, gbk.";
 fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
     let slice_props = json!({
         "path": {"type": "string"},
-        "expected_rev": s_str("12 hex."),
+        "expected_rev": {"type":"string"},
         "since_rev": {"type":"string"},
         "error_cursor": {"type":"string"},
         "start_char": {"type":"integer","minimum":0},
@@ -494,26 +493,26 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
         "line": {"type": "integer", "minimum": 1},
         "radius": {"type": "integer", "minimum": 0, "maximum": MAX_SLICE_RADIUS, "default": 8},
         "symbol": {"type": "string"},
-        "symbols": s_str_array(Some(1), 30, "One file."),
+        "symbols": {"type":"array","minItems":1,"maxItems":30,"items":{"type":"string"}},
         "kind": {"type":"string"},
         "context_lines": {"type": "integer", "minimum": 0, "maximum": MAX_SLICE_CONTEXT_LINES}
     });
     json!({
         "name": "read_slices",
         "title": "Read file slices",
-        "description": format!("Batch symbols/ranges (start_line/end_line), rev ({inline_max_bytes}B). Fill gaps only. Prefer line + small radius. One call across files. Replay cursor.arguments or resume request."),
+        "description": format!("Batch symbols/ranges ({inline_max_bytes}B). Fill gaps only. One call across files. Use cursor.arguments or resume request."),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object", "required": ["slices"], "additionalProperties": false,
             "properties": {
                 "cwd": {"type":"string"},
-                "encoding": s_str(SOURCE_ENCODINGS),
+                "encoding": {"type":"string"},
                 "session_id": {"type":"string"},
-                "since_rev": s_str("Diff one path. No dedup/preview_lines."),
-                "dedup": s_bool("Skip seen per session/rev."),
+                "since_rev": s_str("1 path. No dedup/preview_lines."),
+                "dedup": {"type":"boolean"},
                 "max_chars": {"type":"integer","minimum":agyrs_core::limits::MIN_SLICE_MAX_CHARS.min(inline_max_bytes),"maximum":inline_max_bytes},
-                "preview_lines": s_int(1, None, "One plain path."),
-                "skeleton_fallback": s_bool("Outline long symbols."),
+                "preview_lines": {"type":"integer","minimum":1},
+                "skeleton_fallback": {"type":"boolean"},
                 "slices": {
                     "type": "array", "minItems": 1, "maxItems": 30,
                     "items": {
@@ -527,32 +526,32 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
 }
 
 pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
-    let (min_max_chars, default_search_max_chars) =
+    let (min_max_chars, _) =
         compute_default_max_chars(inline_max_bytes, DEFAULT_SEARCH_MIN_MAX_CHARS);
     let query_props = json!({
-        "type": s_enum(&["text", "regex", "glob", "git", "fuzzy", "symbol", "ast"], "fuzzy: paths. symbol: names/paths/docs."),
-        "language": s_str("Required for ast ($X, $_, $$$ARGS). rs/js/ts/tsx/py/go/c/cpp/cs/ps1/java/bash."),
-        "pattern": s_str("Pattern, terms or read-only git args."),
+        "type": {"type":"string","enum":["text", "regex", "glob", "git", "fuzzy", "symbol", "ast"]},
+        "language": {"type":"string"},
+        "pattern": {"type":"string"},
         "path": {"type":"string"},
-        "glob": s_str("Exclude with !dir/."),
-        "kind": s_enum(&["file", "directory", "all"], "Glob. Default file."),
-        "max_depth": s_int(MIN_MAX_DEPTH, Some(MAX_MAX_DEPTH), "Omit for git."),
-        "multiline": s_bool("Text/regex."),
-        "output_mode": s_enum(&["content", "files_with_matches", "count", "summary", "totals"], "Default content."),
-        "file_type": s_str("Language/ext. Omit for kind=directory."),
-        "sort_by": s_enum(&["path", "mtime"], "Default path."),
-        "case_sensitive": s_bool("Text/regex true, glob false."),
-        "context_lines": s_int(0, None, format!("Text/regex only. Default 0, cap {MAX_CONTEXT_LINES}. Omit for body previews.")),
-        "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), format!("Default {DEFAULT_MAX_RESULTS}, fuzzy {DEFAULT_FUZZY_MAX_RESULTS}. Git line limit is opt-in. Patches ignore it.")),
-        "max_line_chars": s_int(MIN_MAX_LINE_CHARS, Some(MAX_MAX_LINE_CHARS), "Default 240."),
-        "include_ignored": s_bool("Ignored and hidden files."),
-        "with_stats": s_bool("Glob line counts and sizes."),
-        "encoding": s_str(SOURCE_ENCODINGS),
-        "word_boundary": s_bool("ASCII identifier boundaries."),
+        "glob": {"type":"string"},
+        "kind": {"type":"string","enum":["file", "directory", "all"]},
+        "max_depth": {"type":"integer","minimum":MIN_MAX_DEPTH,"maximum":MAX_MAX_DEPTH},
+        "multiline": {"type":"boolean"},
+        "output_mode": {"type":"string","enum":["content", "files_with_matches", "count", "summary", "totals"]},
+        "file_type": {"type":"string"},
+        "sort_by": {"type":"string","enum":["path", "mtime"]},
+        "case_sensitive": {"type":"boolean"},
+        "context_lines": s_int(0, None, "Text/regex only. Default 0."),
+        "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), "Git line limit is opt-in. Patches ignore it."),
+        "max_line_chars": {"type":"integer","minimum":MIN_MAX_LINE_CHARS,"maximum":MAX_MAX_LINE_CHARS},
+        "include_ignored": {"type":"boolean"},
+        "with_stats": {"type":"boolean"},
+        "encoding": {"type":"string"},
+        "word_boundary": {"type":"boolean"},
         "enclosing": s_bool("For totals omit or set enclosing_role=def/ref."),
-        "definition_body": s_bool("Text/regex def/all + rev. False skips previews."),
-        "exclude_tests": s_bool("Skip test files. Omit for renames or all references."),
-        "enclosing_role": s_enum(&["all", "def", "ref"], "Text/regex AST role."),
+        "definition_body": {"type":"boolean"},
+        "exclude_tests": s_bool("Omit for renames or all references."),
+        "enclosing_role": {"type":"string","enum":["all", "def", "ref"]},
         "exclude_comments": {"type":"boolean"},
         "exclude_strings": {"type":"boolean"}
     });
@@ -560,16 +559,22 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "name": "batch_search",
         "title": "Batch search",
         "description": format!(
-            "Batch independent queries. For production-only call chains use queries[].exclude_tests:true + queries[].enclosing:true. For broad text/regex (repo or directory) use queries[].context_lines:0. On misses change terms or scope. For bodies use exact names with queries[].definition_body:true + queries[].enclosing_role:\"def\". Reuse [def] body + rev and [same impl L...] candidate signatures. [ref in fn ...] names the enclosing function. Batch topic globs (**/*term*) with literal text. Rename? Check old and new names, queries[].enclosing:true, tests too. Omit definition_body for [scope L...] clues + rev. Batch missing symbols/ranges. Recheck edits. Files: {{\"queries\":[{{\"type\":\"glob\",\"pattern\":\"**/*\"}}]}}. All calls: check aliases. queries[].output_mode: text/regex/glob/ast. max_depth. {inline_max_bytes}B."
+            "Batch independent queries ({inline_max_bytes}B). \
+             For production-only call chains use queries[].exclude_tests:true + queries[].enclosing:true. \
+             For broad text/regex (repo or directory) set queries[].context_lines:0. On miss change terms or scope. \
+             queries[].definition_body:true + queries[].enclosing_role:\"def\" for [def] + rev. [ref in fn] shows scope. \
+             Pair topic glob + literal text. Check old and new names. Omit definition_body for [scope L...]. \
+             Batch missing symbols/ranges. {{\"queries\":[{{\"type\":\"glob\",\"pattern\":\"**/*\"}}]}}. \
+             All calls: check aliases. queries[].output_mode for text/regex/glob/ast. No git max_depth."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "cwd": s_str("Workspace root."),
-                "result_offset": s_int(1, Some(MAX_MAX_RESULTS-1), "Pair with expected_rev."),
-                "expected_rev": s_str("Cursor rev. Restart on drift."),
+                "cwd": {"type":"string"},
+                "result_offset": {"type":"integer","minimum":1,"maximum":MAX_MAX_RESULTS-1},
+                "expected_rev": {"type":"string"},
                 "queries": {
                     "type": "array",
                     "minItems": 1,
@@ -581,7 +586,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
                         "required": ["type", "pattern"]
                     }
                 },
-                "max_chars": s_int(min_max_chars, Some(inline_max_bytes), format!("Default {default_search_max_chars}."))
+                "max_chars": {"type":"integer","minimum":min_max_chars,"maximum":inline_max_bytes}
             },
             "required": ["queries"]
         }
