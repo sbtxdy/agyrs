@@ -2793,7 +2793,15 @@ process.stdin.resume();
         "stop() blocked instead of cancelling hanging initialize: {:?}",
         stop_started.elapsed()
     );
-    assert!(warm1.await.expect("join warm1").is_err());
+    let err = warm1
+        .await
+        .expect("join warm1")
+        .expect_err("startup interrupted");
+    assert!(
+        matches!(&err, LspError::Io(e) if e.kind() == std::io::ErrorKind::Interrupted),
+        "{err}"
+    );
+    assert!(err.to_string().contains("startup cancelled"), "{err}");
     assert_pid_exits(pid1, "stop() during hanging initialize").await;
 
     // Case B: shutdown_all() cancels hanging cold start without waiting 20s.
@@ -2832,7 +2840,15 @@ process.stdin.resume();
         "shutdown_all() blocked instead of cancelling hanging initialize: {:?}",
         shutdown_started.elapsed()
     );
-    assert!(warm2.await.expect("join warm2").is_err());
+    let err = warm2
+        .await
+        .expect("join warm2")
+        .expect_err("startup interrupted");
+    assert!(
+        matches!(&err, LspError::Io(e) if e.kind() == std::io::ErrorKind::Interrupted),
+        "{err}"
+    );
+    assert!(err.to_string().contains("startup cancelled"), "{err}");
     let snap2 = mgr2.status_snapshot(std::slice::from_ref(&root));
     assert!(
         snap2.servers.iter().all(|s| s.pid.is_none()
@@ -4625,18 +4641,19 @@ function handleMsg(msg) {
     const uri = msg.params.textDocument.uri;
     const baseDirUri = uri.substring(0, uri.lastIndexOf("/"));
     const origin = { line: 0, character: 0 };
-    if (uri.endsWith("/empty.ts")) {
+    if (uri.endsWith("/empty.ts") || uri.endsWith("/stale.ts")) {
       const doc = docs.get(uri);
       const change = { range: { start: origin, end: origin }, newText: "bad" };
+      const stale = {
+        title: "Stale version",
+        kind: "quickfix",
+        edit: { documentChanges: [{ textDocument: { uri, version: doc.version + 1 }, edits: [change] }] },
+      };
       send({
         jsonrpc: "2.0",
         id: msg.id,
-        result: [
-          {
-            title: "Stale version",
-            kind: "quickfix",
-            edit: { documentChanges: [{ textDocument: { uri, version: doc.version + 1 }, edits: [change] }] },
-          },
+        result: uri.endsWith("/stale.ts") ? [stale] : [
+          stale,
           {
             title: "Only touches sibling",
             kind: "quickfix",
@@ -4780,6 +4797,26 @@ process.stdin.on("data", (chunk) => {
             && rev == &empty_rev
     ));
     assert!(fs::read(&empty_ts).expect("read empty.ts").is_empty());
+
+    let stale_ts = src_dir.join("stale.ts");
+    fs::write(&stale_ts, "").expect("write stale.ts");
+    let stale = mgr
+        .code_actions(
+            &stale_ts,
+            ((0, 0), &empty_rev),
+            std::slice::from_ref(&root),
+            &root,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect_err("stale document version must reject the fix");
+    assert!(
+        matches!(&stale, LspError::Protocol { method, message }
+        if method == "textDocument/codeAction" && message.contains("stale.ts")
+            && message.contains("document version")),
+        "{stale}"
+    );
+    assert!(!stale.to_string().contains("rename"), "{stale}");
 
     let bad_rev = agyrs_core::rev::content_rev("export const x = 1;\n");
     let bad_err = mgr

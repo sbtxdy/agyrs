@@ -360,6 +360,14 @@ impl LspClient {
                 &self.detected.server_name,
                 self.detected.language,
             )
+            .map_err(|err| {
+                err.into_lsp(|path| {
+                    rejected(&format!(
+                        "{} changed or has no matching document version; preview again",
+                        path.display()
+                    ))
+                })
+            })
             .and_then(|plan| {
                 if !plan.ops.is_empty() {
                     validate_text_fix_ops(&plan.ops, &source)?;

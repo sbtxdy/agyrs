@@ -270,6 +270,13 @@ mod io_message {
 }
 
 impl LspError {
+    pub(crate) fn startup_cancelled() -> Self {
+        Self::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "LSP startup cancelled by stop or shutdown",
+        ))
+    }
+
     pub(crate) fn clone_for_batch(&self) -> Self {
         match self {
             Self::Disabled => Self::Disabled,

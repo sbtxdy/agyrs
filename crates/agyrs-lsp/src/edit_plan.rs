@@ -32,7 +32,7 @@ impl PendingEditState {
     fn from_disk(
         path: &Path,
         revisions: &HashMap<PathBuf, DocumentRevision>,
-    ) -> Result<Self, LspError> {
+    ) -> Result<Self, PlanError> {
         let (disk_lf, rev, raw) = read_disk_state(path, revisions)?;
         Ok(Self {
             original_disk_lf: Some(disk_lf),
@@ -128,6 +128,29 @@ pub(crate) struct DocumentRevision {
     pub raw_rev: String,
 }
 
+// Document conflicts need operation-specific guidance at the request boundary.
+// Keep the path typed until we know whether this is a rename or a quick fix.
+#[derive(Debug)]
+pub(crate) enum PlanError {
+    Changed(PathBuf),
+    Lsp(LspError),
+}
+
+impl From<LspError> for PlanError {
+    fn from(error: LspError) -> Self {
+        Self::Lsp(error)
+    }
+}
+
+impl PlanError {
+    pub(crate) fn into_lsp(self, changed: fn(&Path) -> LspError) -> LspError {
+        match self {
+            Self::Changed(path) => changed(&path),
+            Self::Lsp(error) => error,
+        }
+    }
+}
+
 pub(crate) fn workspace_edit_to_plan(
     workspace_edit: WorkspaceEdit,
     encoding: PositionEncoding,
@@ -135,7 +158,7 @@ pub(crate) fn workspace_edit_to_plan(
     revisions: &HashMap<PathBuf, DocumentRevision>,
     server_name: &str,
     language: LspLanguage,
-) -> Result<LspRenamePlan, LspError> {
+) -> Result<LspRenamePlan, PlanError> {
     let raw_ops = workspace_edit.0;
     if raw_ops.is_empty() {
         return Ok(LspRenamePlan {
@@ -170,7 +193,8 @@ pub(crate) fn workspace_edit_to_plan(
                     return Err(LspError::CannotRename(format!(
                         "Create target already exists: {}",
                         path.display()
-                    )));
+                    ))
+                    .into());
                 }
                 if exists {
                     let prior = match file_states.remove(&path) {
@@ -207,7 +231,7 @@ pub(crate) fn workspace_edit_to_plan(
                     Some(existing) => existing,
                     None => {
                         if vacated.contains(&path) {
-                            return Err(changed_document(&path));
+                            return Err(PlanError::Changed(path));
                         }
                         let state = PendingEditState::from_disk(&path, revisions)?;
                         if !file_states.contains_key(&path) {
@@ -227,7 +251,7 @@ pub(crate) fn workspace_edit_to_plan(
                     if !lookup_revision(revisions, original_path)
                         .is_some_and(|doc| doc.version == version)
                     {
-                        return Err(changed_document(original_path));
+                        return Err(PlanError::Changed(original_path.to_owned()));
                     }
                 }
                 let next_text = apply_text_edits_to_string(&entry.current_text, &edits, encoding)?;
@@ -245,7 +269,7 @@ pub(crate) fn workspace_edit_to_plan(
                     continue;
                 }
                 if vacated.contains(&old_path) {
-                    return Err(changed_document(&old_path));
+                    return Err(PlanError::Changed(old_path));
                 }
                 let dest_exists = !case_only_rename
                     && (file_states.contains_key(&new_path)
@@ -258,7 +282,8 @@ pub(crate) fn workspace_edit_to_plan(
                         return Err(LspError::CannotRename(format!(
                             "Rename target already exists: {}",
                             new_path.display()
-                        )));
+                        ))
+                        .into());
                     }
                     let dest = match file_states.remove(&new_path) {
                         Some(state) => state,
@@ -294,7 +319,7 @@ pub(crate) fn workspace_edit_to_plan(
                     continue;
                 }
                 if !vacated.insert(path.clone()) {
-                    return Err(changed_document(&path));
+                    return Err(PlanError::Changed(path));
                 }
                 final_ops_order.retain(|prior| prior != &path);
                 let prev = match file_states.remove(&path) {
@@ -722,17 +747,10 @@ fn display_label(path: &Path, allowed_roots: &[PathBuf]) -> String {
     to_posix_path(&path.to_string_lossy())
 }
 
-fn changed_document(path: &Path) -> LspError {
-    LspError::CannotRename(format!(
-        "{} changed during rename or has no matching document version; retry",
-        path.display()
-    ))
-}
-
 fn read_disk_state(
     path: &Path,
     revisions: &HashMap<PathBuf, DocumentRevision>,
-) -> Result<(String, String, String), LspError> {
+) -> Result<(String, String, String), PlanError> {
     let disk = read_text_file_bounded_auto_gb_with_meta(
         path,
         MAX_EDIT_FILE_BYTES,
@@ -753,19 +771,21 @@ fn read_disk_state(
                     path.display(),
                     MAX_EDIT_FILE_BYTES
                 ),
-            });
+            }
+            .into());
         }
         BoundedTextReadWithMeta::NotRegularFile => {
             return Err(LspError::Protocol {
                 method: "workspace_edit".into(),
                 message: format!("Target {} is not a regular file", path.display()),
-            });
+            }
+            .into());
         }
     };
     if !lookup_revision(revisions, path)
         .is_some_and(|doc| doc.raw_rev == content_rev(&decoded.raw_content))
     {
-        return Err(changed_document(path));
+        return Err(PlanError::Changed(path.to_owned()));
     }
     let disk_lf = normalize_crlf_cow(&decoded.raw_content).into_owned();
     let rev = content_rev(&disk_lf);

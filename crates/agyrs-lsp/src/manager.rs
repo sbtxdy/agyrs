@@ -307,7 +307,7 @@ impl LspManager {
         if self.shutdown_epoch.load(Ordering::Acquire) != start_global_epoch
             || slot.stop_epoch.load(Ordering::Acquire) != start_slot_epoch
         {
-            return Err(LspError::Disabled);
+            return Err(LspError::startup_cancelled());
         }
         let locked_client = slot.client.lock().as_ref().cloned();
         if let Some(existing_client) = locked_client
@@ -326,7 +326,7 @@ impl LspManager {
         {
             cancel.cancel();
             *slot.state.lock() = LspServerState::Stopped;
-            return Err(LspError::Disabled);
+            return Err(LspError::startup_cancelled());
         }
 
         let detected = self
@@ -369,7 +369,7 @@ impl LspManager {
                 {
                     client.force_kill_now();
                     *slot.state.lock() = LspServerState::Stopped;
-                    return Err(LspError::Disabled);
+                    return Err(LspError::startup_cancelled());
                 }
                 *slot.client.lock() = Some(Arc::clone(&client));
                 *slot.state.lock() = LspServerState::Ready;
@@ -386,7 +386,7 @@ impl LspManager {
                 {
                     *slot.state.lock() = LspServerState::Stopped;
                     *slot.last_error.lock() = None;
-                    return Err(LspError::Disabled);
+                    return Err(LspError::startup_cancelled());
                 }
                 slot.start_failed(&err);
                 Err(err)

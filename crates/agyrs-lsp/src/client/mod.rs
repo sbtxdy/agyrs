@@ -152,7 +152,7 @@ impl LspClient {
         watch_external: bool,
     ) -> Result<Arc<Self>, LspError> {
         if cancel.is_cancelled() {
-            return Err(LspError::Disabled);
+            return Err(LspError::startup_cancelled());
         }
         let watch_start = SystemTime::now();
         let external = watch_external
@@ -161,7 +161,7 @@ impl LspClient {
         let transport = transports.spawn(&detected)?;
         let mut initializing = TransportGuard(Some(Arc::clone(&transport)));
         if cancel.is_cancelled() {
-            return Err(LspError::Disabled);
+            return Err(LspError::startup_cancelled());
         }
         let root_uri =
             path_to_file_uri(&detected.project_root).ok_or_else(|| LspError::Protocol {
@@ -174,7 +174,7 @@ impl LspClient {
         let initial_ready_settled = AtomicBool::new(false);
         let init_result = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(LspError::Disabled),
+            () = cancel.cancelled() => return Err(LspError::startup_cancelled()),
             res = client_ready::initialize(&transport, &detected, &root_uri, timeout, &initial_ready_settled) => res?,
         };
 
@@ -891,6 +891,14 @@ impl LspClient {
             &self.detected.server_name,
             self.detected.language,
         )
+        .map_err(|err| {
+            err.into_lsp(|path| {
+                LspError::CannotRename(format!(
+                    "{} changed during rename or has no matching document version; retry",
+                    path.display()
+                ))
+            })
+        })
     }
 
     async fn request_rename_edit(
