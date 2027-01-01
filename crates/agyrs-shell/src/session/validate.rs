@@ -134,11 +134,10 @@ impl ExecuteRequest {
     }
 }
 
-/// Validated pre-compiled filters produced by [`validate_execute_request`].
+/// Optional precompiled output filter produced by [`validate_execute_request`].
 #[derive(Debug, Clone)]
 pub struct ValidatedExec {
     pub filter: Option<Regex>,
-    pub ready_pattern: Option<Regex>,
 }
 
 /// Validate execution request arguments before allocating concurrency slots.
@@ -202,24 +201,18 @@ pub(crate) fn validate_execute_request_with_cache(
         None => None,
     };
 
-    let ready_pattern = match req.ready.as_ref() {
-        Some(ready) => {
-            if let Some(wms) = ready.wait_ms
-                && (wms == 0 || wms > MAX_JOB_WAIT_MS)
-            {
-                return Err(format!(
-                    "ready.wait_ms must be between 1 and {MAX_JOB_WAIT_MS}."
-                ));
-            }
-            validate_readiness(&ready.spec, req.options.effective_merge_stderr())?
+    if let Some(ready) = &req.ready {
+        if let Some(wms) = ready.wait_ms
+            && (wms == 0 || wms > MAX_JOB_WAIT_MS)
+        {
+            return Err(format!(
+                "ready.wait_ms must be between 1 and {MAX_JOB_WAIT_MS}."
+            ));
         }
-        None => None,
-    };
+        validate_readiness(&ready.spec)?;
+    }
 
-    Ok(ValidatedExec {
-        filter,
-        ready_pattern,
-    })
+    Ok(ValidatedExec { filter })
 }
 
 #[cfg(test)]
@@ -248,6 +241,27 @@ mod tests {
             ..ExecuteRequest::default()
         };
         assert!(validate_execute_request(&bad_timeout).is_err());
+    }
+
+    #[test]
+    fn startup_port_validation_is_independent_of_stderr_merging() {
+        for merge in [false, true] {
+            let request = |port| ExecuteRequest {
+                command: "echo ok".into(),
+                ready: Some(JobStartReady {
+                    spec: ReadySpec { port },
+                    wait_ms: Some(1),
+                }),
+                options: ExecOptions {
+                    merge_stderr: Some(merge),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(validate_execute_request(&request(None)).is_err());
+            assert!(validate_execute_request(&request(Some(0))).is_err());
+            assert!(validate_execute_request(&request(Some(8080))).is_ok());
+        }
     }
 
     #[test]

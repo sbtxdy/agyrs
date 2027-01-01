@@ -436,11 +436,11 @@ pub(super) fn job_wait() -> Value {
         )
         .bool(
             "wait_for_output",
-            "Wait for new output written after this call begins.",
+            "Wait for unread output. Each stream starts at its byte offset or, if omitted, its current end.",
         )
         .bool(
             "include_output",
-            "Include output (defaults to true unless ready is set; auto-tails on fail/timeout).",
+            "Defaults to true except for ready without offsets, which includes a diagnostic tail on exit or timeout.",
         )
         .verify_compact("Compact summary and first-error context for exited build/test logs.")
         .build()
@@ -451,7 +451,7 @@ pub(super) fn job_list() -> Value {
         .enm(
             "status",
             &["running", "completed", "failed", "all"],
-            "Filter by status.",
+            "Filter rows by status (default all). Counts stay session-wide.",
         )
         .str("cwd", "Filter by working directory.")
         .bool("include_logs", "Include retained logs.")

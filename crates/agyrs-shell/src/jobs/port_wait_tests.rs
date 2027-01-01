@@ -142,16 +142,7 @@ async fn ignores_foreign_listener_and_times_out_with_owner_diagnostics() {
 
     let (reg, job) = non_listening_job();
 
-    let outcome = wait_for_port(
-        &job,
-        &ReadyPortSpec { port },
-        &WaitOptions {
-            wait_ms: 300,
-            ..WaitOptions::default()
-        },
-        CancellationToken::new(),
-    )
-    .await;
+    let outcome = wait_for_port(&job, port, 300, CancellationToken::new()).await;
 
     assert_eq!(
         outcome.wait_reason, "timeout",
@@ -173,16 +164,7 @@ async fn short_wait_ms_completes_first_probe_for_foreign_owner_diagnostics() {
 
     let (reg, job) = non_listening_job();
 
-    let outcome = wait_for_port(
-        &job,
-        &ReadyPortSpec { port },
-        &WaitOptions {
-            wait_ms: 1,
-            ..WaitOptions::default()
-        },
-        CancellationToken::new(),
-    )
-    .await;
+    let outcome = wait_for_port(&job, port, 1, CancellationToken::new()).await;
 
     assert_eq!(outcome.wait_reason, "timeout", "outcome={outcome:?}");
     assert_eq!(outcome.port, port);
@@ -191,16 +173,7 @@ async fn short_wait_ms_completes_first_probe_for_foreign_owner_diagnostics() {
 
     let cancelled = CancellationToken::new();
     cancelled.cancel();
-    let cancel_out = wait_for_port(
-        &job,
-        &ReadyPortSpec { port },
-        &WaitOptions {
-            wait_ms: 1,
-            ..WaitOptions::default()
-        },
-        cancelled,
-    )
-    .await;
+    let cancel_out = wait_for_port(&job, port, 1, cancelled).await;
     assert_eq!(cancel_out.wait_reason, "cancelled");
 
     reg.kill_all_jobs().await;
@@ -250,16 +223,7 @@ async fn detects_owned_tcp_listener_inside_command_job() {
         Runtime::Pwsh,
     );
 
-    let outcome = wait_for_port(
-        &job,
-        &ReadyPortSpec { port },
-        &WaitOptions {
-            wait_ms: 8_000,
-            ..WaitOptions::default()
-        },
-        CancellationToken::new(),
-    )
-    .await;
+    let outcome = wait_for_port(&job, port, 8_000, CancellationToken::new()).await;
 
     assert_eq!(
         outcome.wait_reason, "listening",
@@ -322,16 +286,7 @@ async fn verifies_ipv6_loopback_ownership_alone_and_alongside_foreign_ipv4_liste
         Runtime::Pwsh,
     );
 
-    let out_v6 = wait_for_port(
-        &job_v6,
-        &ReadyPortSpec { port: v6_only_port },
-        &WaitOptions {
-            wait_ms: 8_000,
-            ..WaitOptions::default()
-        },
-        CancellationToken::new(),
-    )
-    .await;
+    let out_v6 = wait_for_port(&job_v6, v6_only_port, 8_000, CancellationToken::new()).await;
     assert_eq!(
         out_v6.wait_reason, "listening",
         "unexpected ::1 outcome: {out_v6:?}"
@@ -381,16 +336,7 @@ async fn verifies_ipv6_loopback_ownership_alone_and_alongside_foreign_ipv4_liste
         Runtime::Pwsh,
     );
 
-    let out_dual = wait_for_port(
-        &job_dual,
-        &ReadyPortSpec { port: shared_port },
-        &WaitOptions {
-            wait_ms: 8_000,
-            ..WaitOptions::default()
-        },
-        CancellationToken::new(),
-    )
-    .await;
+    let out_dual = wait_for_port(&job_dual, shared_port, 8_000, CancellationToken::new()).await;
     assert_eq!(
         out_dual.wait_reason, "listening",
         "expected ::1 job listener to win despite foreign 127.0.0.1 listener: {out_dual:?}"

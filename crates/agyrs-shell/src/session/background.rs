@@ -14,7 +14,6 @@ use crate::session::service::{
 use crate::session::validate::ExecuteRequest;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::DEFAULT_JOB_WAIT_MS;
-use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +23,6 @@ impl ExecutionService {
         self: &Arc<Self>,
         req: &ExecuteRequest,
         admitted: Box<AdmittedLaunch>,
-        ready_pattern: Option<Regex>,
         call: CallCtx<'_>,
     ) -> Value {
         // The session owns an admitted launch through registration or cleanup.
@@ -48,7 +46,7 @@ impl ExecutionService {
         };
         if req.ready.is_some() {
             return self
-                .observe_job_startup(req, &job.job_id, ready_pattern, &job.warnings, call)
+                .observe_job_startup(req, &job.job_id, &job.warnings, call)
                 .await;
         }
 
@@ -174,7 +172,6 @@ impl ExecutionService {
         &self,
         req: &ExecuteRequest,
         job_id: &str,
-        ready_pattern: Option<Regex>,
         warnings: &[String],
         call: CallCtx<'_>,
     ) -> Value {
@@ -198,7 +195,7 @@ impl ExecutionService {
             Some(job) => ReadTarget::Job(job),
             None => ReadTarget::Missing,
         };
-        let prepared = PreparedRead::new(target, ready_pattern, None);
+        let prepared = PreparedRead::new(target, None);
         let mut observed = read_prepared_job(
             &read_req,
             &self.jobs,

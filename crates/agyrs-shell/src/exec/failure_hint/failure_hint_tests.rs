@@ -157,13 +157,14 @@ fn diagnoses_apply_patch_and_ignores_unknown_missing_tools() {
     let mut patch = base_ctx("apply_patch", "bash: apply_patch: command not found\n");
     patch.exit_code = 127;
     let hint = diagnose_failure_hint(&patch).expect("apply_patch misuse hint expected");
-    assert!(hint.contains("apply_edits"), "hint={hint}");
+    assert!(hint.contains("If apply_edits is enabled"), "hint={hint}");
     assert!(hint.contains("file editing"), "hint={hint}");
     assert!(hint.contains("git apply"), "hint={hint}");
     assert!(!hint.contains("edit_file") && !hint.contains("apply_patch"));
 
     let agy = diagnose_for_host(&patch, HostKind::Antigravity, None, false).unwrap();
-    assert!(agy.contains("edit_file") && agy.contains("write_file") && agy.contains("apply_edits"));
+    assert!(agy.contains("edit_file") && agy.contains("write_file"));
+    assert!(agy.contains("If apply_edits is enabled"), "hint={agy}");
     assert!(!agy.contains("apply_patch"));
 }
 

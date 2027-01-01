@@ -26,6 +26,26 @@ pub(super) fn finished_log(
 }
 
 #[test]
+fn job_wait_ready_defaults_to_output_only_with_an_offset() {
+    let mut req = ReadJobRequest::default();
+    assert!(req.effective_include_output());
+    req.ready = Some(ReadySpec { port: Some(8080) });
+    assert!(!req.effective_include_output());
+    assert!(req.needs_diagnostic_tail(Some(&json!("exited"))));
+    assert!(req.needs_diagnostic_tail(Some(&json!("timeout"))));
+    assert!(!req.needs_diagnostic_tail(Some(&json!("listening"))));
+    assert!(!req.needs_diagnostic_tail(Some(&json!("cancelled"))));
+    req.offset_bytes = Some(0);
+    assert!(req.effective_include_output());
+    req.offset_bytes = None;
+    req.stderr_offset_bytes = Some(0);
+    assert!(req.effective_include_output());
+    req.include_output = Some(false);
+    assert!(!req.effective_include_output());
+    assert!(!req.needs_diagnostic_tail(Some(&json!("timeout"))));
+}
+
+#[test]
 fn prepare_read_enforces_merged_stream_cursor_and_mutex_validation() {
     let reg = test_registry();
     let merged_log = reg.register_log(RetainedLogRegistration {
@@ -783,6 +803,33 @@ async fn release_output_job(job: &crate::jobs::registry::JobRecord, mut gate: st
 }
 
 #[tokio::test]
+async fn job_wait_resumes_buffered_output_only_on_streams_with_explicit_offsets() {
+    let registry = test_registry();
+    let (job, gate) = gated_output_job(&registry, "first").await;
+    job.handle.stderr().push(b"prior error\n");
+    for (stdout, stderr, expected_out, expected_err) in [
+        (Some(1), None, "irst\r\n", ""),
+        (None, Some(6), "", "error\n"),
+    ] {
+        let req = ReadJobRequest {
+            job_id: Some(job.job_id.clone()),
+            wait_for_output: true,
+            offset_bytes: stdout,
+            stderr_offset_bytes: stderr,
+            wait_ms: Some(100),
+            ..Default::default()
+        };
+        let page = read_job(&req, &registry, CancellationToken::new(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(page["wait_reason"], "output", "{page}");
+        assert_eq!(page["stdout"], expected_out, "{page}");
+        assert_eq!(page["stderr"], expected_err, "{page}");
+    }
+    release_output_job(&job, gate).await;
+}
+
+#[tokio::test]
 async fn compact_filter_keeps_empty_stderr_if_job_exits_before_fitting() {
     let registry = test_registry();
     let first = "progress".repeat(384);
@@ -1364,12 +1411,20 @@ async fn default_snapshot_log_read_20kib_fits_4kib_in_place_with_read_hint() {
 }
 
 #[test]
-fn validate_readiness_requires_a_valid_owned_port_spec() {
-    use crate::jobs::wait::validate_readiness;
-
-    assert!(validate_readiness(&ReadySpec::default(), false).is_err());
-    assert!(validate_readiness(&ReadySpec { port: Some(0) }, false).is_err());
-    assert!(validate_readiness(&ReadySpec { port: Some(8080) }, false).is_ok());
+fn prepare_read_requires_a_valid_port_and_rejects_concurrent_output_wait() {
+    let registry = test_registry();
+    let request = |port| ReadJobRequest {
+        job_id: Some("job-any".into()),
+        ready: Some(ReadySpec { port }),
+        ..Default::default()
+    };
+    assert!(prepare_read(&request(None), &registry).is_err());
+    assert!(prepare_read(&request(Some(0)), &registry).is_err());
+    let mut req = request(Some(8080));
+    assert!(prepare_read(&req, &registry).is_ok());
+    req.wait_for_output = true;
+    let err = prepare_read(&req, &registry).unwrap_err();
+    assert!(err.contains("wait_for_output cannot be combined with ready"));
 }
 
 #[tokio::test]

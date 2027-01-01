@@ -69,7 +69,6 @@ pub const MAX_PATTERN_LENGTH: usize = 4_096;
 pub(crate) const MAX_ITEM_NAME_UTF16: usize = 64;
 pub const MAX_REGEX_LINE: usize = 256 * 1024;
 pub const MAX_MATCHES_CAP: usize = 1_000;
-pub const MAX_ABORT_TEXT_ITEMS: usize = 16;
 pub const MAX_BATCH_COMMANDS: usize = 16;
 pub const MAX_PORT: u16 = 65_535;
 

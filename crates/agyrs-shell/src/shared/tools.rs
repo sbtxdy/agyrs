@@ -53,7 +53,7 @@ pub const SHELL_TOOL_SPECS: &[ShellToolSpec] = &[
         annotations: READ_ONLY_ANNOTATIONS,
         default_eager: false,
         title: "Wait for job",
-        description: "Wait for exit, new output, or readiness (use log_read for snapshots and paging).",
+        description: "Wait for exit, unread output, or readiness (use log_read for snapshots and paging).",
         input_schema: input_schemas::job_wait,
     },
     ShellToolSpec {
@@ -114,12 +114,12 @@ pub const SHELL_READ_ONLY_GUIDE_DESCRIPTION: &str =
 pub const READ_ONLY_SHELL_GUIDE: &str = "\
 # agyrs-edit-shell (read-only mode)
 
-Read-only inspection for active background jobs, retained logs, and Windows diagnostics.
+Read-only inspection for session jobs, retained logs, and Windows diagnostics.
 
 ## Tools
 - `log_read`: Page retained output (`{\"log_id\":\"...\",\"stream\":\"stdout\",\"offset_bytes\":0,\"options\":{\"tail_bytes\":4096}}`). Supports `options.encoding` (`auto`, `utf-16le`, `gb18030`), `options.filter_regex`, `options.case_sensitive` (default `true`), `options.tail_lines`, `options.max_matches`, `options.verify_compact`, and `options.digest`. Follow `cursor` (`cursor.tool` + `cursor.arguments`) or `read_hint` (`offset_bytes` / `stderr_offset_bytes`).
-- `job_wait`: Await exit, new output, or job-owned port readiness on an active job (`job_id`, `wait_ms`, `offset_bytes`, `stderr_offset_bytes`, `ready`, `wait_for_output`, `include_output`, `verify_compact`). `status_known:false` means the job outcome is unknown.
-- `job_list`: List active background jobs (`active_total`).
+- `job_wait`: Await exit, unread output, or job-owned port readiness (`job_id`, `wait_ms`, `ready`, `verify_compact`). With `wait_for_output`, supply `offset_bytes` and/or `stderr_offset_bytes` to resume. Each omitted offset starts at that stream's current end. `include_output` defaults to true except for `ready` without offsets, which includes a diagnostic tail on exit or timeout. `status_known:false` means the job outcome is unknown.
+- `job_list`: List session jobs including finished ones. Use `status:\"running\"` for running jobs. Counts ignore filters. `running_background` counts controlled background jobs still running. `active_total` also covers foreground handoffs, jobs with live descendants, and retained control handles.
 
 ## CLI Diagnostics
 ```bash
@@ -530,5 +530,7 @@ mod tests {
         assert!(!READ_ONLY_SHELL_GUIDE.contains("exec"));
         assert!(!READ_ONLY_SHELL_GUIDE.contains("job_start"));
         assert!(!READ_ONLY_SHELL_GUIDE.contains("job_kill"));
+        assert!(READ_ONLY_SHELL_GUIDE.contains("status:\"running\""));
+        assert!(READ_ONLY_SHELL_GUIDE.contains("running_background"));
     }
 }

@@ -2,7 +2,8 @@
 //! reading, missing-handle wrong-kind hints, and compact screen-budget `read_hint` guidance.
 
 use crate::exec::Heartbeat;
-use crate::jobs::outcomes::missing_handle_payload;
+use crate::jobs::outcomes::{missing_handle_payload, to_json_map};
+use crate::jobs::port_wait::wait_for_port;
 use crate::jobs::read_pages::{
     SelectedPagesSnapshot, attach_job_read_hint, select_pages_with_snapshot,
 };
@@ -11,7 +12,7 @@ use crate::jobs::service::{
     PayloadRenderOptions, ReadOptions, ReadTarget, ReadySpec, SelectedPages, SelectedStreamPage,
     StreamSelection, build_target_payload, suggested_log_page_bytes_with_encoding,
 };
-use crate::jobs::wait::{WaitOptions, observe_readiness, wait_for_new_output, with_heartbeat};
+use crate::jobs::wait::{wait_for_new_output, with_heartbeat};
 use crate::output::{BuildOutputCompactor, SpillReadLease, read_rendered_log_window};
 use crate::shared::limits::{COMPACT_SCREEN_BYTES, DEFAULT_JOB_WAIT_MS, MAX_JOB_WAIT_MS};
 use crate::shared::present::ShellWireBudget;
@@ -79,20 +80,14 @@ impl ReadJobRequest {
     pub(super) fn needs_diagnostic_tail(&self, reason: Option<&Value>) -> bool {
         self.ready.is_some()
             && self.include_output.is_none()
-            && matches!(
-                reason.and_then(Value::as_str),
-                Some(
-                    "exited" | "aborted_on_text" | "aborted_on_error" | "timeout" | "log_truncated"
-                )
-            )
+            && matches!(reason.and_then(Value::as_str), Some("exited" | "timeout"))
     }
 }
 
-/// Validated request bundle with precompiled regexes ready for execution by [`read_prepared_job`].
+/// Validated request bundle with an optional precompiled output filter for [`read_prepared_job`].
 #[derive(Debug, Clone)]
 pub struct PreparedRead {
     pub target: ReadTarget,
-    pub ready_pattern: Option<Regex>,
     pub filter_pattern: Option<Regex>,
     leases: Option<Arc<(SpillReadLease, SpillReadLease)>>,
 }
@@ -107,18 +102,13 @@ pub(crate) struct ReadPreparedOptions<'a> {
 }
 
 impl PreparedRead {
-    pub(crate) fn new(
-        target: ReadTarget,
-        ready_pattern: Option<Regex>,
-        filter_pattern: Option<Regex>,
-    ) -> Self {
+    pub(crate) fn new(target: ReadTarget, filter_pattern: Option<Regex>) -> Self {
         // A discard or an eviction can win between registry lookup and pinning.
         let leases = target.channels().and_then(|(stdout, stderr)| {
             Some(Arc::new((stdout.lease_spill()?, stderr.lease_spill()?)))
         });
         Self {
             target,
-            ready_pattern,
             filter_pattern,
             leases,
         }
@@ -529,20 +519,8 @@ async fn read_target_body(
     let mut page_tail_bytes = req.options.tail_bytes;
 
     if let ReadTarget::Job(job) = target {
-        if let Some(ref ready) = req.ready {
-            observation = observe_readiness(
-                job,
-                ready,
-                prepared.ready_pattern.as_ref(),
-                &WaitOptions {
-                    offset_bytes: eff_offset,
-                    stderr_offset_bytes: eff_stderr_offset,
-                    strip_ansi,
-                    wait_ms,
-                },
-                cancel.clone(),
-            )
-            .await;
+        if let Some(port) = req.ready.as_ref().and_then(|ready| ready.port) {
+            observation = to_json_map(&wait_for_port(job, port, wait_ms, cancel).await);
             if req.needs_diagnostic_tail(observation.get("wait_reason")) {
                 let diag_cap = compact_screen_budget.unwrap_or(COMPACT_SCREEN_BYTES);
                 let diag_tail = req.options.tail_bytes.unwrap_or(diag_cap).min(diag_cap);

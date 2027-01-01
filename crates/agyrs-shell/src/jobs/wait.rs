@@ -1,80 +1,24 @@
-//! Readiness validation (`ready.port`), port wait orchestration, forward byte-cursor
+//! Readiness validation (`ready.port`), forward byte-cursor
 //! output waiting, and running-job heartbeat notifications.
 
 use crate::exec::{Heartbeat, ProcessHandle};
-use crate::jobs::outcomes::to_json_map;
-use crate::jobs::port_wait::{ReadyPortSpec, wait_for_port};
 use crate::jobs::registry::JobRecord;
 use crate::jobs::service::ReadySpec;
 use crate::output::read_window;
 use crate::shared::limits::HEARTBEAT_MS;
-use regex::Regex;
-use serde_json::{Map, Value};
 use std::future::Future;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-/// Runtime options shared by the retained port waiter and output cursor wait.
-/// Text/regex readiness no longer consumes these fields, but offsets remain
-/// useful for `wait_for_output` and are kept as part of the internal wait API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WaitOptions {
-    pub offset_bytes: Option<u64>,
-    pub stderr_offset_bytes: Option<u64>,
-    pub strip_ansi: bool,
-    pub wait_ms: u64,
-}
-
-impl Default for WaitOptions {
-    fn default() -> Self {
-        Self {
-            offset_bytes: None,
-            stderr_offset_bytes: None,
-            strip_ansi: true,
-            wait_ms: 0,
-        }
-    }
-}
-
-pub(crate) fn validate_merged_readiness(ready: &ReadySpec) -> Result<(), String> {
-    // `ready.port` is evaluated through the process ownership table and does not
-    // inspect either output stream. Text/regex readiness was retired in v6, so
-    // merged-stderr restrictions no longer apply to this validation step.
-    let _ = ready;
-    Ok(())
-}
-
-/// Validate a [`ReadySpec`] after text/regex and abort readiness were retired.
-/// A readiness object now selects a job-owned loopback port exclusively.
-pub fn validate_readiness(ready: &ReadySpec, merged: bool) -> Result<Option<Regex>, String> {
+/// Validate the requested listener port independently of output stream selection.
+pub(crate) fn validate_readiness(ready: &ReadySpec) -> Result<(), String> {
     let Some(port) = ready.port else {
         return Err("ready.port is required.".to_string());
     };
     if port == 0 {
         return Err("ready.port must be between 1 and 65535.".to_string());
     }
-    if merged {
-        validate_merged_readiness(ready)?;
-    }
-    // Keep the return type stable for callers that share validation with the
-    // foreground execution path. There is no regex to precompile anymore.
-    Ok(None)
-}
-
-pub(crate) async fn observe_readiness(
-    job: &JobRecord,
-    ready: &ReadySpec,
-    _ready_pattern: Option<&Regex>,
-    opts: &WaitOptions,
-    cancel: CancellationToken,
-) -> Map<String, Value> {
-    if let Some(port) = ready.port {
-        let spec = ReadyPortSpec { port };
-        let out = wait_for_port(job, &spec, opts, cancel).await;
-        return to_json_map(&out);
-    }
-
-    Map::new()
+    Ok(())
 }
 
 pub(crate) async fn wait_for_new_output(
@@ -193,9 +137,9 @@ mod tests {
 
     #[test]
     fn validate_readiness_accepts_only_a_valid_port() {
-        assert!(validate_readiness(&ReadySpec::default(), false).is_err());
-        assert!(validate_readiness(&ReadySpec { port: Some(8080) }, false).is_ok());
-        assert!(validate_readiness(&ReadySpec { port: Some(0) }, false).is_err());
+        assert!(validate_readiness(&ReadySpec::default()).is_err());
+        assert!(validate_readiness(&ReadySpec { port: Some(8080) }).is_ok());
+        assert!(validate_readiness(&ReadySpec { port: Some(0) }).is_err());
     }
 
     #[tokio::test]

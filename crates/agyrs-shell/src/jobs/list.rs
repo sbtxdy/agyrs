@@ -406,6 +406,18 @@ mod tests {
         assert_eq!(win_list["jobs"][0]["job_id"], job_win.job_id);
         assert_eq!(win_list["jobs"][0]["status"], "exited");
 
+        let running = list_job_summaries(
+            &reg_win,
+            &JobListRequest {
+                status: JobListStatus::Running,
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(running["jobs"].as_array().unwrap().is_empty());
+        assert_eq!(running["running_background"], 0);
+        assert_eq!(running["active_total"], 1);
+
         let secret_job = spawn_job_with_cmd(
             &reg_win,
             "echo ok",

@@ -80,7 +80,9 @@ pub fn tool_definition_for(name: &str, filter: &ToolFilter) -> Option<Value> {
                 tool["description"] =
                     json!("Run command or program + args. Use job_wait after handoff.");
             }
-            "job_wait" => tool["description"] = json!("Wait for exit, new output, or readiness."),
+            "job_wait" => {
+                tool["description"] = json!("Wait for exit, unread output, or readiness.")
+            }
             _ => {}
         }
     }
@@ -154,14 +156,23 @@ mod tests {
         }
         assert!(tool_definition_by_name("unknown_tool").is_none());
         assert!(tool_definition_by_name("doctor").is_none());
+    }
 
-        let job_wait = tool_definition_by_name("job_wait").expect("job_wait must exist");
-        assert_eq!(
-            job_wait["inputSchema"]["properties"]["include_output"]["description"],
-            json!(
-                "Include output (defaults to true unless ready is set; auto-tails on fail/timeout)."
-            )
-        );
+    #[test]
+    fn job_descriptions_explain_offsets_readiness_and_session_counts() {
+        let wait = tool_definition_by_name("job_wait").unwrap();
+        let props = &wait["inputSchema"]["properties"];
+        let output = props["wait_for_output"]["description"].as_str().unwrap();
+        assert!(output.contains("byte offset") && output.contains("current end"));
+        let include = props["include_output"]["description"].as_str().unwrap();
+        assert!(include.contains("true except for ready without offsets"));
+        assert!(include.contains("diagnostic tail on exit or timeout"));
+
+        let list = tool_definition_by_name("job_list").unwrap();
+        let status = list["inputSchema"]["properties"]["status"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(status.contains("default all") && status.contains("session-wide"));
     }
 
     #[test]

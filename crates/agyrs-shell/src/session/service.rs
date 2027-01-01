@@ -349,7 +349,6 @@ impl ExecutionService {
         let BatchItemExecResult { payload: val, .. } = self
             .execute_internal(
                 &req,
-                validated.ready_pattern,
                 call,
                 ForegroundRunOpts {
                     filter: validated.filter,
@@ -453,7 +452,6 @@ impl ExecutionService {
         };
         self.execute_internal(
             req,
-            None,
             call,
             ForegroundRunOpts {
                 filter: opts.filter,
@@ -474,7 +472,6 @@ impl ExecutionService {
     async fn execute_internal(
         self: &Arc<Self>,
         req: &ExecuteRequest,
-        ready_pattern: Option<Regex>,
         call: CallCtx<'_>,
         fg_opts: ForegroundRunOpts,
     ) -> BatchItemExecResult {
@@ -543,7 +540,7 @@ impl ExecutionService {
         }
 
         if run_in_background {
-            let v = Box::pin(self.run_background(req, admitted, ready_pattern, call)).await;
+            let v = Box::pin(self.run_background(req, admitted, call)).await;
             BatchItemExecResult {
                 payload: v,
                 clean_success: false,

@@ -1,5 +1,5 @@
-//! Tier 4 job and retained foreground log registry, event-driven text/port readiness
-//! waiters, and protocol-independent job query/list/stop services.
+//! Tier 4 job and retained foreground log registry, output and port readiness
+//! waits, and protocol-independent job query/list/stop services.
 
 mod error_regex;
 mod failure_context;

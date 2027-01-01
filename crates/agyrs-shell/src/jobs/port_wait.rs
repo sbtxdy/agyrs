@@ -2,10 +2,9 @@
 //! Windows Job Object / process-tree ownership verification and foreign-listener backoff.
 
 use crate::jobs::registry::JobRecord;
-use crate::jobs::wait::WaitOptions;
 use crate::win32::{PortOwnerInfo, lookup_port_owner, probe_loopback_port_owners};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,12 +17,6 @@ const RETRY_DISCONNECTED_MS: u64 = 50;
 const TABLE_POLL_SCHEDULE_MS: [u64; 6] = [2, 4, 8, 12, 16, 25];
 const FOREIGN_BACKOFF_MIN_MS: u64 = 50;
 const FOREIGN_BACKOFF_MAX_MS: u64 = 200;
-
-/// Specification for waiting on a job-owned loopback TCP listener port.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadyPortSpec {
-    pub port: u16,
-}
 
 /// Outcome of waiting for a job-owned loopback TCP listener.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -48,17 +41,6 @@ impl PortWaitOutcome {
             owned_by_job: None,
         }
     }
-}
-
-/// Wait until `job` owns a loopback TCP listener on `spec.port` (checking both
-/// `127.0.0.1` and `::1`), process exit, timeout, and cancellation.
-pub async fn wait_for_port(
-    job: &JobRecord,
-    spec: &ReadyPortSpec,
-    opts: &WaitOptions,
-    cancel: CancellationToken,
-) -> PortWaitOutcome {
-    wait_for_port_only(job, spec.port, opts.wait_ms, cancel).await
 }
 
 enum ProbeResult {
@@ -289,7 +271,8 @@ async fn probe_dual_stack(
     }
 }
 
-async fn wait_for_port_only(
+/// Wait for a job-owned listener on `127.0.0.1` or `::1`, exit, timeout, or cancellation.
+pub(super) async fn wait_for_port(
     job: &JobRecord,
     port: u16,
     wait_ms: u64,

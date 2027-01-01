@@ -4,7 +4,7 @@ use super::{PreparedRead, ReadJobRequest};
 use crate::exec::validate_common_option_bounds;
 use crate::jobs::registry::JobRegistry;
 use crate::jobs::service::{ReadOptions, ReadTarget, StreamSelection};
-use crate::jobs::wait::{validate_merged_readiness, validate_readiness};
+use crate::jobs::wait::validate_readiness;
 use crate::output::compile_log_pattern;
 use crate::shared::limits::MAX_MATCHES_CAP;
 
@@ -55,14 +55,9 @@ impl ReadJobRequest {
 pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<PreparedRead, String> {
     req.validate_failure_context()?;
     let readiness = req.ready.is_some();
-    // `validate_readiness` rejects all retired text/regex/abort forms and
-    // returns `None` because no readiness pattern is compiled anymore.
-    let search = false;
-
-    let ready_pattern = match req.ready.as_ref() {
-        Some(ready) => validate_readiness(ready, false)?,
-        None => None,
-    };
+    if let Some(ready) = &req.ready {
+        validate_readiness(ready)?;
+    }
     validate_read_options(&req.options)?;
     if (req.options.visible_offset_bytes.is_some()
         || req.options.stderr_visible_offset_bytes.is_some())
@@ -112,10 +107,10 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
                 "The {stream_name} visible offset requires its byte offset."
             ));
         }
-        if offset.is_none() || (!search && !include_output && !req.wait_for_output) {
-            continue;
-        }
-        if (include_output || req.wait_for_output) && output_stream.includes_name(stream_name) {
+        if offset.is_none()
+            || (!include_output && !req.wait_for_output)
+            || output_stream.includes_name(stream_name)
+        {
             continue;
         }
         let key = if stream_name == "stdout" {
@@ -169,10 +164,7 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
                     .to_string(),
             );
         }
-        if let Some(ref ready) = req.ready {
-            validate_merged_readiness(ready)?;
-        }
     }
 
-    Ok(PreparedRead::new(target, ready_pattern, filter_pattern))
+    Ok(PreparedRead::new(target, filter_pattern))
 }

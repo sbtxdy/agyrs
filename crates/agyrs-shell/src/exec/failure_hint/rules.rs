@@ -218,7 +218,7 @@ pub(super) fn match_apply_patch_hint(
             HostKind::Generic => "the host's file editing tool",
         };
         return Some(format!(
-            "Use {editor} directly, or use apply_edits with patch. For a unified diff, use git apply."
+            "Use {editor} directly. If apply_edits is enabled, use its patch field. For a unified diff, use git apply."
         ));
     }
     None
