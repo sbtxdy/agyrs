@@ -474,6 +474,18 @@ fn diagnostic_snapshot(
     diagnostics: &[String],
 ) -> (Option<BTreeMap<String, String>>, Value) {
     let evidence = worktree_snapshot(root);
+    // A canonical workspace can be paired with an 8.3 command directory.
+    // Expand only the trusted directory, never a path from compiler output.
+    let expanded_cwd = agyrs_core::paths::expand_windows_short_names(cwd.to_owned());
+    let relative = |path: &Path| {
+        agyrs_core::paths::rel_posix_under(root, path).or_else(|| {
+            if expanded_cwd == cwd {
+                return None;
+            }
+            let suffix = path.strip_prefix(cwd).ok()?;
+            agyrs_core::paths::rel_posix_under(root, &expanded_cwd.join(suffix))
+        })
+    };
     let paths = diagnostics
         .iter()
         .flat_map(|diagnostic| diagnostic.lines())
@@ -483,9 +495,9 @@ fn diagnostic_snapshot(
             let mut matches = agyrs_verify::diagnostic_locations(line)
                 .into_iter()
                 .flat_map(|(raw, _)| {
-                    [cwd, root].into_iter().filter_map(move |base| {
-                        agyrs_core::paths::rel_posix_under(root, &base.join(&raw))
-                    })
+                    [cwd, root]
+                        .into_iter()
+                        .filter_map(move |base| relative(&base.join(&raw)))
                 })
                 .filter_map(|path| evidence.files.get_key_value(&path));
             let first = matches.next()?;
