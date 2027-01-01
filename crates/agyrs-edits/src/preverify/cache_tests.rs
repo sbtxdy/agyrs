@@ -214,7 +214,8 @@ fn truncated_proof_preserves_the_failure_and_recovery_takes_priority() {
 #[test]
 fn insufficient_inline_budget_is_rejected_before_staging_or_running_checks() {
     let dir = TestDir::new("preverify-budget");
-    fs::write(dir.path().join("check.mjs"), "throw new Error()").unwrap();
+    let root = agyrs_core::paths::canonicalize_best_effort(dir.path());
+    fs::write(root.join("check.mjs"), "throw new Error()").unwrap();
     let mut args = json!({
         "dry_run": true,
         "edits": [{"path":"new.txt","create":"new"}],
@@ -229,8 +230,8 @@ fn insufficient_inline_budget_is_rejected_before_staging_or_running_checks() {
         workspace_engine: Some(agyrs_core::workspace::WorkspaceEngine::global()),
         ..default_cfg()
     };
-    let (_, mut state) = crate::preverify::open(&mut args, dir.path(), config, services).unwrap();
-    let batch = prepare_batch_entries(&args, dir.path(), config).unwrap();
+    let (_, mut state) = crate::preverify::open(&mut args, &root, config, services).unwrap();
+    let batch = prepare_batch_entries(&args, &root, config).unwrap();
     let error = state
         .begin(&batch, false, services, config.inline_max_bytes)
         .err()
@@ -239,7 +240,7 @@ fn insufficient_inline_budget_is_rejected_before_staging_or_running_checks() {
         error.contains("AGYRS_MAX_INLINE_BYTES") && error.contains("limit 1024"),
         "{error}"
     );
-    assert!(!dir.path().join("new.txt").exists());
+    assert!(!root.join("new.txt").exists());
 }
 
 #[test]

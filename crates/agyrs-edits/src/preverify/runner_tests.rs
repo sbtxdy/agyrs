@@ -87,7 +87,10 @@ fn pin_rejects_workspace_copy_and_hard_links_and_blocks_replacement() {
     assert!(fs::write(&exe, b"replacement").is_err());
     assert!(fs::rename(&exe, tools.join("renamed.exe")).is_err());
     let command = pin.command(&copy, Vec::new(), false).unwrap();
-    assert_eq!(command.executable, exe);
+    assert_eq!(
+        command.executable,
+        agyrs_core::paths::canonicalize_best_effort(&exe)
+    );
     assert_eq!(command.cwd, copy);
     assert!(command.use_job && !command.has_stdin && !command.merge_stderr);
     assert_eq!(command.env.len(), 1);

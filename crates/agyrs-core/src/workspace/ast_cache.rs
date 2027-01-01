@@ -935,6 +935,11 @@ mod tests {
         dir
     }
 
+    fn catalog_dir(tag: &str) -> PathBuf {
+        // Catalog paths are canonical even when Windows TEMP uses an 8.3 alias.
+        crate::paths::canonicalize_best_effort(&fixture_dir(tag))
+    }
+
     struct CountingAnalyzer {
         calls: AtomicUsize,
         symbol_calls: AtomicUsize,
@@ -1407,7 +1412,7 @@ mod tests {
             }
         }
 
-        let dir = fixture_dir("snapshot-token");
+        let dir = catalog_dir("snapshot-token");
         let path = dir.join("same.rs");
         fs::write(&path, "mod one;\r\n").unwrap();
         let cache = FileAstCache::new(1024 * 1024);
@@ -1443,7 +1448,7 @@ mod tests {
     fn source_imports_reject_ambiguous_index_reads_and_replaced_files() {
         use crate::workspace::{IndexedDecodeKind, IndexedFile};
 
-        let dir = fixture_dir("snapshot-replaced");
+        let dir = catalog_dir("snapshot-replaced");
         let path = dir.join("same.rs");
         let raw = "mod old;\r\n\n";
         fs::write(&path, raw).unwrap();
@@ -1507,7 +1512,7 @@ mod tests {
     fn source_read_rejects_redirected_catalog_paths_and_preserves_long_path_keys() {
         use crate::paths::to_windows_io_path;
 
-        let dir = fixture_dir("snapshot-keys");
+        let dir = catalog_dir("snapshot-keys");
         let long = dir
             .join("nested".repeat(25))
             .join("deep".repeat(25))
@@ -1555,7 +1560,7 @@ mod tests {
     fn source_index_restarts_a_read_after_an_earlier_invalidation_in_the_same_shard() {
         use crate::workspace::{IndexedDecodeKind, IndexedFile};
 
-        let dir = fixture_dir("snapshot-shard");
+        let dir = catalog_dir("snapshot-shard");
         let path = dir.join("clean.rs");
         fs::write(&path, "mod one;\r\n").unwrap();
         let cache = FileAstCache::new(1024 * 1024);
