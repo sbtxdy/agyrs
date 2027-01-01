@@ -1,7 +1,7 @@
 {
   "name": "agyrs",
   "displayName": "agyrs",
-  "version": "6.1.0",
+  "version": "7.0.0",
   "description": "Windows-native Rust coding accelerator for Antigravity with 15 default MCP tools. It preloads batch_search, apply_edits, read_slices and exec. The other 11 tools load on demand. Includes a CLI with on-demand LSP support, 4 lifecycle hooks and 2 skills.",
   "logo": "assets/logo.svg",
   "author": {

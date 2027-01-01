@@ -6,11 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [7.0.0] - 2027-01-02
+
 ### Added
 - MCP `apply_edits` can run a trusted Node test on private copies before writing. Compare both results and use the single-use `candidate_id` to commit the tested bytes if all declared inputs still match.
 - Plugin sync now rolls back managed files if an update or local check fails. If recovery encounters a later edit or a locked file, the installer reports the backup for manual recovery.
 
 ### Changed
+- The shell now accepts Python inline subprocess calls when it can verify each command and its arguments in advance. Child commands remain subject to the shell policy.
 - CI now uses Node.js 26 for the full E2E suite, including the in-process Node tests used by `preverify`.
 - Overlapping dependency and call graph scans reuse verified parses and calls. After Rust declarations change, compact call graphs can update affected callers without relinking the entire graph.
 - Antigravity renders its routing rules from the enabled tools and read-only settings. The plugin guide explains how to review edits in Desktop and the IDE. `doctor` limits ACP setup advice to verified plugin directories.
