@@ -27,11 +27,33 @@ fn is_diff_summary_flag(arg: &str) -> bool {
 }
 
 fn has_patch_flag(args: &[String]) -> bool {
-    args.iter().take_while(|a| a.as_str() != "--").any(|a| {
-        matches!(a.as_str(), "-p" | "--patch" | "-u")
-            || a.starts_with("-U")
-            || a.starts_with("--unified")
-    })
+    let mut patch = false;
+    let mut implicit_patch = false;
+    let mut summary = false;
+    for flag in args.iter().map(String::as_str).take_while(|a| *a != "--") {
+        match flag {
+            // Name-only modes suppress patch text in either option order.
+            "--name-only" | "--name-status" => return false,
+            "--no-patch" | "-s" => {
+                patch = false;
+                implicit_patch = false;
+            }
+            "--patch" | "--patch-with-stat" | "--patch-with-raw" | "--binary" => patch = true,
+            "-c" | "--cc" | "--remerge-diff" => implicit_patch = true,
+            _ if flag.starts_with("-L") => implicit_patch = true,
+            _ if flag.starts_with("-p")
+                || flag.starts_with("-u")
+                || flag.starts_with("-U")
+                || flag.starts_with("--unified") =>
+            {
+                patch = true
+            }
+            _ if is_diff_summary_flag(flag) => summary = true,
+            _ => {}
+        }
+    }
+    // Combined diffs and line history imply a patch only without a summary format.
+    patch || (implicit_patch && !summary)
 }
 
 fn is_line_oriented_git_command(validated_args: &[String]) -> bool {
@@ -45,7 +67,7 @@ fn is_line_oriented_git_command(validated_args: &[String]) -> bool {
             true
         }
         "log" | "reflog" => !has_patch_flag(rest),
-        "status" => !flags_before_sep().any(|a| matches!(a.as_str(), "-v" | "--verbose")),
+        "status" => !flags_before_sep().any(|a| a.starts_with("-v") || a == "--verbose"),
         "diff" => !has_patch_flag(rest) && flags_before_sep().any(|a| is_diff_summary_flag(a)),
         "show" | "range-diff" => {
             !has_patch_flag(rest)
@@ -54,7 +76,7 @@ fn is_line_oriented_git_command(validated_args: &[String]) -> bool {
         }
         "diff-tree" => !has_patch_flag(rest) && flags_before_sep().any(|a| is_diff_summary_flag(a)),
         "stash" => match rest.first().map(String::as_str) {
-            Some("list") => true,
+            Some("list") => !has_patch_flag(&rest[1..]),
             Some("show") => {
                 let tail = rest.get(1..).unwrap_or(&[]);
                 !has_patch_flag(tail)
@@ -204,9 +226,41 @@ mod tests {
     fn line_oriented_git_commands_exclude_patch_outputs() {
         assert!(is_line_oriented_git_command(&args(&["log", "--oneline"])));
         assert!(is_line_oriented_git_command(&args(&["log", "--", "-p"])));
-        assert!(!is_line_oriented_git_command(&args(&["log", "-p"])));
-        assert!(!is_line_oriented_git_command(&args(&["log", "--patch"])));
-        assert!(!is_line_oriented_git_command(&args(&["log", "-u"])));
+        for flag in [
+            "-p",
+            "-pu",
+            "-pU0",
+            "--patch",
+            "-u",
+            "-U3",
+            "--unified=3",
+            "--patch-with-raw",
+            "--patch-with-stat",
+            "--binary",
+            "-c",
+            "--cc",
+            "--remerge-diff",
+            "-L1,2:file",
+        ] {
+            assert!(
+                !is_line_oriented_git_command(&args(&["log", flag])),
+                "{flag}"
+            );
+            assert!(
+                is_line_oriented_git_command(&args(&["log", "--", flag])),
+                "{flag}"
+            );
+        }
+        for flag in ["-v", "-vv", "--verbose"] {
+            assert!(
+                !is_line_oriented_git_command(&args(&["status", flag])),
+                "{flag}"
+            );
+            assert!(
+                is_line_oriented_git_command(&args(&["status", "--", flag])),
+                "{flag}"
+            );
+        }
 
         assert!(is_line_oriented_git_command(&args(&[
             "diff-tree",
@@ -221,7 +275,31 @@ mod tests {
             "HEAD"
         ])));
 
+        for flags in [
+            ["--binary", "--name-only"],
+            ["--name-status", "-p"],
+            ["--cc", "--stat"],
+            ["-c", "--raw"],
+            ["-p", "--no-patch"],
+        ] {
+            assert!(
+                is_line_oriented_git_command(&args(&["log", flags[0], flags[1]])),
+                "{flags:?}"
+            );
+        }
+        assert!(!is_line_oriented_git_command(&args(&[
+            "log", "--binary", "--stat"
+        ])));
+        assert!(!is_line_oriented_git_command(&args(&["log", "-s", "-p"])));
         assert!(is_line_oriented_git_command(&args(&["stash", "list"])));
+        assert!(!is_line_oriented_git_command(&args(&[
+            "stash", "list", "-p"
+        ])));
+        assert!(!is_line_oriented_git_command(&args(&[
+            "stash",
+            "list",
+            "--patch-with-stat"
+        ])));
         assert!(is_line_oriented_git_command(&args(&[
             "stash", "show", "--stat"
         ])));

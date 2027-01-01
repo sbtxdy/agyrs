@@ -478,6 +478,33 @@ async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
         default_ok.text
     );
 
+    ws.write_file("f5.txt", "unstaged edit\n");
+    let combined = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "git", "pattern": "log -1 --patch-with-stat", "max_results": 1 },
+                { "type": "git", "pattern": "log -1 --patch-with-raw", "max_results": 1 },
+                { "type": "git", "pattern": "status -vv", "max_results": 1 }
+            ]
+        }),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(!combined.is_error, "{}", combined.text);
+    assert_eq!(combined.text.matches("+b5").count(), 2, "{}", combined.text);
+    assert!(
+        combined.text.contains("+unstaged edit"),
+        "{}",
+        combined.text
+    );
+    assert!(
+        !combined.text.contains("[truncated: showed 1"),
+        "{}",
+        combined.text
+    );
+
     let patch_queries = run_batch_search(
         json!({
             "queries": [
