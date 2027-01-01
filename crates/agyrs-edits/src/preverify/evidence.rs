@@ -1,4 +1,4 @@
-//! Evidence is returned to the caller, never inferred from command output text.
+//! Test evidence comes from the Node TAP report on stderr, checked against the exit code.
 use super::{Spec, runner, tap};
 use agyrs_core::ToolOutput;
 use agyrs_core::budget::{clamp_output_to_bytes, slice_utf8_bytes};

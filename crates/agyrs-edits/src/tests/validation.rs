@@ -1690,28 +1690,38 @@ async fn regex_flag_g_and_verify_foreground_wait_ms_validation_rules() {
         Some(500)
     );
 
-    // 3. rollback_on_verify_fail: true + verify_foreground_wait_ms rejected in both JSON and typed paths.
-    let combo_json = run_apply_edits(
-        json!({
-            "verify": "echo ok",
-            "verify_foreground_wait_ms": 500,
-            "rollback_on_verify_fail": true,
-            "edits": [{ "path": "app.txt", "hunks": [{ "target": "item = 1", "replacement": "item = 3" }] }]
-        }),
-        dir.path(),
-        default_cfg(),
-    )
-    .await;
-    assert!(
-        combo_json.is_error
-            && combo_json.text.contains(
-                "'verify_foreground_wait_ms' cannot be combined with 'rollback_on_verify_fail: true' (rollback requires synchronous verification)."
-            )
-            && combo_json.text.contains("[effects: none]"),
-        "unexpected combo error: {}",
-        combo_json.text
-    );
-    assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
+    // 3. Recording and rollback both require synchronous checks. Reject
+    // handoff before touching any files.
+    for (option, message) in [
+        (
+            "rollback_on_verify_fail",
+            "'verify_foreground_wait_ms' cannot be combined with 'rollback_on_verify_fail: true' (rollback requires synchronous verification).",
+        ),
+        (
+            "verify_record",
+            "verify_record requires synchronous verification.",
+        ),
+    ] {
+        let combo_json = run_apply_edits(
+            json!({
+                "verify": "echo ok",
+                "verify_foreground_wait_ms": 500,
+                (option): true,
+                "edits": [{ "path": "app.txt", "hunks": [{ "target": "item = 1", "replacement": "item = 3" }] }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            combo_json.is_error
+                && combo_json.text.contains(message)
+                && combo_json.text.contains("[effects: none]"),
+            "unexpected {option} error: {}",
+            combo_json.text
+        );
+        assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
+    }
 
     let combo_typed = run_apply_edits_request(
         ApplyEditsRequest {

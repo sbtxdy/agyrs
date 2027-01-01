@@ -413,7 +413,14 @@ fn validate_verify_consistency(
     max_verify_chars: Option<usize>,
     max_bytes: usize,
 ) -> Result<(), ToolOutput> {
-    if verify.is_some() {
+    if let Some(spec) = verify {
+        // Reject incompatible options before checking host handoff support.
+        if spec.record && spec.foreground_wait_ms.is_some() {
+            return Err(validation_example_err(
+                "verify_record requires synchronous verification. Omit verify_foreground_wait_ms.",
+                max_bytes,
+            ));
+        }
         return Ok(());
     }
     let mut orphaned = Vec::new();
@@ -728,12 +735,6 @@ pub(crate) fn prepare_request_batch(
         }
     }
     if let Some(ms) = request.verify.as_ref().and_then(|v| v.foreground_wait_ms) {
-        if request.verify.as_ref().is_some_and(|spec| spec.record) {
-            return Err(validation_example_err(
-                "verify_record requires synchronous verification.",
-                max_bytes,
-            ));
-        }
         if !(1..=MAX_VERIFY_TIMEOUT_MS).contains(&ms) {
             return Err(validation_example_err(
                 &format!(

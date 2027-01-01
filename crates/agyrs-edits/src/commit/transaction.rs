@@ -364,9 +364,9 @@ impl<'a> AtomicSwapTarget<'a> {
     }
 }
 
-/// Publishes a staged temp file exclusively at `target` without overwriting an existing entry:
-/// tries atomic `hard_link(tmp, target)` + unlink `tmp`, falling back to `create_new` only when
-/// the underlying filesystem does not support hard links.
+/// Publishes a staged file exclusively at `target` via `hard_link(tmp, target)` and unlinks `tmp`.
+/// Existing targets, interruptions and lock conflicts propagate as errors. Other link failures
+/// fall back to `create_new` without overwriting a target created in the meantime.
 ///
 /// Returns `Ok(Some(tmp))` if `hard_link` succeeded but immediate unlink of `tmp` failed, so
 /// the caller can queue `tmp` for end-of-transaction cleanup and warning reporting.
@@ -398,8 +398,6 @@ where
             {
                 return Err(err);
             }
-            // Unsupported link operations (including ERROR_INVALID_FLAGS) fall back
-            // directly to exclusive creation, preserving any raced-in target.
             write_exclusive_file(target, cancel, |file| file.write_all(bytes))?;
             Ok(None)
         }
