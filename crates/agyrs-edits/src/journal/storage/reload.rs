@@ -1,6 +1,6 @@
 //! Rebuild live checkpoint history and reclaim retired records from persistent storage.
 
-use super::{SESSION_META_VERSION, Session, SessionMeta, parse_tx_filename};
+use super::{ReadView, SESSION_META_VERSION, Session, SessionMeta, parse_tx_filename};
 use crate::commit::fs_ops::{CappedReadError, CreatedDirSpellings, read_file_bytes_capped};
 use crate::journal::{Image, JournalSource, Record, digest};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -58,10 +58,13 @@ fn align_created_parents(record: &mut Record) {
 
 impl Session {
     pub(crate) fn reload_from_disk_locked(&mut self) -> io::Result<()> {
-        self.load_records_locked(false)
+        self.load_records_locked(None)
     }
 
-    pub(in crate::journal) fn load_records_locked(&mut self, read_only: bool) -> io::Result<()> {
+    pub(in crate::journal) fn load_records_locked(
+        &mut self,
+        read_view: Option<ReadView>,
+    ) -> io::Result<()> {
         let meta_path = self.dir.join("meta.json");
         let (meta_opt, raw_meta_bytes) = match super::retry_windows_sharing(|| fs::read(&meta_path))
         {
@@ -73,7 +76,7 @@ impl Session {
             Err(err) => return Err(err),
         };
 
-        if read_only
+        if read_view.is_some()
             && meta_opt.as_ref().is_none_or(|meta| {
                 crate::journal::now_ms().saturating_sub(meta.updated_at_ms)
                     > super::PERSISTENT_CHECKPOINT_TTL.as_millis()
@@ -115,7 +118,9 @@ impl Session {
         };
 
         let mut safe_floor = orig_floor;
-        if !read_only && latest > orig_floor {
+        // Changes can report partial evidence across a gap. Verification and
+        // rollback both require an unbroken tail of records or known discards.
+        if !matches!(read_view, Some(ReadView::Changes)) && latest > orig_floor {
             let mut covered: Vec<u64> = tx_files
                 .iter()
                 .map(|(id, _)| *id)
@@ -287,7 +292,7 @@ impl Session {
         self.pending
             .lock()
             .retain(|id| self.records.iter().any(|r| r.id == *id));
-        if read_only {
+        if read_view.is_some() {
             self.last_meta_bytes = raw_meta_bytes.unwrap_or_default();
             return Ok(());
         }

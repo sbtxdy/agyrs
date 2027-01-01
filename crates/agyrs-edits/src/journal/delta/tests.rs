@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::TestDir;
+use crate::tests::{TestDir, isolated_plugin_data};
 use serde_json::json;
 
 async fn record(root: &Path, status: &'static str, count: u64) -> String {
@@ -18,6 +18,120 @@ async fn record(root: &Path, status: &'static str, count: u64) -> String {
     .await
     .expect("finish verification");
     id
+}
+
+#[tokio::test]
+async fn queries_do_not_create_or_prune_checkpoint_storage() {
+    let limit = storage::MIN_CHECKPOINT_MAX_BYTES;
+    if !isolated_plugin_data::in_child_with_env(&[(
+        storage::ENV_CHECKPOINT_MAX_BYTES,
+        &limit.to_string(),
+    )]) {
+        return;
+    }
+    let workspace = TestDir::new("delta-read-only");
+    let root = &canonicalize_best_effort(workspace.path());
+    let id = Some("selectors");
+    let query = || report(root, id, None, None);
+    let checkpoints = resolve_plugin_data_dir().unwrap().join("checkpoints");
+    assert_eq!(query().await.unwrap().state, "no_baseline");
+    assert_eq!(
+        report_selected(root, id, None, None, Some("unknown".into()))
+            .await
+            .unwrap()
+            .state,
+        "current_not_found"
+    );
+    assert!(!checkpoints.exists());
+
+    let run = record(root, "passed", 1).await;
+    registry::evict_scope_from_registry(root, id);
+    let verification_only = query().await.unwrap();
+    assert_eq!(verification_only.state, "first_run");
+    assert_eq!(verification_only.current.as_ref(), Some(&run));
+    let scope = registry::resolve_scope(root, id);
+    let dir = checkpoints
+        .join(&scope.workspace_key)
+        .join(&scope.session_key);
+    let open_writer = || Session::open_persistent_in(&dir, root, limit * 2).unwrap();
+    {
+        let mut writer = open_writer();
+        let _tx = writer.acquire_tx_lock().unwrap();
+        // Each blob fits the reader's budget, but the pair plus both indices do not.
+        for n in 1..=2 {
+            let name = format!("{n}.txt");
+            let mut plan = crate::types::PlannedWrite::new_write(root.join(&name), name, false);
+            plan.new_bytes = vec![n; limit / 2];
+            writer.record(root, &[plan], &[], &[]).unwrap();
+        }
+        assert_eq!(writer.records.len(), 2);
+    }
+    let contents = || {
+        fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name(),
+                    sha256_hex(&fs::read(entry.path()).unwrap()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = contents();
+    assert_eq!(query().await.unwrap().state, "expired");
+    let (linked, ()) = report_run_with_snapshot(root, "selectors", &run, |path| {
+        (scan_workspace_files(path), ())
+    });
+    assert_eq!(linked.unwrap().state, "expired");
+    assert_eq!(contents(), before);
+    assert!(registry::peek_session(&scope, |_| ()).is_none());
+    let reopened = open_writer();
+    assert_eq!(reopened.floor, 0);
+    assert_eq!(reopened.records.len(), 2);
+    assert_eq!(reopened.resolve(root, "t001"), Ok(1));
+}
+
+#[tokio::test]
+async fn delta_expires_an_unexplained_gap_but_changes_keeps_partial_evidence() {
+    if !isolated_plugin_data::in_child() {
+        return;
+    }
+    let workspace = TestDir::new("delta-gap");
+    let root = &canonicalize_best_effort(workspace.path());
+    let id = Some("selectors");
+    record(root, "passed", 1).await;
+    let dir = registry::with_session_for_scope(root, id, |session| {
+        crate::journal::actions::mark_label_in_session(session, root, Some("start".into()))?;
+        let mut plan = crate::types::PlannedWrite::new_write(root.join("a"), "a".into(), false);
+        plan.new_bytes = b"changed".to_vec();
+        session.record(root, &[plan], &[], &[]).unwrap();
+        Ok(session.dir.clone())
+    })
+    .unwrap();
+    record(root, "passed", 1).await;
+    registry::evict_scope_from_registry(root, id);
+    let query = || report(root, id, None, None);
+    assert_eq!(query().await.unwrap().state, "compared");
+
+    let meta_path = dir.join("meta.json");
+    let original = fs::read(&meta_path).unwrap();
+    fs::rename(dir.join("t001.json"), dir.join("missing-index")).unwrap();
+    let gap = query().await.unwrap();
+    assert_eq!(gap.selector_error, Some("baseline_expired"));
+    assert!(gap.summary.is_none());
+    let tagged = report(root, id, Some("start".into()), None).await.unwrap();
+    assert_eq!(tagged.selector_error, Some("checkpoint_not_found"));
+    let (partial, ()) =
+        evidence::read_checkpoint_evidence(root, id, "start", false, |_| ()).unwrap();
+    assert!(partial.partial);
+    assert_eq!(fs::read(&meta_path).unwrap(), original);
+
+    // A known discard, unlike a lost index, bridges the two verification anchors.
+    let mut meta: storage::SessionMeta = serde_json::from_slice(&original).unwrap();
+    meta.discarded.insert(1);
+    fs::write(meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    assert_eq!(query().await.unwrap().state, "compared");
 }
 
 async fn record_failure(root: &Path, status: &'static str, count: u64, name: &str) -> String {
@@ -877,6 +991,45 @@ async fn node_failures_without_locations_remain_test_identities_past_label_cap()
         .expect("compare Node identities");
     assert_eq!(report.state, "incomplete");
     assert!(report.summary.is_none());
+}
+
+#[tokio::test]
+async fn inherited_go_filter_cannot_certify_a_fixed_test() {
+    if !isolated_plugin_data::in_child_with_env(&[("GOFLAGS", "-count=1 -run=TestSmoke")]) {
+        return;
+    }
+    let dir = TestDir::new("delta-inherited-go-flags");
+    let root = dir.path();
+    let command = "go test -json";
+    let capture = |action, code| {
+        capture_delta_log(
+            root,
+            command,
+            format!(r#"{{"Action":"{action}","Package":"example.org/demo","Test":"TestSmoke"}}"#),
+            String::new(),
+            code,
+        )
+    };
+    let before = capture("fail", 1).await;
+    let after = capture("pass", 0).await;
+    let report = report_selected(root, Some("selectors"), None, Some(before), Some(after))
+        .await
+        .unwrap();
+    assert_eq!(report.state, "incomplete");
+    assert!(report.summary.is_none());
+    assert!(selector::native_has_partial_test_selector(
+        "go.exe",
+        &["test".into(), "-json".into()]
+    ));
+    assert!(selector::native_has_partial_test_selector(
+        "bash",
+        &["-c".into(), command.into()]
+    ));
+    assert!(has_partial_test_selector("pwsh -Command 'go test -json'"));
+    assert!(has_partial_test_selector("GOFLAGS=$GOFLAGS go test"));
+    assert!(has_partial_test_selector("GOFLAGS='-skip=TestFoo' go test"));
+    assert!(!has_partial_test_selector("GOFLAGS='-count=1' go test"));
+    assert!(!has_partial_test_selector("cargo test --lib"));
 }
 
 #[tokio::test]

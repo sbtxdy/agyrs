@@ -1,8 +1,8 @@
 #[cfg(test)]
 use super::Session;
 pub(super) use super::snapshot::{
-    RestoreScope, RollbackOptions, RollbackRange, SessionSnapshot, bytes_for_dir, preview,
-    resolve_selected_keys, since_selected, snapshot_from_session, summarize_snapshot,
+    RestoreScope, RollbackOptions, SessionSnapshot, bytes_for_dir, preview, resolve_selected_keys,
+    since_selected, snapshot_from_session, summarize_snapshot,
 };
 use super::{Change, Image, digest};
 use crate::commit::cas::{
@@ -280,7 +280,7 @@ pub(super) struct RollbackCommitted {
     pub(super) count: usize,
     pub(super) paths_text: String,
     pub(super) warnings: Vec<String>,
-    pub(super) range: Option<RollbackRange>,
+    clause: Option<String>,
 }
 
 pub(super) enum RollbackExecOutcome {
@@ -291,11 +291,10 @@ pub(super) enum RollbackExecOutcome {
 }
 
 pub(super) fn format_rollback_committed(committed: RollbackCommitted, suffix: &str) -> String {
-    let header = match committed.range {
-        Some(r) => format!(
-            "Restored {} path(s) — Rolled back {}{suffix}",
-            committed.count,
-            r.format_clause()
+    let header = match committed.clause {
+        Some(clause) => format!(
+            "Restored {} path(s) — Rolled back {clause}{suffix}",
+            committed.count
         ),
         None => format!("Restored {} path(s){suffix}", committed.count),
     };
@@ -743,13 +742,16 @@ pub(super) fn execute_rollback_snapshot(
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let clause = range.map(|r| {
+        r.format_clause(
+            &snapshot.transactions,
+            request.is_some_and(|req| req.paths.is_some()),
+        )
+    });
     if dry {
         drop(file_locks);
-        let mut message = match range {
-            Some(r) => format!(
-                "Would restore {count} path(s) — Would roll back {}:",
-                r.format_clause()
-            ),
+        let mut message = match clause {
+            Some(clause) => format!("Would restore {count} path(s) — Would roll back {clause}:"),
             None => format!("Would restore {count} path(s):"),
         };
         if force {
@@ -828,7 +830,7 @@ pub(super) fn execute_rollback_snapshot(
         count,
         paths_text: paths,
         warnings,
-        range,
+        clause,
     }))
 }
 

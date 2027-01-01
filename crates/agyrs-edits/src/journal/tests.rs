@@ -1372,6 +1372,47 @@ async fn rollback_restores_file_replaced_by_different_case_directory() {
 }
 
 #[tokio::test]
+async fn selected_rollback_names_only_matching_transactions_in_preview_and_receipt() {
+    let dir = TestDir::new("checkpoint-selected-gap");
+    let root = dir.path();
+    fs::write(root.join("a.txt"), "a0").unwrap();
+    fs::write(root.join("b.txt"), "b0").unwrap();
+    apply(
+        root,
+        json!([
+            {"path":"a.txt","target":"a0","replacement":"a1"},
+            {"path":"b.txt","target":"b0","replacement":"b1"}
+        ]),
+    )
+    .await;
+    apply(
+        root,
+        json!([{"path":"b.txt","target":"b1","replacement":"b2"}]),
+    )
+    .await;
+    apply(
+        root,
+        json!([{"path":"a.txt","target":"a1","replacement":"a2"}]),
+    )
+    .await;
+    let mut args = json!({"action":"rollback","target":"initial","paths":["a.txt"],"dry_run":true});
+    let preview = run_checkpoint(args.clone(), root, cfg()).await;
+    assert!(!preview.is_error, "{}", preview.text);
+    args["dry_run"] = json!(false);
+    args["plan_rev"] = preview.structured_content.unwrap()["plan_rev"].clone();
+    let receipt = checkpoint(root, args).await;
+    for msg in [preview.text, receipt] {
+        assert!(
+            msg.contains("selected paths in t001, t003 (initial baseline kept)"),
+            "{msg}"
+        );
+        assert!(msg.contains("a.txt") && !msg.contains("b.txt"), "{msg}");
+    }
+    assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"a0");
+    assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"b2");
+}
+
+#[tokio::test]
 async fn checkpoint_diff_filters_by_paths_and_rejects_invalid_action_flags() {
     let dir = TestDir::new("checkpoint-diff-paths");
     let root = dir.path();

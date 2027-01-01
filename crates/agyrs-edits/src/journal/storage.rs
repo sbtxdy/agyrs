@@ -21,6 +21,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::Session;
 
+pub(super) enum ReadView {
+    Changes,
+    VerifyDelta,
+}
+
 pub const ENV_CHECKPOINT_MAX_BYTES: &str = "AGYRS_CHECKPOINT_MAX_BYTES";
 pub const MIN_CHECKPOINT_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_CHECKPOINT_MAX_BYTES: usize = 128 * 1024 * 1024;

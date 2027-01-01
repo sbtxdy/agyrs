@@ -392,15 +392,38 @@ fn env_assignment<'a>(args: &'a [String], index: usize, variable: &str) -> Optio
     Some(operator)
 }
 
-fn go_flags_have_selector(args: &[String]) -> bool {
-    args.iter().enumerate().any(|(index, _)| {
-        env_assignment(args, index, "GOFLAGS").is_some_and(|value| {
-            value
-                .trim_end_matches(';')
-                .split_whitespace()
-                .any(go_test_filter_option)
-        })
-    })
+fn go_flags_select_tests(value: &str) -> bool {
+    value
+        .trim_end_matches(';')
+        .split_whitespace()
+        .any(|arg| go_test_filter_option(arg.trim_matches(['\'', '"'])))
+}
+
+fn inherited_go_filter() -> bool {
+    std::env::var_os("GOFLAGS").is_some_and(|flags| go_flags_select_tests(&flags.to_string_lossy()))
+}
+
+fn go_flags_have_selector(args: &[String], inherited: bool) -> bool {
+    if args
+        .iter()
+        .enumerate()
+        .any(|(index, _)| env_assignment(args, index, "GOFLAGS").is_some_and(go_flags_select_tests))
+    {
+        return true;
+    }
+    // A literal assignment immediately before go replaces the inherited value.
+    // Appends, interpolations and compound invocations remain conservative.
+    if inherited
+        && let [assignment, go, rest @ ..] = args
+        && executable_is(go, "go")
+        && let Some((name, value)) = assignment.split_once('=')
+        && (name == "GOFLAGS" || name.eq_ignore_ascii_case("$env:GOFLAGS"))
+        && !value.contains(['$', '%', '!', '`'])
+        && !has_go_test_command(rest)
+    {
+        return false;
+    }
+    inherited
 }
 
 fn has_go_test_command(args: &[String]) -> bool {
@@ -561,7 +584,7 @@ fn args_have_partial_test_selector(
     wrapper_depth: u8,
     inherited_go_filter: bool,
 ) -> bool {
-    let inherited_go_filter = inherited_go_filter || go_flags_have_selector(args);
+    let inherited_go_filter = go_flags_have_selector(args, inherited_go_filter);
     if (inherited_go_filter && has_go_test_command(args)) || node_args_are_filtered(args) {
         return true;
     }
@@ -593,7 +616,7 @@ fn args_have_partial_test_selector(
 }
 
 pub(super) fn has_partial_test_selector(command: &str) -> bool {
-    args_have_partial_test_selector(&command_words(command), 0, false)
+    args_have_partial_test_selector(&command_words(command), 0, inherited_go_filter())
 }
 
 fn native_words(program: &str, args: &[String]) -> Vec<String> {
@@ -605,7 +628,7 @@ fn native_words(program: &str, args: &[String]) -> Vec<String> {
 }
 
 pub(super) fn native_has_partial_test_selector(program: &str, args: &[String]) -> bool {
-    args_have_partial_test_selector(&native_words(program, args), 0, false)
+    args_have_partial_test_selector(&native_words(program, args), 0, inherited_go_filter())
 }
 
 fn uncaptured_in(args: &[String], depth: u8) -> bool {

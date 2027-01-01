@@ -1,6 +1,6 @@
-use super::{Session, now_ms, registry, storage};
+use super::{Session, evidence, now_ms, registry, storage};
 use agyrs_core::ignore_rules::path_has_default_ignored_segment;
-use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
+use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, resolve_plugin_data_dir};
 use agyrs_core::rev::sha256_hex;
 use agyrs_core::workspace::{read_snapshot_file, walk_snapshot};
 use agyrs_verify::delta::Observation;
@@ -144,17 +144,21 @@ struct History {
 }
 
 impl History {
+    fn empty(owner: &str) -> Self {
+        Self {
+            owner: owner.into(),
+            runs: Vec::new(),
+            marks: BTreeMap::new(),
+        }
+    }
+
     fn load(session: &Session, owner: &str) -> Result<Self, String> {
         let path = session.dir.join(FILE_NAME);
         let invalid = || "Invalid verify history".to_string();
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() && meta.len() <= MAX_STATE => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    owner: owner.into(),
-                    runs: Vec::new(),
-                    marks: BTreeMap::new(),
-                });
+                return Ok(Self::empty(owner));
             }
             _ => return Err(invalid()),
         };
@@ -329,6 +333,24 @@ impl Scope {
         registry::with_session_for_scope(&self.root, Some(&self.session_id), |session| {
             action(session, History::load(session, &self.owner)?)
         })
+    }
+
+    fn read_history<T>(&self, inspect: impl Fn(&Session, History) -> T) -> Result<T, String> {
+        let scope = registry::resolve_scope(&self.root, Some(&self.session_id));
+        if let Some(data) = resolve_plugin_data_dir() {
+            if let Some((session, _lock)) =
+                evidence::open_read_only(data, &self.root, &scope, storage::ReadView::VerifyDelta)?
+            {
+                return Ok(inspect(&session, History::load(&session, &self.owner)?));
+            }
+        } else if let Some(result) = registry::peek_session(&scope, |session| {
+            session.check_workspace(&self.root)?;
+            Ok(inspect(session, History::load(session, &self.owner)?))
+        }) {
+            return result;
+        }
+        // Preserve no_baseline and selector errors without opening an empty store.
+        Ok(inspect(&Session::default(), History::empty(&self.owner)))
     }
 }
 
@@ -914,12 +936,12 @@ impl Scope {
         current_id: Option<&str>,
         source: Option<&str>,
     ) -> Result<Report, String> {
-        self.with_history(|session, mut history| {
+        self.read_history(|session, mut history| {
             // Narrow the in-memory view before selecting a baseline. A later run can never
             // serve as the baseline for an earlier one, even when it finished first.
             if let Some(id) = current_id {
                 let Some(index) = history.runs.iter().position(|run| run.id == id) else {
-                    return Ok(Report::for_run("current_not_found", None));
+                    return Report::for_run("current_not_found", None);
                 };
                 history.runs.truncate(index + 1);
             }
@@ -929,10 +951,10 @@ impl Scope {
                 checkpoint.as_deref(),
                 baseline.as_deref(),
             );
-            Ok(match selection {
+            match selection {
                 Ok((anchor, selected)) => compare(&history, session, source, anchor, selected),
                 Err(error) => error.report(history.runs.last()),
-            })
+            }
         })
     }
 }

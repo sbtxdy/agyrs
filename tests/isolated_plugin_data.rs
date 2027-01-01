@@ -6,6 +6,10 @@ use std::time::SystemTime;
 use std::{env, fs, process};
 
 pub fn in_child() -> bool {
+    in_child_with_env(&[])
+}
+
+pub fn in_child_with_env(overrides: &[(&str, &str)]) -> bool {
     const CHILD: &str = "AGYRS_TEST_PRIVATE_PLUGIN_DATA";
     let thread = std::thread::current();
     let test = thread.name().expect("libtest case name");
@@ -26,6 +30,7 @@ pub fn in_child() -> bool {
     let output = process::Command::new(env::current_exe().expect("test binary"))
         .args(["--exact", test])
         .current_dir(&base)
+        .envs(overrides.iter().copied())
         .env(CHILD, test)
         .env("AGYRS_PLUGIN_DATA", &data)
         .env("PLUGIN_DATA", &data)

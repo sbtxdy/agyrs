@@ -24,18 +24,33 @@ pub(super) struct RollbackRange {
 }
 
 impl RollbackRange {
-    pub(super) fn format_clause(self) -> String {
+    pub(super) fn format_clause(self, transactions: &[(u64, u128)], selected: bool) -> String {
+        let scope = if selected { "selected paths in " } else { "" };
         let range = if self.first_tx == self.last_tx {
             format!("t{:03}", self.first_tx)
-        } else {
+        } else if self.last_tx - self.first_tx + 1 == transactions.len() as u64 {
             format!("t{:03}..=t{:03}", self.first_tx, self.last_tx)
+        } else {
+            // Path filters and discarded transactions can leave gaps in the range.
+            let mut ids = transactions
+                .iter()
+                .take(8)
+                .map(|(id, _)| format!("t{id:03}"))
+                .collect::<Vec<_>>();
+            if transactions.len() > ids.len() {
+                ids.push(format!(
+                    "+{} more transactions",
+                    transactions.len() - ids.len()
+                ));
+            }
+            ids.join(", ")
         };
         let kept = if self.kept_baseline == 0 {
             "initial baseline kept".to_string()
         } else {
             format!("t{:03} kept", self.kept_baseline)
         };
-        format!("{range} ({kept})")
+        format!("{scope}{range} ({kept})")
     }
 }
 

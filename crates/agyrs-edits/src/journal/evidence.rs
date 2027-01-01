@@ -264,6 +264,31 @@ fn lock_checkpoint(dir: &Path) -> Result<File, String> {
     Ok(lock)
 }
 
+// Keep tx.lock until the caller has read any sidecar evidence. Only writers
+// may create a session, prune history or publish repairs to its metadata.
+pub(super) fn open_read_only(
+    data: PathBuf,
+    root: &Path,
+    scope: &CheckpointScope,
+    view: storage::ReadView,
+) -> Result<Option<(Session, File)>, String> {
+    let Some(dir) = checkpoint_dir(data, root, scope)? else {
+        return Ok(None);
+    };
+    let mut session =
+        Session::persistent_unopened(&dir, storage::configured_checkpoint_max_bytes());
+    session.check_workspace(root)?;
+    let lock = lock_checkpoint(&dir)?;
+    // Keep the journal alive while observe runs without tx.lock. Older journals
+    // may lack a lease; a read-only query must not create one.
+    session.owner = storage::try_read_lease(&dir).map_err(|err| err.to_string())?;
+    *session.pending.lock() = registry::pending_snapshot(scope);
+    session
+        .load_records_locked(Some(view))
+        .map_err(|error| error.to_string())?;
+    Ok(Some((session, lock)))
+}
+
 pub fn read_checkpoint_evidence<T>(
     cwd: &Path,
     session_id: Option<&str>,
@@ -287,23 +312,14 @@ pub fn read_checkpoint_evidence<T>(
             registry::peek_session(&scope, |session| session.latest) != Some(latest);
         return Ok((evidence, current));
     };
-    let dir = checkpoint_dir(data, &root, &scope)?.ok_or_else(|| {
-        "Checkpoint unavailable or expired for this workspace/session".to_string()
-    })?;
-    let lock = lock_checkpoint(&dir)?;
-    let mut session =
-        Session::persistent_unopened(&dir, storage::configured_checkpoint_max_bytes());
-    // Keep the journal alive while observe runs without tx.lock. Older journals
-    // may lack a lease; a read-only query must not create one.
-    session.owner = storage::try_read_lease(&dir).map_err(|err| err.to_string())?;
-    *session.pending.lock() = registry::pending_snapshot(&scope);
-    session
-        .load_records_locked(true)
-        .map_err(|error| error.to_string())?;
+    let (session, lock) = open_read_only(data, &root, &scope, storage::ReadView::Changes)?
+        .ok_or_else(|| {
+            "Checkpoint unavailable or expired for this workspace/session".to_string()
+        })?;
     let mut evidence = session.evidence(&root, target, scope.session_key, verify_session)?;
     drop(lock);
     let current = observe(&root);
-    let stable = lock_checkpoint(&dir)
+    let stable = lock_checkpoint(&session.dir)
         .is_ok_and(|_lock| matches!(session.persistent_changed_locked(), Ok(false)));
     evidence.partial |= !stable;
     Ok((evidence, current))
