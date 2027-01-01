@@ -185,7 +185,7 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
     }
 
     fn has_js_test_entrypoint(&self, path: &Path, source: &str) -> bool {
-        ts::js::has_test_entrypoint(path, source)
+        ts::js_entrypoint::has_test_entrypoint(path, source)
     }
 
     fn check_syntax(&self, path: &Path, source: &str) -> SyntaxCheckReport {

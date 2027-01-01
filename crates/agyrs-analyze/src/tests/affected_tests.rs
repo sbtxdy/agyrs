@@ -662,6 +662,116 @@ async fn finds_js_directory_tests_and_cargo_contracts_without_project_specific_n
 }
 
 #[tokio::test]
+async fn js_directory_tests_require_more_than_cli_guards_or_regexp_calls() {
+    let ws = TempDirGuard::new("affected-js-entrypoints");
+    ws.write("package.json", r#"{"scripts":{"test":"node --test"}}"#);
+    let cases = [
+        (
+            "driver.mjs",
+            "if (!process.argv[2]) throw new Error('input path required');",
+            false,
+        ),
+        (
+            "launcher.mjs",
+            "async function main() { console.log(process.argv[2]); } await main();",
+            false,
+        ),
+        (
+            "inside.mjs",
+            "import assert from 'node:assert'; function main() { assert.ok(true); } main();",
+            true,
+        ),
+        (
+            "arrow.mjs",
+            "import assert from 'node:assert'; const main = () => assert.ok(true); main();",
+            true,
+        ),
+        (
+            "uninvoked.mjs",
+            "function main() { assert.ok(true); } export {main};",
+            false,
+        ),
+        (
+            "recursive.mjs",
+            "function main() { main(); } main();",
+            false,
+        ),
+        ("literal.js", "const ok = /ok/.test('ok');", false),
+        ("pattern.mjs", "const re = /ok/; re.test('ok');", false),
+        ("matcher.js", "new RegExp('ok').test('ok');", false),
+        (
+            "helper.mjs",
+            "const rule = { test(value) { return !!value; } }; rule.test('ok');",
+            false,
+        ),
+        (
+            "checks.mjs",
+            "import * as node from 'node:test'; node.test('works', () => {});",
+            true,
+        ),
+        (
+            "handlers.mjs",
+            "import * as node from 'node:test'; function check() {} node.test('works', check);",
+            true,
+        ),
+        (
+            "unnamed.mjs",
+            "import * as runner from 'node:test'; function check() {} runner.test(check);",
+            true,
+        ),
+        (
+            "common.cjs",
+            "const runner = require('node:test'); function check() {} runner.test(check);",
+            true,
+        ),
+        (
+            "dynamic.mjs",
+            "import runner from './runner.mjs'; const title = 'works'; function check() {} runner.test(title, check);",
+            true,
+        ),
+        (
+            "unrelated.mjs",
+            "import * as runner from 'node:test'; const re = /ok/; re.test(process.argv[2]);",
+            false,
+        ),
+        (
+            "focused.mjs",
+            "import test from 'node:test'; test.only('works', () => {});",
+            true,
+        ),
+        (
+            "validate.mjs",
+            "import assert from 'node:assert/strict'; assert.ok(/ok/.test('ok'));",
+            true,
+        ),
+        ("driver.test.mjs", "import './checks.mjs';", true),
+    ];
+    let mut changed = Vec::new();
+    for (name, source, _) in cases {
+        let path = format!("tests/{name}");
+        ws.write(&path, source);
+        changed.push(path);
+    }
+    let out = run_affected_tests(
+        changed,
+        None,
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    for (name, _, expected) in cases {
+        assert_eq!(
+            out.text.contains(&format!("node --test ./tests/{name}")),
+            expected,
+            "{name}: {}",
+            out.text
+        );
+    }
+}
+
+#[tokio::test]
 async fn thin_binary_recommendation_runs_package_tests_and_explains_zero_cases() {
     let ws = TempDirGuard::new("affected-thin-bin");
     ws.write(

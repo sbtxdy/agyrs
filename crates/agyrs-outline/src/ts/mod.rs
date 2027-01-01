@@ -6,6 +6,7 @@ pub(crate) mod extract;
 pub(crate) mod fields;
 pub(crate) mod imports;
 pub(crate) mod js;
+pub(crate) mod js_entrypoint;
 mod js_exports;
 pub(crate) mod js_preview;
 pub(crate) mod markup_config;
@@ -48,6 +49,6 @@ impl crate::TreeSitterAstAnalyzer {
         (available, omitted)
     }
 
-    /// Include this grammar selection in the parser ABI of shared AST indexes.
+    /// Grammar profile advertised by the tool manifest.
     pub const GRAMMAR_PROFILE: &'static str = "full";
 }

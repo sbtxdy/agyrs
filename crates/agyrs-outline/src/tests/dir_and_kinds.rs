@@ -338,7 +338,7 @@ fn view_auto_names_and_standard_modes_with_zero_export_fallback() {
     assert!(dir_all.text.contains("InternalState"), "{}", dir_all.text);
     assert!(dir_all.text.contains("helper"), "{}", dir_all.text);
 
-    // 5. Internal-only directory with omitted exported_only auto-falls back to all symbols.
+    // 5. Directory fallback relaxes exported_only while keeping any symbol filter.
     let dir_fallback = block_on(run_quick_outline(
         json!({ "paths": ["internal_only"] }),
         &ws.dir,
@@ -346,9 +346,9 @@ fn view_auto_names_and_standard_modes_with_zero_export_fallback() {
     ));
     assert!(!dir_fallback.is_error);
     assert!(
-        dir_fallback
-            .text
-            .contains("no exported symbols matched in directory; showing all symbols"),
+        dir_fallback.text.contains(
+            "no exported symbols matched in directory, so non-exported matches are included"
+        ),
         "expected auto-fallback note:\n{}",
         dir_fallback.text
     );
@@ -362,6 +362,22 @@ fn view_auto_names_and_standard_modes_with_zero_export_fallback() {
         "{}",
         dir_fallback.text
     );
+
+    let filtered = block_on(run_quick_outline(
+        json!({ "paths": ["mixed"], "symbols": ["helper"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!filtered.is_error, "{}", filtered.text);
+    assert!(
+        filtered.text.contains("non-exported matches are included"),
+        "{}",
+        filtered.text
+    );
+    assert!(filtered.text.contains("fn: helper"), "{}", filtered.text);
+    for other in ["compute", "Engine", "start"] {
+        assert!(!filtered.text.contains(other), "{}", filtered.text);
+    }
 
     // 6. Explicit exported_only=true on internal-only directory does NOT fall back.
     let dir_strict_exp = block_on(run_quick_outline(
@@ -618,7 +634,7 @@ fn review_regressions_cap_dedup_empty_dir_impl_exports_and_external_dirs() {
     assert!(
         !zero_match
             .text
-            .contains("no exported symbols matched in directory; showing all symbols"),
+            .contains("no exported symbols matched in directory"),
         "must not emit fallback banner when fallback also yields 0 matches:\n{}",
         zero_match.text
     );

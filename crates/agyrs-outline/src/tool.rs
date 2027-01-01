@@ -466,8 +466,8 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
             .iter()
             .all(|t| matches!(t, LoadedTarget::Static { failed: true, .. }));
 
-    // Filter symbols in memory; for directory auto-exported mode, gracefully fall back to all
-    // symbols ONLY when relaxing `exported_only` actually surfaces at least one matching symbol.
+    // For directory auto-exported mode, relax only `exported_only` when doing so
+    // surfaces at least one symbol matching the remaining filters.
     let run_filter = |exported_only: bool| -> Vec<Option<Vec<FlatSymbol>>> {
         loaded
             .iter()
@@ -552,7 +552,7 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
         }
     }
     if used_auto_fallback {
-        let auto_note = "[note: no exported symbols matched in directory; showing all symbols]\n";
+        let auto_note = "[note: no exported symbols matched in directory, so non-exported matches are included]\n";
         full_prefix.push_str(auto_note);
         if !push_prefix_line(
             &mut prefix,
