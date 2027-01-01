@@ -108,21 +108,21 @@ agyrs apply --path crates/agyrs-core/src/workspace/mod.rs --target "already-warm
 
 通过 MCP 实际修改时，请保持同一会话。支持 `cwd` 的工具都传入工作区绝对路径。
 
-1. 用 `checkpoint` 标记修改前的状态。把完整搜索正文或 `read_slices` 返回的源码 `rev` 填入 `expected_rev`。`view_rev` 只用于比较报告。
+1. 调用 `checkpoint` 并传入 `{"action":"mark","label":"before"}` 标记修改前的状态。把完整搜索正文或 `read_slices` 返回的源码 `rev` 填入 `expected_rev`。`view_rev` 只用于比较报告。
 2. 用 `apply_edits` 预览，设置 `dry_run:true`、`show_diff:true` 和 `strict_rev:true`。对支持语法检查的代码，加 `syntax_check:"strict"` 拦截新语法错误。
-3. 确认差异后，带上 `plan_id` 和原修改内容、原选项，去掉 `dry_run` 后应用。若源码已变，重新读取并预览。对可信的 Node 测试，可用 [preverify 和 candidate_id](docs/configuration.md#preverification) 在写入前对照两个副本。请从工作区根目录操作，暂不支持含 `.git` 指针文件的 Git 关联工作树和子模块。
+3. 确认差异后，带上 `plan_id` 和原修改内容、原选项，去掉 `dry_run` 后应用。预览格式化结果时同时传 `format:true` 和 `preview_format:true`。这会执行项目格式化器，可能产生副作用，请只运行可信程序。提交时保留 `format:true`，去掉两个预览开关。若源码已变，重新读取并预览。对可信的 Node 测试，可用 [preverify 和 candidate_id](docs/configuration.md#preverification) 在写入前对照两个副本。请从工作区根目录操作，暂不支持含 `.git` 指针文件的 Git 关联工作树和子模块。
 4. 分别查看 `write`、`verify` 和 `rollback`。附带的验证在写入后运行。如需在同步验证失败时回滚，请提前设置 `rollback_on_verify_fail:true`。
-5. 用 `changes` 核对改动。需要撤回时，先用 `checkpoint` 预览回滚，再带上返回的 `plan_rev` 确认。指定标签只撤回标记后的事务，`last` 只撤回最近一次事务。
+5. 调用 `changes` 时传入 `{"target":"before"}` 核对标记后的改动。省略 `target` 会从 `initial` 开始比较。需要撤回时，先用 `checkpoint` 预览回滚，再带上返回的 `plan_rev` 确认。指定标签只撤回标记后的事务，`last` 只撤回最近一次事务。
 
 ### 验证修复
 
 在源码仓库中，修改前后各运行一次相同的检查。两次使用同一工作区、会话和私有数据目录。
 
 ```powershell
-agyrs verify --record --session-id dev -- cargo test -p agyrs-core invalidate_paths
+agyrs verify --record --session-id dev -- cargo test -p agyrs-core
 ```
 
-第二次运行后，用 `agyrs verify-delta --session-id dev --json` 比较结果。看 `verify` 判断命令是否成功，看 `tests` 确认是否执行了测试。`complete` 表示比对证据是否完整。`tests:"zero"` 表示没有运行任何测试。
+第二次运行后，用 `agyrs verify-delta --session-id dev --json` 比较结果。先看 `state`，为 `compared` 时再看 `summary.complete` 判断比对证据是否完整。按测试名筛选时，即使命令成功，也可能得到 `state:"incomplete"` 和 `summary:null`。`verify` 表示记录状态，为 `incomplete` 或 `stale` 时请查看原始回执和命令退出码。`verify-delta` 成功退出只表示查询完成。查看 `tests` 确认是否执行了测试。`tests:"zero"` 表示没有运行任何测试。
 
 ## 工具一览
 
@@ -153,7 +153,7 @@ agyrs verify --record --session-id dev -- cargo test -p agyrs-core invalidate_pa
 
 | 设置 | 作用 |
 | --- | --- |
-| `AGYRS_LSP_DISABLE=1` | 停用语言服务器。`rename_symbol` 和 `code_actions` 依赖此服务。 |
+| `AGYRS_LSP_DISABLE=1` | 在服务启动时停用语言服务器。单次 CLI 纯静态查询还需加 `--no-ipc`。`rename_symbol` 和 `code_actions` 依赖语言服务。 |
 | `AGYRS_INDEX_DISK_CACHE=0` | 停用磁盘索引复用。默认缓存可能包含源码。 |
 | `AGYRS_MAX_INLINE_BYTES` | 设置单次响应的字节上限，建议不超过客户端限制。 |
 | `AGYRS_SHELL_SCRUB_ENV=1` | 过滤子进程继承的环境变量。Antigravity 安装时加 `-ScrubEnv`。 |

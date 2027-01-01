@@ -26,11 +26,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Removed four unlinked architecture diagrams from the documentation and release bundle.
 
 ### Fixed
+- `apply` rejects missing option values before preview and directory guards. Semantic edits reject conflicting coordinates, and `lsp stop` rejects unsupported JSON scope arguments.
+- `verify_delta` reads checkpoints without pruning saved rollback history. Path-filtered rollback lists the affected transactions. Verification detects test filters inherited through `GOFLAGS`.
+- Search respects `--definition-body=false` and reports unavailable syntax filters. Task context, inspection and diagnostics expose missing or omitted results.
+- Plugin verification checks the active tool list against the install mode. Switching to read-only drops obsolete preload-only entries while preserving custom settings.
 - Dependency analysis rechecks source text when timestamps could hide a rewrite. Call graph lookups preserve endpoint priority on long Windows paths.
 - Log filtering preserves case-insensitive matching and resumes after lines split across chunks. Windows command length checks include the terminating NUL, and batch launch errors identify the violated limit without echoing arguments.
 - Edits preserve literal carriage returns at line boundaries. Indentation matching checks the full patch context, protects multiline literals and avoids shifting replacements twice. Partial anchors retain the surrounding whitespace.
 - Edits recheck the disk snapshot at the first file swap, catching external saves and removed targets after staging.
-- Shell tool argument errors stay within the reply budget. A long message, such as one quoting an invalid `filter_regex`, is cut in the middle and keeps the reason.
+- Shell replies account for long and escaped JSON-RPC request IDs. Argument errors retain the cause even when an invalid `filter_regex` is too long to quote. If a cached page would overflow, retry the same cursor with a shorter ID.
+- Plugin verification distinguishes the active rollback copy from older binary backups. Retired tools now point to their replacements in tool selection errors and schema help.
 - Edit errors highlight the first mismatch, show context for ambiguous matches in the same function and distinguish duplicate file creation requests.
 - Search respects byte limits even when files grow during a read. PowerShell searches retain interpolation in expandable here-strings and exclude individual matches outside the requested scope.
 - Makefile detection, file type filters and outlines agree on file names, assignments and `define` blocks.
@@ -40,7 +45,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Refreshing Antigravity read-only settings preserves the workspace and working directory used to resolve relative paths.
 
 ### Security
-- Plugin sync verifies destination identities and guards installation directory boundaries for both hosts.
+- Plugin sync verifies the Antigravity installation directory's identity and keeps managed updates within its boundaries.
 - Windows builds restrict static DLL lookup to System32. Release checks verify the executable's dependent load flags.
 - Windows named pipes used for the workspace broker, process I/O and locks now explicitly set the current user as owner and restrict access to that user.
 

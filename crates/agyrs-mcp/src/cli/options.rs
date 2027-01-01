@@ -403,8 +403,12 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--exportedOnly" | "--exported_only" if subcmd == "outline" => {
             Some("Hint: use '-e' / '--exported'.")
         }
-        "--exportedOnly" | "--exported_only" if subcmd == "analyze" => {
-            Some("Hint: use '--exported-only' or '--all-symbols'.")
+        "--exportedOnly" | "--exported_only" | "--exported-only" | "--all-symbols"
+            if subcmd == "analyze" =>
+        {
+            Some(
+                "Hint: analyze has no export filter. Use 'agyrs outline --exported <PATH>' for exported symbols.",
+            )
         }
         "--skeletonFallback" | "--skeleton_fallback" if subcmd == "read" => {
             Some("Hint: use '--skeleton-fallback'.")
@@ -416,7 +420,7 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
             Some("Hint: use '--dry-run'.")
         }
         "--read-only" if subcmd == "apply" => Some(
-            "Hint: use '--dry-run' to preview edits without modifying disk, or '--read-only-dir <DIR>' to guard a directory.",
+            "Hint: use '--dry-run' to preview edits without committing them, or '--read-only-dir <DIR>' to guard a directory.",
         ),
         "--bestEffort" | "--best_effort" if subcmd == "apply" => Some("Hint: use '--best-effort'."),
         "--showDiff" | "--show_diff" if subcmd == "apply" => Some("Hint: use '--show-diff'."),
@@ -1064,6 +1068,15 @@ mod tests {
 
     #[test]
     fn option_hints_respect_command_specific_flags() {
+        for flag in [
+            "--exportedOnly",
+            "--exported_only",
+            "--exported-only",
+            "--all-symbols",
+        ] {
+            let error = unknown_option_error("analyze", flag);
+            assert!(error.stderr.contains("agyrs outline --exported <PATH>"));
+        }
         for flag in ["--fromDeps", "--from_deps"] {
             let analyze = unknown_option_error("analyze", flag);
             assert!(analyze.stderr.contains("--from-deps"));

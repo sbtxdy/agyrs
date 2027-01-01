@@ -112,9 +112,9 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              \n\
              Options:\n\
                --cwd <DIR>              Base directory for relative paths (default: current dir)\n\
-               --view <VIEW>            Output view: auto (default: standard for files, names for dirs) | names | standard\n\
+               --view <VIEW>            auto (default) | names | standard. Any directory defaults the entire batch to names and exported symbols\n\
                -k, --kinds <KINDS>      Filter by comma-separated symbol kinds (alias: --type; e.g. struct,enum,fn,method)\n\
-                                        callable includes functions and methods. Use param for PowerShell parameters.\n\
+                                        callable includes functions and methods. Rust impl members use fn. Use param for PowerShell parameters.\n\
                -f, --filter <STR>       Filter by name/detail, Parent.member/Parent::member, or /regex/\n\
                -s, --symbol <NAMES>     Exact symbol filter (repeatable/CSV; supports Parent::member; mutually exclusive with --filter)\n\
                -e, --exported           Show exported/public symbols only\n\
@@ -132,8 +132,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
             "Usage: agyrs changes [--target LABEL] [--session-id ID] [--cwd DIR]\n\
              Read task evidence from a resident `agyrs mcp --ipc` session. Never runs commands.\n\
              --target LABEL           Checkpoint label, transaction ID, last or initial (default)\n\
-             --result-offset N        Next row from cursor.arguments\n\
-             --expected-rev REV       Evidence revision from the same cursor\n\
+             --result-offset N        Next row from result_offset or cursor.arguments\n\
+             --expected-rev REV       Pass expected_rev from the same response\n\
              --resume                 Brief handoff with read coverage and a full-detail cursor\n\
              --read-coverage          Include source ranges read, unread or changed\n\
              --session-id ID          Optional checkpoint session scope ID\n\
@@ -181,7 +181,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --cwd <DIR>              Repository root (default: current dir)\n\
                --max-chars <N>          Character budget within max-bytes\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
-               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --timeout <SEC>          Request budget in seconds (1..=600, default: 150). Static analysis uses 5..=300 seconds\n\
                --json-file <FILE>       Read JSON payload from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
@@ -215,7 +215,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --preview-lines <N>      Show up to N leading lines of one plain path, omitted names and a cursor\n\
                --max-chars <N>          Character budget within max-bytes (minimum: 64)\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
-               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --timeout <SEC>          IPC call budget in seconds (1..=600, default: 150). Local file reads have no deadline\n\
                --json-file <FILE>       Read JSON payload ({slices,...} or array) from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
@@ -228,7 +228,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                     agyrs search --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
              Search text, paths, read-only Git, symbols or Tree-sitter patterns. Supports 1..=20 parallel queries via JSON.\n\
-             Replay search cursor.arguments as JSON with result_offset and expected_rev.\n\
+             If [next page] appears, repeat the same single query via --json-stdin with result_offset and expected_rev beside queries. Otherwise narrow the search.\n\
              For `-t git`, place options before <GIT_SUBCOMMAND> (or pass `--` to forward everything verbatim;\n\
              trailing `--cwd`/`--max-chars`/`--max-bytes`/`--timeout`/`--no-ipc` before `--` are also accepted).\n\
              \n\
@@ -236,7 +236,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --fuzzy                  Rank paths by basename, contiguous text and word initials (top 5, MCP fuzzy defaults to 10).\n\
                                         Supports --path, --max-results, --max-depth and --include-ignored.\n\
                -t, --type <KIND>        text (default) | regex | glob | git | fuzzy | symbol (name, path, docs) | ast\n\
-               --language <LANG>        Required for ast (rs/js/ts/tsx/py/go/c/cpp/ps1/java/bash, cs in full builds).\n\
+               --language <LANG>        Required for ast (rs/js/ts/tsx/py/go/c/cpp/ps1/java/bash/cs).\n\
                                         'pair($X,$X)' matches equal nodes, $_ any node, $$$ARGS a list. Half-open UTF-8 bytes on LF text.\n\
                -p, --path <PATH>        Restrict search to file or subdirectory\n\
                -g, --glob <EXPR>        Glob filter (repeatable; supports !exclusions)\n\
@@ -248,7 +248,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -i, --ignore-case        Case-insensitive matching (default for glob)\n\
                -s, --case-sensitive     Case-sensitive matching (default for text/regex)\n\
                -U, --multiline          Enable multiline matching\n\
-               -C, --context <N>        Context lines around matches (0..=20)\n\
+               -C, --context <N>        Text/regex context lines (0..=20)\n\
                --max-results <N>        Max matches/files per query (1..=200, default: 40)\n\
                --max-line-chars <N>     Max chars per displayed line (80..=2000)\n\
                --include-ignored        Search ignored directories (dist/build/target/.gitignore)\n\
@@ -257,7 +257,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -w, --word               Whole ASCII identifier matching (text and regex)\n\
                --enclosing              Annotate AST enclosing symbols and def/ref counts\n\
                --role <ROLE>            Filter AST enclosing role: all (default) | def | ref\n\
-               --definition-body        Include short definitions and their edit revision\n\
+               --definition-body[=bool] Preview short definitions and their edit revision in text/regex content results. Set false to skip automatic previews\n\
                --exclude-tests          Skip conventional test files (inline tests remain)\n\
                --no-comments            Exclude matches inside AST comments\n\
                --no-strings             Exclude matches inside AST string literals\n\
@@ -284,7 +284,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Use hunks for partial edits. Set allow_truncation:true on that JSON edit for an intentional full replacement.\n\
              Each entry accepts expected_rev from read/apply. A single-file diff in patch (prefer count-free @@ or @@ <anchor>, optional ignore_indentation) replaces hunks[].\n\
              Single-hunk entries may flatten {path,target,replacement,...} in place of hunks[].\n\
-             All hunks match against original file content; regex replacements support $1 and \\1.\n\
+             All hunks match the original content. Use $1 or \\1 for regex groups. A valid $1-style reference keeps backslashes literal.\n\
              Hunk modes: end_target replaces a whole-line range; insert=before|after inserts whole lines.\n\
              JSON edits[].ast requires pattern and replacement ($X). Language defaults to the file type.\n\
              Supply expected_rev on the edit. AST rewrites enforce strict revisions and syntax checks.\n\
@@ -304,19 +304,19 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --target <TEXT>          Literal text to locate in the file\n\
                --replacement <TEXT>     Replacement text (use --replacement= for empty)\n\
                --cwd <DIR>              Override workspace root (default: JSON cwd or current dir)\n\
-               --dry-run                Validate and plan without modifying disk\n\
+               --dry-run                Plan without committing edits. --preview-format runs project code and may have side effects\n\
                --plan-id <ID>           Bind to dry run. Same resident session may omit cached edits for 5 min\n\
-               --preview-format         With --dry-run --format, execute formatter to bind final bytes\n\
+               --preview-format         Use with --dry-run --format to bind formatted bytes. Commit with --format --plan-id ID, omitting both preview flags\n\
                --auto-mark              Mark first-write before the first resident write in this session\n\
-               --best-effort            Commit valid files even if others fail\n\
+               --best-effort            Commit valid files even if others fail. A partial write skips verification and exits 1\n\
                --show-diff              Include compact unified diff in output\n\
                --format                 Run project formatter on planned writes before commit\n\
                --session-id <ID>        Optional checkpoint session scope ID\n\
                --syntax-check <MODE>    Pre-commit AST syntax check: warn (default) | strict | off\n\
                --no-syntax-check        Shorthand for --syntax-check off\n\
-               --rollback-on-verify-fail Atomically roll back edits if inline --verify fails\n\
+               --rollback-on-verify-fail Attempt rollback if synchronous --verify fails. Check effects and disk on rollback errors\n\
                --strict-rev             Reject stale expected_rev and keep literal edits inside the requested line range\n\
-               --verify <CMD>           Run post-commit verify command (exit 0 once edits commit; check PASS/FAIL)\n\
+               --verify <CMD>           Run post-commit. A failed check alone returns 0 if edits stay applied. Check PASS/FAIL and effects\n\
                --verify-record          Record synchronous verify for verify-delta\n\
                --verify-cwd <DIR>       Working directory for --verify (requires --verify; confined to --cwd / writable dirs)\n\
                --verify-shell <SHELL>   Verify using bash, pwsh, or python\n\
@@ -337,8 +337,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
         "verify" => Some(
             "Usage: agyrs verify [OPTIONS] [--] <COMMAND...>\n\
              \n\
-             Executes a shell command with CI=1 NO_COLOR=1 (Git Bash on Windows), captures up to 8 MiB,\n\
-             folds noisy passing build output, and extracts failing lines within a strict byte budget.\n\
+             Defaults CI and NO_COLOR to 1 if unset. Windows uses Git Bash or falls back to cmd.exe.\n\
+             The verifier captures up to 8 MiB, folds passing build output and extracts failures within the byte budget.\n\
              Returns exit 0 on PASS, exit 1 on FAIL/TIMEOUT/ERROR.\n\
              \n\
              Options (must appear before <COMMAND>):\n\
@@ -369,7 +369,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --cwd <DIR>              Repository root (default: current dir)\n\
                --max-chars <N>          Character budget within max-bytes\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
-               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --timeout <SEC>          Request budget in seconds (1..=600, default: 150). Static analysis uses 5..=300 seconds\n\
                --json-file <FILE>       Read JSON payload from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
@@ -391,7 +391,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --cwd <DIR>              Repository root (default: current dir)\n\
                --max-chars <N>          Character budget within max-bytes\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
-               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --timeout <SEC>          Request budget in seconds (1..=600, default: 150). Static analysis uses 5..=300 seconds\n\
                --json-file <FILE>       Read JSON payload ({paths,...} or string array) from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
@@ -413,7 +413,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --cwd <DIR>              Repository root (default: current dir)\n\
                --max-chars <N>          Character budget within max-bytes\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
-               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --timeout <SEC>          Request budget in seconds (1..=600, default: 150). Static analysis uses 5..=300 seconds\n\
                --json-file <FILE>       Read JSON payload ({symbol,...}) from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
@@ -450,7 +450,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --cwd <DIR>              Repository root (default: current dir)\n\
                --max-chars <N>          Character budget within max-bytes\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
-               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --timeout <SEC>          Request budget in seconds (1..=600, default: 150). Static analysis uses 5..=300 seconds\n\
                --json-file <FILE>       Read JSON payload from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
@@ -465,8 +465,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Options:\n\
                --path <FILE>            Target file containing the symbol (<PATH>)\n\
                --line <N>               1-based line number of the symbol\n\
-               --character <N>          0-based UTF-16 character column within the line\n\
-               --symbol <NAME>          Symbol name to resolve when --line/--character are omitted\n\
+               --character <N>          0-based UTF-16 column with --line. Omit --symbol\n\
+               --symbol <NAME>          Symbol name, optionally restricted by --line\n\
                --new-name <NAME>        Replacement identifier (<NEW_NAME>)\n\
                --dry-run                Preview planned rename edits without modifying files\n\
                --show-diff              Include unified diff preview\n\
@@ -484,7 +484,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --session-id <ID>        Checkpoint session scope ID\n\
                --cwd <DIR>              Workspace root (default: current dir)\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
-               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --timeout <SEC>          Call budget in seconds (1..=600, default: 150). LSP capped at 150s, individual queries at 120s or less\n\
                --json-file <FILE>       Read JSON payload from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC\n\
@@ -502,7 +502,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              [--mode static|warm|auto|required] [--timeout-ms 1..120000] [--type-hints]\n\
              Static skips LSP, warm borrows a ready server. Auto (default) and required may start it.\n\
              The LSP budget includes startup. Required fails without semantic evidence.\n\
-             [--max-results N] [--max-chars N]. Explicit warmup: agyrs inspect --path FILE --warmup.\n\
+             [--max-results N] [--max-chars N]. Explicit warmup: agyrs inspect --path FILE --warmup. Reuse requires resident IPC.\n\
              Or pass --json-stdin / --json-file FILE. Use --cwd DIR to select the workspace.\n\
              Definition, hover, implementations, callers and Tier-1 tests. Lines start at 1, UTF-16 columns at 0.",
         ),
@@ -516,7 +516,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
             "Usage: agyrs diagnostics [OPTIONS] [PATHS...]\n\
                     agyrs diagnostics --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
-             Queries lazy LSP diagnostics (Git dirty files if omitted; Tree-sitter syntax fallback).\n\
+             Queries lazy LSP diagnostics (Git dirty files if omitted, Tree-sitter syntax fallback). Check skipped paths before relying on zero issues.\n\
              \n\
              Options:\n\
                -p, --path <FILE>        Target file (repeatable; or positional)\n\
@@ -525,7 +525,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --max-chars <N>          Character budget within max-bytes (64..=200000)\n\
                --cwd <DIR>              Workspace root\n\
                --max-bytes <N>          UTF-8 byte ceiling\n\
-               --timeout <SEC>          Timeout budget in seconds\n\
+               --timeout <SEC>          Call budget in seconds (1..=600). LSP capped at 150s, individual queries at 120s or less\n\
                --json-file <FILE>       Read JSON payload from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC\n\
@@ -541,7 +541,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Options:\n\
                --path <FILE>            Locate the symbol in this file. Use --scope to limit results.\n\
                --line <N>               1-based line number\n\
-               --character <N>          0-based UTF-16 column\n\
+               --character <N>          0-based UTF-16 column with --line. Omit --symbol\n\
                --symbol <NAME>          Symbol name (required without a line or if fallback cannot infer it)\n\
                --include-declaration[=bool] Include declaration (default: true)\n\
                --max-results <N>        Max references (1..=200, default: 60)\n\
@@ -551,7 +551,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --max-chars <N>          Character budget within max-bytes (64..=200000)\n\
                --cwd <DIR>              Workspace root\n\
                --max-bytes <N>          UTF-8 byte ceiling\n\
-               --timeout <SEC>          Timeout budget in seconds\n\
+               --timeout <SEC>          Call budget in seconds (1..=600). LSP capped at 150s, individual queries at 120s or less\n\
                --json-file <FILE>       Read JSON payload from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC\n\
@@ -560,7 +560,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
         "lsp" => Some(
             "Usage: agyrs lsp [status|warmup|restart|stop] [--language <LANG>] [--path <PATH>]\n\
              \n\
-             Bare 'agyrs lsp stop' stops all servers in this proxy.\n\
+             Bare 'agyrs lsp stop' stops all servers in this proxy. Pass scope flags directly. JSON input is unsupported.\n\
+             Only a resident IPC server retains a warmed language server after this command exits.\n\
              Stopping by directory requires --language, e.g. agyrs lsp stop --path . --language rust\n\
              \n\
              Options:\n\

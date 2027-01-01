@@ -108,21 +108,21 @@ The preview should show one replacement and zero modified files. To preview edit
 
 For a real change over MCP, stay in the same session and pass the absolute workspace `cwd` wherever supported.
 
-1. Use `checkpoint` to mark a baseline before editing. Use the source `rev` from a complete search body or `read_slices` as `expected_rev`. Reserve `view_rev` for comparing reports.
+1. Mark the baseline with `checkpoint` using `{"action":"mark","label":"before"}`. Use the source `rev` from a complete search body or `read_slices` as `expected_rev`. Reserve `view_rev` for comparing reports.
 2. Preview `apply_edits` with `dry_run:true`, `show_diff:true` and `strict_rev:true`. For supported code, use `syntax_check:"strict"` to block new syntax errors.
-3. Review the diff. To apply it, send `plan_id` with the same edits and options, omitting `dry_run`. If the source changed, read it again and preview a fresh plan. For a trusted Node test, use [preverify and candidate_id](docs/configuration.md#preverification) to check both copies before writing. Use a workspace root with ordinary files. Linked Git worktrees and submodules with a `.git` file are unsupported.
+3. Review the diff. To apply it, send `plan_id` with the same edits and options, omitting `dry_run`. To preview formatted bytes, add `format:true` and `preview_format:true` only for a trusted formatter. It runs during preview and may have side effects. Keep `format:true` and omit both preview flags on commit. If the source changed, read it again and preview a fresh plan. For a trusted Node test, use [preverify and candidate_id](docs/configuration.md#preverification) to check both copies before writing. Use a workspace root with ordinary files. Linked Git worktrees and submodules with a `.git` file are unsupported.
 4. Inspect `write`, `verify` and `rollback` separately. Inline verification runs after writing. For synchronous checks, set `rollback_on_verify_fail:true` to request rollback on failure.
-5. Use `changes` to review the result. To undo, preview `checkpoint` rollback and confirm with the returned `plan_rev`. A label undoes transactions after that mark. `last` undoes the most recent transaction.
+5. Review the result with `changes` using `{"target":"before"}`. Omitting `target` selects `initial`. To undo, preview `checkpoint` rollback and confirm with the returned `plan_rev`. A label undoes transactions after that mark. `last` undoes the most recent transaction.
 
 ### Check a fix
 
 In the source checkout, run this focused check before and after a change. Keep the same workspace, session and private data directory.
 
 ```powershell
-agyrs verify --record --session-id dev -- cargo test -p agyrs-core invalidate_paths
+agyrs verify --record --session-id dev -- cargo test -p agyrs-core
 ```
 
-After the second run, use `agyrs verify-delta --session-id dev --json`. Check `verify` for the command outcome and `tests` for test execution. `complete` describes the coverage of the comparison. `tests:"zero"` means no tests ran.
+After the second run, use `agyrs verify-delta --session-id dev --json`. Check `state` first. When it is `compared`, `summary.complete` describes the coverage of the comparison. A test-name filter can leave `state` at `incomplete` and `summary` null even if the command passes. `verify` reports the recorded check status. For `incomplete` or `stale`, consult the original receipt and command exit code. A successful `verify-delta` exit only confirms the query ran. Check `tests` for test execution. `tests:"zero"` means no tests ran.
 
 ## Tool reference
 
@@ -153,7 +153,7 @@ Set these options before starting the server. The [configuration reference](docs
 
 | Setting | Effect |
 | --- | --- |
-| `AGYRS_LSP_DISABLE=1` | Keep language servers off. `rename_symbol` and `code_actions` require a server. |
+| `AGYRS_LSP_DISABLE=1` | Disable language servers at startup. Add `--no-ipc` for a static-only CLI call. `rename_symbol` and `code_actions` require a server. |
 | `AGYRS_INDEX_DISK_CACHE=0` | Disable disk index reuse. The default cache can contain source code. |
 | `AGYRS_MAX_INLINE_BYTES` | Set the reply size limit in bytes. Keep it within the client's limit. |
 | `AGYRS_SHELL_SCRUB_ENV=1` | Filter inherited variables. Use `-ScrubEnv` for Antigravity. |

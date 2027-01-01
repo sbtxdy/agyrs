@@ -5,8 +5,8 @@ Change the environment of the process **starting agyrs**, then restart it. Use `
 
 - **Antigravity** · Use the [installer options](../plugin/README.md) or the `mcpServers.agyrs.env` block in `mcp_config.json`. [New install defaults](../plugin/mcp_config.template.json) can differ from preserved settings.
   优先用安装参数，或编辑已安装的服务环境。升级时保留的配置可能与新装默认值不同。
-- **CLI / custom MCP** · Set variables for that process. Hooks run separately from MCP.
-  独立命令和自管服务按进程设值。钩子有自己的运行环境。
+- **CLI / custom MCP** · Set variables for that process. Hooks run separately from MCP. To share session history and discovery, set the same `AGYRS_PLUGIN_DATA` and `AGYRS_IPC_DIR` overrides in each process, including hooks.
+  独立命令和自管服务按进程设值。钩子有自己的运行环境。自定义数据目录或 IPC 目录时，钩子、MCP 和需要复用会话的 CLI 应使用相同路径。
 
 ## MCP tool loading / MCP 工具加载
 
@@ -19,8 +19,8 @@ Run `agyrs schema --manifest` to inspect the version 2 tool manifest. `profiles.
 
 ## Common overrides / 常用设置
 
-To try static analysis only, run `$env:AGYRS_LSP_DISABLE = "1"` in a new PowerShell window and launch `agyrs` there. Close that window to discard the override.
-要试用纯静态分析，在新的 PowerShell 窗口设置上述变量，再从同一窗口运行 `agyrs`。关掉窗口后设置即失效。
+To try static analysis only, run `$env:AGYRS_LSP_DISABLE = "1"` in a new PowerShell window and add `--no-ipc` to the CLI call, for example `agyrs diagnostics --no-ipc src/main.rs`. A resident server uses its own environment. To disable LSP there, set the variable before restarting that server.
+要试用纯静态分析，在新的 PowerShell 窗口设置上述变量，再给 CLI 查询加 `--no-ipc`，避免复用已启动的语言服务。常驻服务读取自己的环境，需在服务启动前设置变量并重启。
 
 | Variable / 变量 | Effect and default | 用途与默认值 |
 | --- | --- | --- |
@@ -28,6 +28,10 @@ To try static analysis only, run `$env:AGYRS_LSP_DISABLE = "1"` in a new PowerSh
 | `AGYRS_INDEX_DISK_CACHE` | Private full indexes and single-root call graph snapshots use disk by default. `0` disables both. | 默认在私有目录缓存完整索引和单工作区调用图快照。设为 `0` 同时关闭两者。 |
 | `AGYRS_MAX_INLINE_BYTES` | UTF-8 limit, 1,024–65,536 bytes. Antigravity defaults to 10,200, generic clients to 9,800. Stay within your client’s limit. | 内联字节上限，取值 1,024–65,536。Antigravity 默认 10,200，通用客户端默认 9,800。请勿超过客户端限制。 |
 | `AGYRS_READ_EXPAND` | With an explicit Antigravity limit above 24 KiB, `1` lets `read_slices` target 24 KiB and use the remaining space for a complete result. Defaults to on only with `AGYRS_OUTPUT_PROFILE=adaptive`. | 仅当 Antigravity 显式上限超过 24 KiB 时生效。设为 `1` 后，读取目标为 24 KiB，完整结果可用至显式上限。自适应模式默认开启，设为 `0` 可关闭。 |
+
+Shell replies count the JSON-escaped request ID and protocol fields toward the inline limit. Use short IDs, especially at the 1 KiB minimum. If an ID leaves too little space for a receipt, the server rejects the request before starting or stopping a process. If even the rejection cannot fit with the original ID, it returns `id:null`. For a page retry, send the same `result_cursor` on the original connection with a shorter ID.
+
+Shell 响应的内联预算包含 JSON 转义后的请求 ID 和协议字段。上限设为 1 KiB 时尤其建议用短 ID。若剩余空间不足以返回回执，服务会在启动或停止进程前拒绝请求。若拒绝消息带上原 ID 仍会超限，响应会使用 `id:null`。续页时若提示缩短 ID，请在原连接上用较短的 ID 重试同一个 `result_cursor`。
 
 ## Preverification
 
@@ -57,6 +61,9 @@ Include `preverify.test` in `inputs`. The test path must end in `.mjs`, fit with
 
 List the unchanged test and its local dependencies using exact workspace-relative paths with forward slashes. Edit targets and rename destinations are included automatically. Use up to 24 ordinary, visible, non-ignored files, each at most 8 MiB. The two versions, resident request and evidence must fit 16 MiB. Avoid links, alternate streams and credential files. The timeout is per run (1–150 seconds, default 60), subject to the overall MCP deadline. Omit `verify`, `best_effort` and `plan_id`. Formatting requires both `format:true` and `preview_format:true`. Use Go or include the adjacent `rustfmt.toml` with an explicit edition for Rust.
 用正斜线和磁盘上的准确拼写列出测试文件和本地依赖，路径相对工作区。测试文件必须保持不变。编辑目标和重命名目的地会自动计入。合计最多 24 个普通文件，单文件最多 8 MiB，前后两份内容、缓存请求和证据合计最多 16 MiB。请避开隐藏或忽略路径、链接、备用数据流和凭据文件。每次测试超时为 1–150 秒，默认 60 秒，整个请求还受 MCP 总时限约束。省略 `verify`、`best_effort` 和 `plan_id`。需要格式化时同时传 `format:true` 和 `preview_format:true`，仅支持 Go 和 Rust。Rust 需在输入中列出源文件同目录下明确指定 edition 的 `rustfmt.toml`。
+
+The evidence JSON must fit within 10,000 bytes and leave at least 1,024 bytes free in the inline response budget. Setting `AGYRS_MAX_INLINE_BYTES=1024` prevents authorization. If the client supports a larger budget, adjust it and restart the server.
+证据 JSON 最多 10,000 字节，内联响应预算还要额外留出 1,024 字节。把预算设为 1,024 字节将无法签发 `candidate_id`。如客户端支持更大的响应，可提高预算并重启服务。
 
 Review the diff and both test summaries. The server runs the original and proposed bytes in separate private directories. Only a passing candidate with matching test coverage receives a single-use `candidate_id`. An existing failure can be fixed. Empty, skipped-only or incomplete runs cannot authorize a write. The evidence covers only the listed inputs and the trusted test.
 服务在两份独立私有目录中分别测试原始内容和候选内容。核对差异和两组测试摘要。允许修复已有失败，只有测试集合一致且候选通过才返回一次性 `candidate_id`。零执行、全部跳过或报告不完整都不能授权写入。结论只覆盖声明的文件和本次可信测试。
@@ -109,7 +116,7 @@ Configure these on the process that uses them.
 | Edits | `AGYRS_READ_ONLY_DIRS`, `AGYRS_WRITABLE_DIRS` | Protect directories or grant specific existing roots. Separate absolute paths with `;` on Windows. 用分号分隔只读目录或额外可写目录，优先小范围授权。 |
 | Edits | `AGYRS_ALLOW_OUTSIDE_CWD` | Off. Broadens edit and verification scope. Prefer `--writable-dir`. 默认关闭，会扩大编辑和验证目录范围，优先指定可写目录。 |
 | Edits | `AGYRS_CHECKPOINT_MAX_BYTES` | Session checkpoint budget in bytes, 128 MiB by default (16 MiB–1 GiB). 会话检查点预算，按字节填写。 |
-| Verification | `AGYRS_VERIFY_COMMANDS` | Auto-record exact non-login Bash checks without stdin, e.g. `{"D:/app":["cargo test"]}`. Explicit `verify_record` wins. 仅自动记录匹配的验证，不会主动执行命令。 |
+| Verification | `AGYRS_VERIFY_COMMANDS` | For single `exec` calls (including CLI), match the resolved workspace root and exact non-login Bash command without stdin, e.g. `{"D:/app":["cargo test"]}`. Explicit `verify_record` wins. 只自动记录匹配的单条命令，不主动执行命令，也不适用于 `exec_batch` 和 `job_start`。 |
 | Index | `AGYRS_MAX_ENGINE_BYTES`, `AGYRS_WATCHER_IDLE_SECS` | Cache budget 512 MiB (16 MiB–4 GiB), idle watch release after 180 s. 缓存预算按字节填写，空闲监听回收时间填正整数秒。 |
 | LSP | `AGYRS_LSP_RUST_BIN`, `AGYRS_LSP_TS_BIN`, `AGYRS_LSP_PYTHON_BIN`, `AGYRS_LSP_GO_BIN`, `AGYRS_LSP_CPP_BIN` | Override discovery with trusted executables. C/C++ requires an absolute path and stops on an invalid override. 默认自动查找，请只指定可信程序。C/C++ 必须用有效绝对路径。 |
 | LSP | `AGYRS_LSP_START_TIMEOUT_SECS`, `AGYRS_LSP_QUERY_TIMEOUT_SECS` | Start 35 s (Rust 60 s, up to 90 s with progress), query 15 s. Overrides 1–120 s, subject to caller deadlines. 启动和查询可分别设为 1–120 秒，仍受调用方时限约束。 |
@@ -135,6 +142,8 @@ Set `AGYRS_WORKSPACE_BROKER=0` to disable sharing. Turning off the session liste
 
 - The Codex plugin is retired. Disable old plugin copies separately. Sync leaves the marketplace, cached plugin and private data untouched. For a manual MCP connection, remove `AGYRS_HOST_PROFILE=codex` and the `hook-codex` hooks. Unrecognized MCP clients use `generic`.
   Codex 插件已退役。请单独停用旧插件，同步不会清理旧市场、缓存副本或私有数据。手动连接 MCP 时移除上述专属配置和钩子，未识别的客户端将使用通用配置。
+- Use bare tool names in CLI commands such as `agyrs schema inspect`. Remove the old `mcp__agyrs__` prefix and the obsolete `AGYRS_OUTPUT_DEDUP` and `AGYRS_CODEX_PATCH_RECEIPT` settings. To select a checkpoint session explicitly, use `AGYRS_SESSION_ID`. agyrs no longer reads `CODEX_THREAD_ID`.
+  CLI 使用不带前缀的工具名，如 `agyrs schema inspect`。移除旧的 `mcp__agyrs__` 前缀和上述两项废弃设置。需要指定检查点会话时请设置 `AGYRS_SESSION_ID`，agyrs 已不再读取 `CODEX_THREAD_ID`。
 - The retired `AGYRS_NATIVE_SCAN`, `AGYRS_INDEX_USN`, `AGYRS_INDEX_SHARED` and `AGYRS_NATIVE_WATCH` switches are ignored and should be removed from host configurations. Standard scanning, `notify` directory watching and snapshot validation apply automatically. Existing `index-usn` cursors are left intact.
   `AGYRS_NATIVE_SCAN`、`AGYRS_INDEX_USN`、`AGYRS_INDEX_SHARED` 和 `AGYRS_NATIVE_WATCH` 已退役，不应继续出现在宿主配置中。统一使用常规扫描、`notify` 目录监听、重扫恢复和文件校验，已有 USN 游标原样保留。
 - Use `AGYRS_BASH` in place of its deprecated alias `AGYRS_SHELL_BASH`. Remove `AGYRS_SHELL_DIRECT_SPAWN` and use `program` with `args` for native execution. Retired `AGYRS_SHELL_RISKY` and `AGYRS_SHELL_REDACT_OUTPUT` have no effect.

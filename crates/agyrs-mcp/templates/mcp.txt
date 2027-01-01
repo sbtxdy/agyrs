@@ -3,7 +3,7 @@ Usage: agyrs mcp [--profile all|code|code+verify|shell] [--tools CSV] [--eager-t
 Runs the unified Windows MCP JSON-RPC stdio server (NDJSON + Content-Length framing).
 Supports both MCP 2026-07-28 (`server/discover`) and 2025-era (`initialize`) clients.
 Equivalent to invoking `agyrs` with no subcommand.
-AGYRS_HOST_PROFILE=antigravity|generic overrides client detection for output and eager defaults, not permissions.
+AGYRS_HOST_PROFILE=antigravity|generic selects the host output and metadata format. Permissions are unchanged.
 AGYRS_MAX_INLINE_BYTES overrides the host budget (Antigravity 10200, generic 9800).
 
 Options:
@@ -11,7 +11,7 @@ Options:
                          The all profile enables 15 tools by default. Its four job_* tools are opt-in.
 --tools <CSV>            Replace the profile defaults with a comma-separated selection from:
 {tools_csv}
---eager-tools <CSV|none> Comma-separated subset of eager tools (or `none`)
+--eager-tools <CSV|none> Select enabled names for eager metadata, or none. Antigravity loads from tools.*.eager in mcp_config.json.
 --read-only              Expose only read-only tools (annotations.readOnlyHint == true)
 --read-only-dir <DIR>    Forbid apply_edits mutations under DIR (repeatable; or set AGYRS_READ_ONLY_DIRS)
 --writable-dir <DIR>     Allow edits under an additional existing directory (repeatable; or set AGYRS_WRITABLE_DIRS)
