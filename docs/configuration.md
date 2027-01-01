@@ -25,7 +25,7 @@ To try static analysis only, run `$env:AGYRS_LSP_DISABLE = "1"` in a new PowerSh
 | Variable / 变量 | Effect and default | 用途与默认值 |
 | --- | --- | --- |
 | `AGYRS_LSP_DISABLE` | `1` disables on-demand language servers and the Broker. Static reads remain available. Semantic edits need LSP. | 默认按需启动。设为 `1` 后仍可静态查询，无法做依赖语言服务的编辑，也会关闭 Broker。 |
-| `AGYRS_INDEX_DISK_CACHE` | Private full indexes and single-root call graph snapshots use disk by default. `0` disables both. | 默认在私有目录缓存完整索引和单工作区调用图快照。设为 `0` 同时关闭两者。 |
+| `AGYRS_INDEX_DISK_CACHE` | Full indexes and single-root call graphs use private disk snapshots by default. Explicit `1` also lets scoped searches reuse a full V2 snapshot. `0` disables both caches. | 默认在私有目录缓存完整索引和单根工作区的调用图快照。显式设为 `1` 后，限定范围的搜索也可复用已有的完整 V2 快照。设为 `0` 同时关闭两种缓存。 |
 | `AGYRS_MAX_INLINE_BYTES` | UTF-8 limit, 1,024–65,536 bytes. Antigravity defaults to 10,200, generic clients to 9,800. Stay within your client’s limit. | 内联字节上限，取值 1,024–65,536。Antigravity 默认 10,200，通用客户端默认 9,800。请勿超过客户端限制。 |
 | `AGYRS_READ_EXPAND` | With an explicit Antigravity limit above 24 KiB, `1` lets `read_slices` target 24 KiB and use the remaining space for a complete result. Defaults to on only with `AGYRS_OUTPUT_PROFILE=adaptive`. | 仅当 Antigravity 显式上限超过 24 KiB 时生效。设为 `1` 后，读取目标为 24 KiB，完整结果可用至显式上限。自适应模式默认开启，设为 `0` 可关闭。 |
 
@@ -94,6 +94,9 @@ These defaults apply to a new unified Antigravity installation.
 **Shell output and logs can contain secrets.** Review or redact them before sharing. The environment filter does not mask command output.
 **命令输出和日志可能含有敏感信息。** 环境清洗不会替换输出中的凭据，外发前请检查并脱敏。
 
+Shell output spills and temporary command scripts use `agyrs-shell` under the system temporary directory. The audit log uses `%LOCALAPPDATA%\agyrs-shell\audit.jsonl`, falling back to `agyrs-shell\audit.jsonl` under the temporary directory. These paths are independent of `AGYRS_PLUGIN_DATA`.
+Shell 将需要转存的输出和临时命令脚本写入系统临时目录下的 `agyrs-shell`。审计日志写入 `%LOCALAPPDATA%\agyrs-shell\audit.jsonl`，未设置或留空 `LOCALAPPDATA` 时改用临时目录下的 `agyrs-shell\audit.jsonl`。这些位置不受 `AGYRS_PLUGIN_DATA` 影响。
+
 Leave session and storage settings to the host unless you need to isolate a session.
 通常由宿主管理会话和存储位置。需要隔离会话时再单独配置。
 
@@ -101,8 +104,8 @@ Leave session and storage settings to the host unless you need to isolate a sess
 | --- | --- |
 | `LOCALAPPDATA`, `USERPROFILE` | Local storage and user home. 本机存储及用户主目录。 |
 | `AGYRS_SESSION_ID` | Explicit session identifier for checkpoint selection. 指定检查点所属会话。 |
-| `AGYRS_IPC_DIR` | Defaults to `%LOCALAPPDATA%\agyrs\ipc`. Custom directories isolate discovery and invalidation. 自定义目录可隔离服务发现和失效通知。 |
-| `AGYRS_PLUGIN_DATA` | Keep caches, checkpoints and spilled results in a private directory outside the workspace. Falls back to `PLUGIN_DATA`, then `%LOCALAPPDATA%\agyrs\data`. 用工作区外的独立私有绝对路径保存缓存、检查点和转存结果。 |
+| `AGYRS_IPC_DIR` | Defaults to `%LOCALAPPDATA%\agyrs\ipc`, then `agyrs-ipc` under the system temporary directory. Custom directories isolate discovery and invalidation. 默认使用本地应用数据目录，缺失时回退到系统临时目录下的 `agyrs-ipc`。自定义目录可隔离服务发现和失效通知。 |
+| `AGYRS_PLUGIN_DATA` | Keep code caches, checkpoints and large query results in a private directory outside the workspace. Falls back to `PLUGIN_DATA`, then `%LOCALAPPDATA%\agyrs\data`. 用工作区外的私有绝对路径保存代码缓存、检查点和超出内联预算的查询结果。依次回退到 `PLUGIN_DATA` 和 `%LOCALAPPDATA%\agyrs\data`。 |
 
 ## Advanced settings / 高级设置
 
@@ -126,7 +129,7 @@ Configure these on the process that uses them.
 | Shell | `AGYRS_SHELL_OUTPUT_ENCODING`, `AGYRS_SHELL_STRIP_ANSI` | Legacy decoding fallback defaults to system detection. ANSI escapes stripped by default. 旧编码默认自动判定，设后者为 `0` 可保留 ANSI 转义。 |
 | Shell | `AGYRS_SHELL_PRESERVE_ENV` | Comma-separated exceptions during scrubbing. `ANTIGRAVITY_*` always stays out. 用逗号分隔清洗例外，不能放行 Antigravity 宿主变量。 |
 | Shell | `AGYRS_SHELL_PATHCONV`, `AGYRS_SHELL_KEEP_WINDOWSAPPS_ORDER` | Enable MSYS path conversion or retain WindowsApps order. Both default off. `MSYS_NO_PATHCONV` can affect conversion when the first flag is unset. 默认关闭，可启用路径转换或保留 WindowsApps 顺序。 |
-| Hooks | `AGYRS_STABLE_PREFIX_ONLY` | Limit startup snapshots to stable fields. Enabled by default for subagents. 省略启动快照中的动态信息，子代理默认开启。 |
+| Hooks | `AGYRS_STABLE_PREFIX_ONLY` | Omit the Git summary from startup snapshots. LSP detection status may still appear. Unset or invalid values default to on for subagents and off otherwise. 跳过启动快照中的 Git 分支、状态和日志，仍可能显示 LSP 检测结果。未设置或值无效时，子代理默认开启，主代理默认关闭。 |
 
 ## Experiments and migration / 实验与迁移
 
@@ -152,12 +155,12 @@ Set `AGYRS_WORKSPACE_BROKER=0` to disable sharing. Turning off the session liste
   `AGYRS_HOT_RELOAD` 以及 `--hot-reload` / `--hot-reload-worker` 参数已退役。插件同步会从保留的宿主配置中主动剥离它们。正在运行的 MCP 进程继续服务到自然退出，新会话加载替换后的二进制。
 - Replace `repo_map` with `analyze(action:"task_context")`, then use `dep_graph` or `quick_outline` for details. The CLI equivalents are `agyrs analyze task_context`, `agyrs dep-graph` and `agyrs outline`.
   原 `repo_map` 调用先用 `task_context` 定位，再按需查依赖或源码大纲。
-- Replace `job_write` and `interactive:true` with one-shot `stdin`. Use `ready.port` for service startup and `wait_for_output` for new output. Remove `ready.text`, `abort_on_text` and `abort_on_error`.
-  任务启动时一次传入标准输入。等待端口用 `ready.port`，等待新输出用 `wait_for_output`。移除上述已退役的文本等待参数。
+- Replace `job_write` and `interactive:true` with one-shot `stdin`. Use `ready.port` for service startup. With `wait_for_output`, each selected stream starts at its current end unless you supply a byte offset to read earlier output. Remove `ready.text`, `abort_on_text` and `abort_on_error`.
+  任务启动时一次传入标准输入。等待端口用 `ready.port`。使用 `wait_for_output` 时，每条选中流默认从当前末尾开始等待。显式传入字节偏移可读取之前的输出。移除上述已退役的文本等待参数。
 - Antigravity sync removes `job_write` and `repo_map` from mixed tool lists. If `--tools` contains only obsolete entries, default sync stops. Select supported tools in `mcp_config.json` before upgrading.
   Antigravity 同步会从混合工具名单中移除 `job_write` 和 `repo_map`。若 `--tools` 中只剩退役项，默认同步会中止。升级前请在 `mcp_config.json` 中选好可用工具。
-- If `job_list` returns a cursor, pass its `result_cursor` alone on the same connection. For multi-job `job_wait` or `job_kill`, `by_input_order:true` means each item and any top-level status/flag array follow `job_ids` in order.
-  作业列表有后续页时，在同一连接上仅传返回的 `result_cursor`。等待或终止多个作业时，若返回 `by_input_order:true`，按请求中 `job_ids` 的顺序对应结果项及可选的顶层状态/标志数组。
+- `job_list` includes finished jobs by default. Use `status:"running"` for active jobs. If it returns a cursor, pass its `result_cursor` alone on the same connection. For multi-job `job_wait` or `job_kill`, `by_input_order:true` means each item and any top-level status/flag array follow `job_ids` in order.
+  作业列表默认包含已结束的作业。只看运行中的作业请传 `status:"running"`。有后续页时，在同一连接上仅传返回的 `result_cursor`。等待或终止多个作业时，若返回 `by_input_order:true`，按请求中 `job_ids` 的顺序对应结果项及可选的顶层状态/标志数组。
 - `exec_batch` rejects `id`, `after`, `after_any`, `inputs`, `raw_file`, `finally`, `mutex`, `reserve_output_bytes` and `resume_id`. Use separate calls for dependent work and `log_read` for omitted output. Shells still expand `$OUT_*` and `$FILE_*` as ordinary variables. agyrs no longer supplies their values.
   批处理仅运行独立命令，上述旧字段会被拒收。依赖步骤请放在同一命令内或分次调用并显式传值。命令中的 `$OUT_*` 和 `$FILE_*` 按普通环境变量解析，可能为空。预览不全时凭 `log_id` 续读。
 - Leave `AGYRS_IPC_ENDPOINT`, `AGYRS_IPC_TOKEN`, `AGYRS_SHELL_COMMAND_SCRIPT` and `AGYRS_SHELL_COMMAND_SOURCE` to the runtime.

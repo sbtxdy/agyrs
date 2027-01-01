@@ -21,11 +21,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Search can include short definition bodies in its results and groups missing bodies into `read_slices` requests. A single-file read without selectors that needs paging now returns a shorter first page.
 
 ### Removed
+- Removed the unused `MAX_ABORT_TEXT_ITEMS` constant from the unpublished `agyrs-shell` crate along with the remaining internal plumbing for retired text waits.
 - Retired the Codex plugin, hooks, host profile and marketplace installer. Default sync installs and verifies Antigravity. Existing Codex packages and private data are left in place. The CLI and generic MCP server remain available.
 - Dropped native Windows ARM64 support. CI, concurrency replay and release packages now target Windows x64 only. Automatic builds reject unsupported targets, and release checks verify both the PE machine type and Rust target.
 - Removed four unlinked architecture diagrams from the documentation and release bundle.
 
 ### Fixed
+- `affected-tests` skips JavaScript and TypeScript scripts whose only test cues are a `main()` call, a throw or a regular expression check. Directory outlines now explain when they include private symbols while keeping the requested filters.
+- LSP code actions identify stale documents correctly. Stopping a server during startup reports an interruption instead of claiming that LSP is disabled.
+- Git searches preserve patches from combined output flags and verbose status even with an explicit line limit. CLI help and tool descriptions clarify result limits, required analysis inputs and how `job_wait` reads earlier output. L3 failure messages now reproduce the check with the same binaries.
 - `apply` rejects missing option values before preview and directory guards. Semantic edits reject conflicting coordinates, and `lsp stop` rejects unsupported JSON scope arguments.
 - `verify_delta` reads checkpoints without pruning saved rollback history. Path-filtered rollback lists the affected transactions. Verification detects test filters inherited through `GOFLAGS`.
 - Search respects `--definition-body=false` and reports unavailable syntax filters. Task context, inspection and diagnostics expose missing or omitted results.
