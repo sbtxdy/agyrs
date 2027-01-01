@@ -106,7 +106,7 @@ fn render_template(
                 return Err("host blocks must stay inside one section");
             }
             include = match heading {
-                "SessionStart snapshot first" => true,
+                "Workspace" => true,
                 "Read-only CLI fallbacks" => [
                     "batch_search",
                     "quick_outline",
@@ -148,7 +148,7 @@ fn render_template(
         return Err("unclosed agyrs host block");
     }
     let description = if tools.is_empty() {
-        Cow::Borrowed("Read the SessionStart workspace snapshot.")
+        Cow::Borrowed("Use the SessionStart workspace snapshot if available.")
     } else {
         Cow::Owned(format!("Usage and safety for {}.", tools.join(", ")))
     };

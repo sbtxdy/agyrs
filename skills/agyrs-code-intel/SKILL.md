@@ -5,76 +5,76 @@ description: Explore code with agyrs batch_search, quick_outline, read_slices, i
 
 # agyrs-code-intel
 
-## SessionStart snapshot first
+## Workspace
 
-- Start with `[agyrs startup snapshot]`. Subagents omit `Git:` and `Diff:`.
-- Pass absolute `cwd` where supported. Read one small known file directly.
-- Checks and LSPs are hints. Hooks keep LSPs idle. Named sessions show external edits, signature drift and warm diagnostics.
-- Replay `cursor.tool` with exact `cursor.arguments` in the same session and `cwd`. `inspect`/`trace` may spill. Restart on drift.
+- Read `[agyrs startup snapshot]` if present. Subagents usually omit `Git:`/`Diff:`.
+- Pass absolute `cwd` where supported. Read small known files directly. Use `rev` for source, `view_rev` for reports.
+- Checks/LSPs are hints. Hooks leave LSPs idle. Named sessions show external edits, signature drift and warm diagnostics.
+- Replay exact `cursor.tool` + `cursor.arguments` in-session at the same `cwd`. Restart on drift.
 
-## `analyze` — Orientation and impact
+## `analyze`
 
-- Callers + tests: `{"action":"task_context","symbol":"name","def_file":"path"}` (file optional). Check binding, role and gaps.
+- `action:"task_context"` + `symbol` (optional `def_file`) finds callers/tests. Check binding, role and gaps.
 <!-- agyrs:host=generic -->
 - All calls: check the symbol and its aliases with `symbol_refs` and `def_file`.
 <!-- agyrs:end -->
-- Fixes: `task_context` + `query` (verb + subject). Neither: map. Retry weak hits by name/file. Same query: `view_rev` → `since_rev`. Edits use file `rev`.
-- Check `scan_complete`, `results_omitted`, `reasons` and truncation. `complete` covers the report or spill read.
-- `affected_tests`: `paths`. `history_impact:true` adds Git co-changes. After edits: `diff_impact` + `with_tests:true`. Zero tests give no coverage.
-- Read-only `patch_impact`: `patch` (`*** Begin Patch` … `*** End Patch`) and optional `with_tests:true`. Join complete blocks with newlines on one base. Check revisions and coverage. P1 → P2 links edited calls before caller display limits. JS/TS checks relative imports, including named aliases, one re-export hop and stale paths. Scan and hint caps still apply. Arity compares simple TypeScript counts only.
-- `dep_graph` maps imports. Entry + two hops: `{"action":"pack_context","paths":["src/main.ts"],"from_deps":2}`. Reuse `[full]`. Fill gaps only (`[skeleton]`, `[omitted]`, truncation).
-- `lsp_status` skips startup. `semantic_refs` and `diagnostics` use LSP with labeled AST fallback. Diagnostics default to 20 dirty files. See `allowed` or `agyrs analyze <action> --help`.
-- `semantic_refs` uses `path` for position and `paths` for scope. One `paths` file (`agyrs analyze semantic_refs --path`) + definition or `line`: workspace-wide. Caller file + `symbol` alone: scoped. CLI scope: `agyrs semantic-refs --scope`.
+- Try `query` (verb + term), then name/file. Omit both for a map. Recheck via `view_rev` → `since_rev`.
+- Check `scan_complete`, `results_omitted`, `reasons`, truncation. `complete` covers report/spill reads.
+- `affected_tests` + `paths` accepts `history_impact:true` for Git co-changes. After edits use `diff_impact` + `with_tests:true`.
+- `patch_impact` previews LF-separated `patch` blocks on one base (`*** Begin Patch` … `*** End Patch`). Check revisions and caps. Optional `with_tests:true`. P1 → P2 links calls before clipping. JS/TS covers relative imports, aliases, one re-export, stale paths and basic TS arity.
+- `dep_graph` maps imports. `pack_context` + `paths` + `from_deps:2` adds two hops. Reuse `[full]`, fill `[skeleton]`/`[omitted]` gaps.
+- `lsp_status` skips startup. `diagnostics` defaults to 20 dirty files. Check unsupported paths and AST fallback before trusting zero issues.
+- `semantic_refs` uses `path` for position, `paths` for scope. With only `paths:[file]`, a definition or `line` searches the workspace. Caller + `symbol` stays scoped. `def_file` pins AST fallback. Pair `line` with `character` or `symbol`.
 
-## `inspect` — Definition & callers
+## `inspect`
 
-`symbol` + optional `path` or file position (1-based line, 0-based UTF-16 column). `mode:"static"`: definitions, callers and tests without LSP. Hover/implementations: `warm` (ready), `auto` (default, lazy + fallback), `required`. `timeout_ms`, `type_hints:true`. Preheat: `warmup:true` + `path`.
+Use `symbol` (optional `path`) or 1-based line + 0-based UTF-16 column. `mode:"static"` finds definitions, callers and tests. For hover/implementations use `warm`, `auto` (default, lazy) or `required`. Tune `timeout_ms`/`type_hints`. Preheat via `warmup:true` + `path`.
 
-## `batch_search` — Locate candidates
+## `batch_search`
 
 <!-- agyrs:host=antigravity -->
 - All calls: search for the symbol and its aliases, skip impact.
 <!-- agyrs:end -->
-- Batch topic globs (`**/*term*`) and literal `text`. Use paths to find the module, then plain terms before guessing names.
-- Repo/dir `text`/`regex` default to `queries[].context_lines:0`. Files `{"queries":[{"type":"glob","pattern":"**/*"}]}`.
-- `fuzzy` ranks paths (default 10), `symbol` ranks definitions (`Type::method`), `git` is read-only. Omit `output_mode`.
-- `text`/`regex`/`glob`/`ast` support `output_mode:"totals"` per query, `"summary"` for detail or `"count"` per file (per directory for `glob`).
-- For production-only calls, start with `queries[].exclude_tests:true` and `queries[].enclosing:true`. `[ref in fn …]` gives the outer name without a header read.
-- For `text`/`regex` bodies, batch exact names with `queries[].definition_body:true` in `content`. Add `queries[].enclosing_role:"def"` to omit calls. Reuse `[def …]`, `rev` and `[same impl L…]` candidate signatures.
-- Rename with `queries[].enclosing:true` on old and new names, including tests. Omit `definition_body` and context for `[scope L…]` clues and `rev` on small searches for same-named Rust methods. Check ambiguous bindings and post-edit references. `definition_body:false` skips previews.
-- `enclosing:true` labels `content`, `count`, `summary`. Filter totals via `enclosing_role:"def"` (no refs) or `"ref"`.
-- `{"type":"ast","language":"ts","pattern":"pair($X,$X)"}` matches repeated subtrees. `$_` skips one node and `$$$ARGS` captures a list. Ranges are half-open UTF-8 bytes after BOM removal and CRLF normalization. Captures can clip. Edit with source `rev`.
-- `query_index` starts at 1. Read `[spill Q2 L60-74]` at lines 60–74. Keep `next_results` (`jsonl` uses `start_line`/`end_line`). Restart on drift. Without a cursor, narrow or raise budget.
-- `[lexical]` means text, `[static]` syntax or graph, `[semantic]` LSP. Check `[partial]` and `[weak match; missing: …]`. `[incomplete scan: ...]` counts are lower bounds. Narrow `path`/`glob`, set `encoding` for `text`/`regex`/`ast` or search one file (50 MiB cap).
+- Batch `**/*term*` globs with literal `text`.
+- Repo/dir `text`/`regex` default to `context_lines:0`. List files via `glob` + `**/*`.
+- Omit `output_mode` for `fuzzy` (top 10 paths), `symbol` (`Type::method`) and read-only `git`.
+- Text/regex/glob/AST take `output_mode:"totals"` per query, `"summary"` for top hits or `"count"` per file (glob per dir). Single-line text/regex count matching lines.
+- Find production callers via `queries[].exclude_tests:true` + `enclosing:true` (`[ref in fn …]`).
+- Batch exact text/regex names in `content` + `queries[].definition_body:true`. Reuse `[def …]`, `rev`, `[same impl L…]` hints.
+- For renames check both names, tests, bindings and final refs. For Rust `[scope L…]`/`rev` use `enclosing:true` on small method queries without context or `definition_body`. `definition_body:false` skips previews.
+- `enclosing:true` labels content/count/summary. `enclosing_role:"def"`/`"ref"` filters even totals.
+- AST needs `language`. `pair($X,$X)` matches equal nodes. `$_` skips one, `$$$ARGS` captures a list. Half-open UTF-8 offsets use LF text without BOM. Captures may clip.
+- `query_index` starts at 1. Read `[spill Q2 L60-74]` at L60–74. Keep `next_results` (`jsonl` uses `start_line`/`end_line`). Narrow if no cursor.
+- `[lexical]` text, `[static]` syntax/graph, `[semantic]` LSP. Check weak hits. `[partial]` counts are lower bounds. Narrow `path`/`glob`. Text/regex/AST take `encoding`. Single-file text allows 50 MiB, AST 8 MiB raw/2 MiB normalized.
 
-## `quick_outline` — Large-file AST navigation
+## `quick_outline`
 
-`kinds:"callable"` includes methods, `fn` omits them. Use `kinds:"parameter"` for PowerShell. Also covers `.psd1`, `.csproj`, XML, batch labels and SQL columns.
+`kinds:"callable"` covers `fn` (including Rust impl members) and `method`. A directory defaults the batch to exported names. Use `view:"standard"` for signatures, `kinds:"parameter"` for PowerShell. Supports `.psd1`, `.csproj`, XML, batch labels and SQL columns.
 
-## `read_slices` — Targeted reads
+## `read_slices`
 
 <!-- agyrs:host=antigravity -->
 - Pass `resume request` JSON verbatim. Wrap `resume slice` in `slices:[…]`.
 <!-- agyrs:end -->
-- Omit the shared `max_chars` for previews. Try `preview_lines:80` for one plain path or `skeleton_fallback` for long symbols. Any `expected_rev` (12 hex) disables dedup.
-- Fill gaps in one call per `cwd` across files. Group `symbols` per file, one slice per range (`start_line`/`end_line`, max 30 selectors after expansion). Prefer hit `line` + small `radius`. Keep required checks.
-- Top-level `dedup:true` skips seen ranges (`Unchanged`) per session/rev. Trim overlaps. Omit to reread.
-- Diff one plain path via `since_rev` alone in-session. Reread expired history.
+- Omit `max_chars` for previews. Try `preview_lines:80` on one plain path, `skeleton_fallback` for long symbols. `expected_rev` (12 hex) disables dedup.
+- Use one call per `cwd`, `symbols` per file, one slice per range (`start_line`/`end_line`, ≤30 expanded selectors). Prefer `line` + small `radius`. Keep checks.
+- Top-level `dedup:true` skips seen ranges (`Unchanged`) per session/rev. Omit to reread.
+- `since_rev` alone diffs one plain path in-session. Reread expired history.
 
-## `trace` — Call paths
+## `trace`
 
-Trace forward, reverse or toward `to`. `exclude_tests:true` skips tests. `via_closure` marks possibly deferred calls. Static edges are candidates. `semantic:true` requests LSP Call Hierarchy.
+Trace static candidates forward, backward or toward `to`. `exclude_tests:true` skips tests. `[via_closure]` may defer calls. `semantic:true` tries LSP Call Hierarchy.
 
-## `changes` — Task evidence
+## `changes`
 
-Use a pre-edit `target` for prior, journaled, external and unknown changes. `resume:true` samples evidence from row 0. `read_coverage` shows full and partial reads, gaps and drift. Check `status` before reuse. `unavailable` means missing evidence.
+Pass the pre-edit label as `target` (default `initial`). Review prior, journaled, external and unknown changes. `resume:true` samples from row 0. Check `status` and `read_coverage`. Gaps or disabled comparison can give `unavailable`.
 
-## `verify_delta` — Recorded checks
+## `verify_delta`
 
-Select `current_id` in this workspace/session. Check `complete`, `verify` and `tests` separately. `flaky` flags differing results on identical source. `error_labels` lists up to five sanitized labels.
+Use `current_id` in-session. Check `verify` and `tests`. For `incomplete`/`stale` read the original receipt. Only `compared` has `summary.complete`. `flaky` flags variance on identical source. `error_labels` lists ≤5 sanitized labels.
 
 ## Read-only CLI fallbacks
 
-Use the `SessionStart` `CLI:`. `agyrs schema --manifest` lists defaults. Keep IPC for history. `--no-ipc` skips the resident index.
+Use `CLI:` if given. See `agyrs schema --manifest`. Keep IPC for history.
 
-`agyrs diagnostics [PATH...]` and `agyrs semantic-refs --symbol NAME [--scope PATH]` accept `--max-chars` (64–200000) and default to 60 results. CLI raises the implicit byte limit. Respect explicit `--max-bytes` and MCP schema limits. `AGYRS_LSP_DISABLE=1` wins. C/C++ uses `clangd.exe` on `PATH` outside the project or an absolute `AGYRS_LSP_CPP_BIN` override.
+`agyrs diagnostics [PATH...]` and `agyrs semantic-refs --symbol NAME [--scope PATH]` take `--max-chars` (64–200000) and default to 60 results. CLI may raise implicit byte limits. Respect `--max-bytes` and MCP caps. Static CLI needs `AGYRS_LSP_DISABLE=1` + `--no-ipc`. Set server env at startup. C/C++ needs `clangd.exe` on `PATH` outside the project or absolute `AGYRS_LSP_CPP_BIN`.

@@ -29,7 +29,7 @@ export function readingTemplates({ reading, rules, skill }) {
   validateReading(reading)
   const { rule, focus } = variants[reading]
   rules = replaceOnce(rules, /^- `batch_search` [^\r\n]*/gm,
-    '- `batch_search` groups `queries[]`. Repo/dir `context_lines:0`, production `exclude_tests:true`. Check aliases. Bodies `definition_body:true` + `enclosing_role:"def"`. Rename with tests + `enclosing:true`, omit `definition_body`, check `[scope L…]`. Reuse bodies, `rev`, `[ref in …]` and `[same impl L…]`. Glob/AST `summary`/`count`. No `output_mode` for fuzzy/symbol/read-only Git.')
+    '- `batch_search` groups `queries[]`. Production calls? `exclude_tests:true`. Check aliases. Bodies `definition_body:true` + `enclosing_role:"def"`. Rename with tests + `enclosing:true`, omit `definition_body`, check `[scope L…]`. Reuse bodies, `rev`, `[ref in …]` and `[same impl L…]`. Glob/AST `summary`/`count`. No `output_mode` for fuzzy/symbol/read-only Git.')
   rules = replaceOnce(rules, /^- `quick_outline` [^\r\n]*/gm, '- `quick_outline` only for gaps.')
   rules = replaceOnce(rules, /^- `read_slices` [^\r\n]*/gm, rule)
   const guidance = [
@@ -66,7 +66,7 @@ export function renderCodeIntelSkill(markdown, host, toolNames) {
     if (heading !== undefined) {
       if (block) throw new Error('Host blocks must stay inside one section')
       const tool = /^`([^`]+)`/.exec(heading)?.[1]
-      if (heading === 'SessionStart snapshot first') include = true
+      if (heading === 'Workspace') include = true
       else if (heading === 'Read-only CLI fallbacks') {
         include = ['batch_search', 'quick_outline', 'read_slices', 'trace', 'changes', 'inspect', 'analyze'].every(name => enabled.has(name))
       } else {
@@ -77,6 +77,6 @@ export function renderCodeIntelSkill(markdown, host, toolNames) {
     if (include && (!block || block === host)) body += line
   }
   if (block) throw new Error('Unclosed agyrs host block')
-  const description = tools.length ? 'Usage and safety for ' + tools.join(', ') + '.' : 'Read the SessionStart workspace snapshot.'
+  const description = tools.length ? 'Usage and safety for ' + tools.join(', ') + '.' : 'Use the SessionStart workspace snapshot if available.'
   return '---\nname: ' + source[1] + '\ndescription: ' + description + '\n---\n\n' + body.trim() + '\n'
 }

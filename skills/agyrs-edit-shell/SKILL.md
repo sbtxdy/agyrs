@@ -11,48 +11,48 @@ Always pass absolute `cwd` where supported. Host editor requirements take preced
 
 - Use disjoint `target` + `replacement` or `hunks[]` on one snapshot. No chains or line-only edits. `insert`/`end_target` use whole lines. Scope with `symbol` or `symbol_edits[]`.
 - JSON(C)/TOML `config_path` points to an existing value (JSON Pointer). Literal `replacement`. Batch via `hunks[]`.
-- `create` + `overwrite:true` blocks placeholders shrinking 60+ lines by ≥50%. Use `hunks` for partial edits. `allow_truncation:true` only for intentional overwrites.
-- Pass 12-hex source `rev` as `expected_rev`. Unique hunks rebase unless `strict_rev:true`. `syntax_check:"strict"` blocks new errors. Check callers on `[api-impact: ...]`.
-- Preview 3+ files, renames, deletes and structural edits with `dry_run:true`, `show_diff:true`. Group related writes (`best_effort:false`).
+- `create` + `overwrite:true` blocks placeholders shrinking 60+ lines by ≥50%. Use `hunks` for partial edits, `allow_truncation:true` only for full rewrites.
+- Pass 12-hex source `rev` as `expected_rev`. `strict_rev:true` disables rebasing unique literals. Refresh stale `config_path` edits. `syntax_check:"strict"` blocks new errors. Check callers on `[api-impact: ...]`.
+- Preview 3+ files, renames, deletes and structural edits via `dry_run:true`, `show_diff:true`. Group writes (`best_effort:false`).
 - Replay `plan_id`, edits and options without `dry_run`. Omit `edits` if `edits_cached:true` (5 min, same server/cwd/session). Resend on miss. Re-preview on drift. `auto_mark:true` requests `first-write`. Check inventory gaps.
 - AST uses path language, `expected_rev` and strict syntax. Default all hits (1,000/file). `ast.expected_matches` counts before `ast.match_id` selects one. `$X` keeps source, `$$` emits `$`. No overlaps, best effort or live LSP preview.
 
-### Effect Receipt Recovery
+### Effect receipts
 
-Check `structuredContent.write`, `syntax` and `rollback`. Syntax skips builds. Reuse committed `revisions[path]` or zero-based `revisions_by_index`. Reread `revisions_omitted` paths.
+Check `structuredContent.effects`, `write`, `syntax` and `rollback`. Syntax skips builds. Reuse `revisions[path]` or zero-based `revisions_by_index` after commit. If `revisions_omitted`, reread missing paths.
 
 Report disk state and diagnostics on failure. Check diff and baseline for cause.
 
-| Receipt | Meaning & Required Action |
+| Receipt | Action |
 | :--- | :--- |
-| `[effects: none]` | Check `write` and `rollback` for preview, rejection or clean rollback. |
-| `[effects: applied]` | **Never** reapply. Fix forward and rerun checks. |
-| `[effects: partial]` | Inspect `best_effort` results. Retry only failed files. |
-| `[effects: unknown]` | Inspect disk / `git diff` before retrying. |
-| CAS conflict | Re-read from disk first. Never patch via `sed`/`perl`/`python`. |
+| `[effects: none]` | Check `write`/`rollback` for preview, rejection or rollback. |
+| `[effects: applied]` | Never reapply. Fix forward and retest. |
+| `[effects: partial]` | Compare `applied_edit_indices` with `failed_edit_indices`. Retry only failed files. |
+| `[effects: unknown]` | Check disk and `git diff` first. |
+| CAS conflict | Reread from disk. Never patch via `sed`/`perl`/`python`. |
 
-Declared sibling roots are in scope. Other external writes need explicit authorization. Never broaden permissions to retry.
+Declared sibling roots are in scope. Other external writes need approval. Never expand access on retry.
 
 ## `code_actions` — Semantic fixes
 
-Review the LSP diff. Repeat selection with `action_id` (full or unique 8+ hex prefix) for strict CAS. `dry_run:true` previews only. Refresh stale actions. Never run server commands or resource operations.
+Review the LSP diff. Replay `action_id` (full or unique 8+ hex prefix) for strict CAS. `dry_run:true` only previews. Refresh stale actions. Never run server commands or resource operations.
 
 ## `rename_symbol` — Semantic rename
 
-Preview via local LSP with `dry_run:true`. Replay with `plan_id` for strict CAS (default `strict_rev:true`). Supports `auto_mark`, rollback and index invalidation.
+Writes by default. Preview via LSP with `dry_run:true`. Use `symbol` or `line` + optional UTF-16 `character`. Replay `plan_id` for strict CAS (default `strict_rev:true`). Supports `auto_mark`, rollback and index invalidation.
 
 ## `checkpoint` — Session rollback
 
-- Mark before coordinated undo or attribution. `PLUGIN_DATA` journals survive process restarts per workspace and session.
+- Mark for undo or attribution. `PLUGIN_DATA` journals persist across restarts per workspace and session.
 <!-- agyrs:host=antigravity -->
 - Hooks add `edit_file` / `write_file` to the session journal.
 <!-- agyrs:end -->
-- `last` selects the latest transaction. An ID or label selects only later transactions. Review `diff`. Preview rollback with `dry_run:true`. `force:true` shows manual edits at risk. Replay `plan_rev`, target, paths and force setting. Refresh on drift.
-- Check `mark` anchor, inventory (last four) and baseline. `changes` lists totals first. Replay `cursor.arguments` in-session. Restart on drift.
+- `last` selects the latest transaction. IDs/labels select only later ones. Review `diff`. Preview rollback via `dry_run:true`. `force:true` shows manual edits at risk. Replay `plan_rev`, target, paths and force. Refresh on drift.
+- Check `mark`, inventory (last four) and baseline. On reply loss list checkpoints in-session and check disk before retry.
 
 ## `verify_delta` — Compare evidence
 
-Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. Use `current_id` for interleaved runs. `code+verify` only compares. Check summary, coverage, zero tests, `flaky` and sanitized `error_labels`.
+Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. For interleaved runs pass `current_id`. `code+verify` only compares. Check coverage, zero tests, `flaky` and sanitized `error_labels`.
 
 ## Inline checks
 
@@ -61,15 +61,15 @@ Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. Use `current_i
 ## Atomic edit checks
 
 - Trusted Node tests use atomic `dry_run` + `preverify:{test:"t.mjs",inputs:["t.mjs"]}`. List dependencies (24 paths incl. targets). Omit `verify`. Review both runs. Commit `candidate_id` alone (5 min, same server/cwd/session).
-- `format: true` supports AST, needs execution access and preserves BOM/encoding/EOL before locks. Syntax checks final bytes. Preview with `dry_run:true` + `preview_format:true`. Drop both on `plan_id` commit.
+- `format: true` needs execution access, supports AST and preserves BOM/encoding/EOL before locks. Syntax checks final bytes. `dry_run:true` + `preview_format:true` runs the project formatter and may have side effects. Drop both on `plan_id` commit and keep `format: true`.
 - `tests: "zero"` means none ran. Check builds separately. `verify_record:true` saves sync results.
 
 ## Windows runtimes
 
 - Each launch is fresh. Use `bash` (Git Bash, MSYS conversion off, `cygpath -m` for native paths), `pwsh` for objects, `python` for data.
-- Batch independent paths via `find … -exec tool {} +` or `find … -print0 | xargs -0 -r tool`. Use `-LiteralPath` in PowerShell.
-- When all Bash stages must pass, use `set -o pipefail` and end with the pipeline or chain via `&&`. `head` can cause SIGPIPE. In PowerShell save `$LASTEXITCODE` right after a native check and `exit` with it.
-- **Unmasked** output/logs/checks. Avoid secrets and redact before sharing. Audits, command previews and diagnostics stay masked.
+- Batch paths via `find … -exec tool {} +` or `find … -print0 | xargs -0 -r tool`. Use `-LiteralPath` in PowerShell.
+- For all Bash stages use `set -o pipefail` and end with the pipeline or chain via `&&`. Watch for SIGPIPE from `head`. In PowerShell save `$LASTEXITCODE` after native checks and `exit` with it.
+- **Unmasked** output/logs/checks. Avoid secrets in commands. Redact receipts, diagnostics and logs before sharing.
 - Stop on `HOST_APPROVAL_REQUIRED` for native approval, even during checks.
 <!-- agyrs:host=antigravity -->
 - Confirm via `run_command`. Track services via `manage_task`. Default `AGYRS_SHELL_SCRUB_ENV=0`.
@@ -79,29 +79,30 @@ Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. Use `current_i
 
 ## `exec` — Short commands
 
-- `verify_record:true` records on exit even after handoff. Check exit and `verify_record.status`. Keep `verify_record.current_id` and `log_id`.
-- Avoid piping checks. In `options` use `filter_regex` + `context_lines` or `tail_lines`. Long builds auto-summarize. Use `verify_compact:"off"` for raw, `digest:true` for data, `encoding` for UTF-16LE/GB18030.
+- `verify_record:true` records at exit even after handoff. Check exit and `verify_record.status`. Keep `verify_record.current_id` and any `log_id`.
+- Avoid piping checks. Use `options.filter_regex` + `context_lines` or `tail_lines`. `verify_compact` controls summaries. Set `verify_compact:"off"` for raw, `digest:true` for data, `encoding` for UTF-16LE/GB18030.
 - No `foreground_wait_ms` in schema → 120 s cap for calls/batches. Only explicit `timeout_ms` survives handoff.
 - Local `program` (.exe/.cmd/.bat, absolute or `PATH`) + literal `args` (`[]` if none). Omit `shell`/`login`. Shells/wrappers blocked by name and target. WinGet keeps `argv[0]`.
-- Missing → `PROGRAM_NOT_FOUND`. `.cmd`/`.bat` reject `"`, newlines or >8191 UTF-16 units total with `SPAWN_FAILED`. No fallback. Use `stdin` for bulk data if supported. Check `locked_by` on lock errors.
+- Missing → `PROGRAM_NOT_FOUND`. Size checks may fail first. `.cmd`/`.bat` reject `"`, newlines or command lines over 8191 UTF-16 units with `SPAWN_FAILED`. No fallback. Use `stdin` for bulk data if supported. Check `locked_by` on lock errors.
 
 ## `exec_batch` — Independent parallel commands
 
-- 1–16 independent commands, `concurrency` up to 8. `fail_fast` cancels running items and skips pending ones.
-- In mixed batches set `shell`/`login` only on script items.
-- Check `verify_summary` and each `log_id`.
+- 1–16 commands, `concurrency` ≤8. `fail_fast` cancels running items and skips pending ones.
+- Only scripts take `shell`/`login` in mixed batches.
+- Check `verify_summary` and any `log_id`.
 - `result_cursor` alone pages without rerunning.
 - Omit dependency fields, `mutex`, `reserve_output_bytes`, `resume_id`. Pass data explicitly. No `$OUT_*`/`$FILE_*` injection.
 
 ## `log_read` — Log paging
 
+- Auto build summaries require this tool and no filters or tails.
 - Reuse one ID + `failure_context:true` for errors, drift and rerun hints.
-- Search retained logs via `options.filter_regex`, `max_matches`, optional `context_lines`. Omit tails initially. Decode via `options.encoding`.
+- Search via `options.filter_regex`, `max_matches`, optional `context_lines`. Omit tails initially. Decode with `options.encoding`.
 - Follow `read_hint` or `cursor.tool` + `cursor.arguments`. Capture loss can leave `complete:false` without a cursor. `remaining` counts readable bytes. For `omitted` use `offset_bytes`/`stderr_offset_bytes`.
 
 ## `job_start` — Background commands
 
-Run services directly without `&` or detached launchers. Keep `job_id` on this connection.
+Run services directly without `&` or detached launchers. Keep `job_id` on this connection. After a lost response check for a running job before retrying.
 
 ## `job_wait` — Continue a handoff
 
@@ -114,7 +115,7 @@ Recover on this connection. Page with `result_cursor` alone.
 
 ## `job_kill` — Stop jobs
 
-Stop intended IDs on this connection only. Cancellation is checked after validation. Once dispatched, the stop continues despite request cancellation. Confirm via `job_wait` or `job_list`.
+Stop intended IDs on this connection only. Cancellation is checked after validation. Once dispatched, the stop continues despite request cancellation. Check the stop receipt. If available, confirm via the wait or list tool.
 
 ## Windows diagnostics
 

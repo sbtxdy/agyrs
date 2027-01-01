@@ -96,6 +96,9 @@ fn code_guides_follow_edit_and_evidence_capabilities() {
             );
             let edit = &bundle["skills"]["agyrs-edit-shell"]["text"];
             assert_eq!(edit.is_null(), read_only);
+            if read_only {
+                assert!(!code.as_str().unwrap().contains("Edit with file"));
+            }
             if !read_only {
                 let markdown = edit.as_str().unwrap();
                 assert!(markdown.contains("apply_edits"));
@@ -129,9 +132,21 @@ fn code_guides_follow_edit_and_evidence_capabilities() {
 }
 
 #[test]
+fn edit_only_guide_treats_the_startup_snapshot_as_optional() {
+    for tool in ["apply_edits", "checkpoint", "code_actions"] {
+        let registry = Registry::select(Profile::Code, Some(tool), None, false).unwrap();
+        let guide = render(GUIDES[0], &registry, HostKind::Generic);
+        assert!(guide.description.contains("if available"));
+        assert!(guide.text.contains("`[agyrs startup snapshot]` if present"));
+        assert!(!guide.text.contains("`inspect`"));
+    }
+}
+
+#[test]
 fn custom_selections_only_describe_available_edit_options() {
     for tools in [
         "apply_edits,log_read",
+        "apply_edits,job_kill",
         "rename_symbol,exec",
         "apply_edits,job_start",
         "exec_batch,inspect",
@@ -140,6 +155,11 @@ fn custom_selections_only_describe_available_edit_options() {
     ] {
         let registry = Registry::select(Profile::All, Some(tools), None, false).unwrap();
         let guide = render(GUIDES[1], &registry, HostKind::Generic);
+        for hidden in ["job_list", "job_wait"] {
+            if registry.find(hidden).is_none() {
+                assert!(!guide.text.contains(hidden), "{hidden} in {tools}");
+            }
+        }
         for tool in [
             "apply_edits",
             "rename_symbol",

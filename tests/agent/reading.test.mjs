@@ -13,24 +13,25 @@ const codeTools = ['batch_search', 'apply_edits', 'quick_outline', 'read_slices'
   'rename_symbol', 'inspect', 'code_actions', 'trace', 'changes']
 const allTools = [...codeTools, 'verify_delta', 'exec', 'exec_batch', 'log_read']
 
-// SHA-256 of the 15-tool Antigravity exports in frozen-v2, frozen-v3 and frozen-v4 respectively.
+// Pin both rendered texts for the current 15-tool Antigravity reading variants.
+// Archived replays use the original manifest and digest in each recorded plan.
 const frozen = {
   batch: {
-    rules: 'b469b7c96fed042ba235dcad5e86fc40472c6e231cb5405057257dbc1207804f',
-    skill: 'a5caa4888245fe181f7af884ee9a31caf39b4f640bdf0c8ab4ea32e3b0d33bed',
+    rules: '39694304d14ba7f68ddace494d93acf8547894e824b34cb9d158cca34c5dbc81',
+    skill: '787f13023d075465ce96e63ecc119da58e5db598dd2769af1b2122dca289ba85',
   },
   parallel: {
-    rules: 'a758dd288e245e10c006fa0135f4d07c97807e084ef06e99df278129c0a7fbf8',
-    skill: 'f7647ae1e75a2a73b3ce463d43b55020eda908cac07cf8b8572fddf250551db6',
+    rules: '74d4ac7cfd1e61b17e425f65ff4f0bbc1802ab152422fd475d2e6c33bd8664ea',
+    skill: 'b26132ac88e170f1f6518ef99f76849a939a8e414006bbe9f164860d471340f4',
   },
   narrow: {
-    rules: 'ea8f79d7903f25d50e687a9a33e58fdeed089296a477b09bb7ce484aec88c135',
-    skill: '2f8268092a2cdf4a5b6f3eec5f501e4c1247dbceab4a76201ce9e05e53dd6f15',
+    rules: '999562637d18b800168f7b45e75ab1286fd987092972a2ea58a6f02f74758094',
+    skill: '0afc0a4ba5d9eddee7b6245a4b4bd946e299922693c0602be2f72a86a32b3f2f',
   },
 }
 
 for (const [reading, expected] of Object.entries(frozen)) {
-  test(reading + ' reproduces the frozen full package and keeps both rule profiles within budget', () => {
+  test(reading + ' matches the pinned skill and rules and keeps both rule profiles within budget', () => {
     for (const [rules, tools] of [[full, allTools], [code, codeTools]]) {
       const template = readingTemplates({ reading, rules, skill })
       const rendered = renderToolRules(template.rules, tools, false)
@@ -42,6 +43,7 @@ for (const [reading, expected] of Object.entries(frozen)) {
       assert.ok(Buffer.byteLength(rules) <= 3000)
       assert.ok(Buffer.byteLength(template.rules) <= 3000)
       assert.ok(Buffer.byteLength(rendered) <= 3000)
+      assert.doesNotMatch(rendered, /Repo\/dir `context_lines:0`/)
       assert.match(rendered, /Keep checks, ≤30 expanded selectors, output budget/)
       assert.match(rendered, /Replay resume JSON or `cursor\.tool` \+ `cursor\.arguments` in-session/)
       assert.doesNotMatch(renderToolRules(template.rules, ['batch_search'], false), /^- `read_slices`/m)
