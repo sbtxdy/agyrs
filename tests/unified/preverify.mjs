@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import {
-  existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync,
+  existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import test from 'node:test'
@@ -23,7 +24,8 @@ const imports = [
 ].join('\n')
 
 async function fixture(t, args = []) {
-  const { dir, state, pluginData, client } = await connect(t, args, undefined, { NODE_OPTIONS: '--no-warnings' })
+  // Preverification requires a canonical workspace even when TEMP is an 8.3 alias.
+  const { dir, state, pluginData, client } = await connect(t, args, realpathSync.native(tmpdir()), { NODE_OPTIONS: '--no-warnings' })
   const scope = { cwd: dir, session_id: 'preverify-owner' }
   const path = file => join(dir, file)
   const read = (file = 'subject.txt') => readFileSync(path(file), 'utf8')
