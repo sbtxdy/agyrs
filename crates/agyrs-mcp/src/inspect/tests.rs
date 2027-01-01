@@ -752,6 +752,63 @@ fn partial_lsp_retains_hover_but_never_labels_static_fallback_as_semantic() {
 }
 
 #[test]
+fn inspect_semantic_limits_are_included_in_coverage() {
+    use agyrs_lsp::{InspectionSite, LspInspection, TypeHint};
+    let fixture = Fixture::new();
+    let mut ctx = fixture.ctx();
+    ctx.limit = 1;
+    for hints in [false, true] {
+        let target = ctx
+            .resolve(
+                serde_json::from_value(json!({
+                    "path":"src/lib.rs","symbol":"parse_id","type_hints":hints,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let mut info = LspInspection {
+            server: "mock".into(),
+            type_hints: Ok(None),
+            definitions: Ok(None),
+            hover: Ok(None),
+            implementations: Ok(Some(vec![])),
+            references: Ok(Some(vec![])),
+        };
+        if hints {
+            info.type_hints = Ok(Some(
+                (1..=2)
+                    .map(|line| TypeHint {
+                        line,
+                        character: 0,
+                        label: "u32".into(),
+                    })
+                    .collect(),
+            ));
+        } else {
+            info.implementations = Ok(Some(
+                (0..2)
+                    .map(|line| InspectionSite::from_utf16(target.path.clone(), line, 0))
+                    .collect(),
+            ));
+        }
+        let out = ctx.render_report(target, Some(Ok(info))).unwrap().output;
+        assert!(
+            out.text.contains(if hints {
+                "[partial] Type hints limited"
+            } else {
+                "[partial] +1 more"
+            }),
+            "{}",
+            out.text
+        );
+        let data = out.structured_content.unwrap();
+        assert_eq!(data["complete"], false);
+        assert_eq!(data["results_omitted"], true);
+        assert_eq!(data["reasons"], json!(["max_results"]));
+    }
+}
+
+#[test]
 fn empty_lsp_lists_are_authoritative_and_stale_cross_file_bodies_are_not_shown() {
     use agyrs_lsp::{InspectionSite, LspInspection};
     let fixture = Fixture::new();

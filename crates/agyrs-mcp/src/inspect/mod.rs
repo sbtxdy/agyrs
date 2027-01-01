@@ -359,14 +359,7 @@ impl Context {
                 self.config.inline_max_bytes,
             )));
         }
-        if args.line == Some(0)
-            || args.character.is_some() && (args.line.is_none() || args.symbol.is_some())
-        {
-            return Err(
-                "Error: use 1-based 'line' with at most one of 'character' and 'symbol'."
-                    .to_string(),
-            );
-        }
+        crate::lsp_pos::validate_position(args.line, args.character, args.symbol.as_deref())?;
         let context = self.clone();
         let target = spawn_rayon(move || context.resolve(args))
             .await

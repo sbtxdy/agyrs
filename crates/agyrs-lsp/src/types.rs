@@ -233,7 +233,7 @@ pub enum LspError {
     Disabled,
     #[error("No LSP backend configured for path: {0}")]
     UnsupportedLanguage(String),
-    #[error("No LSP server binary found on PATH for {language} ({tried})")]
+    #[error("No usable LSP server found for {language} ({tried})")]
     ServerNotInstalled { language: String, tried: String },
     #[error("Failed to spawn LSP server {server}: {reason}")]
     SpawnFailed { server: String, reason: String },

@@ -87,7 +87,11 @@ pub(super) fn build_analyze_definition(inline_max_bytes: usize) -> Value {
         ("line", s_int(1, None, "1-based line (semantic_refs).")),
         (
             "character",
-            s_int(0, None, "0-based UTF-16 column (semantic_refs)."),
+            s_int(
+                0,
+                None,
+                "0-based UTF-16 column with line, omit symbol (semantic_refs).",
+            ),
         ),
         (
             "include_declaration",
@@ -175,7 +179,10 @@ pub(super) fn build_analyze_definition(inline_max_bytes: usize) -> Value {
                 "Dep hops (pack_context).",
             ),
         ),
-        ("include_rdeps", s_bool("Include rdeps (pack_context).")),
+        (
+            "include_rdeps",
+            s_bool("Expand reverse dependents with from_deps (pack_context)."),
+        ),
         (
             "compress",
             s_enum(&["none", "deps", "skeleton"], "Compression (pack_context)."),

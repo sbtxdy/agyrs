@@ -19,7 +19,8 @@ use crate::lsp_pos::resolve_pos0;
 use crate::roots::sibling_workspace_roots;
 use agyrs_analyze::SymbolRefsRequest;
 use agyrs_core::args::parse_maybe_json_array;
-use agyrs_core::budget::truncate_with_char_notice;
+use agyrs_core::budget::{clamp_tool_output_to_wire_bytes, enforce_char_and_byte_budget};
+use agyrs_core::continuation::{Coverage, omit_for_budget, overhead};
 use agyrs_core::encoding::{
     BoundedTextReadWithMeta, RequestedEncoding, read_text_file_bounded_auto_gb_with_meta,
 };
@@ -27,6 +28,7 @@ use agyrs_core::limits::MCP_CALL_BUDGET_SEC;
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, resolve_checked_path};
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::rev::content_rev;
+use agyrs_core::spill::exceeds_wire_budget;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_lsp::{
     LspDiagnostic, LspDiagnosticRelated, LspDiagnosticSeverity, LspError, LspFileDiagnostics,
@@ -230,13 +232,54 @@ pub(crate) async fn within_lsp_budget<T>(
         })?
 }
 
-fn clamp_max_chars(text: String, max_chars: Option<usize>) -> String {
-    match max_chars {
-        Some(limit) if text.chars().count() > limit => {
-            truncate_with_char_notice(&format!("[partial] {text}"), limit)
+fn bounded_report(
+    text: String,
+    mut metadata: Value,
+    coverage: Coverage,
+    max_chars: Option<usize>,
+    cfg: &ToolRuntimeConfig,
+) -> ToolOutput {
+    coverage.attach(&mut metadata);
+    metadata["complete"] = json!(coverage.complete());
+    fit_report_budget(
+        ToolOutput {
+            text,
+            is_error: false,
+            structured_content: Some(metadata),
+        },
+        max_chars,
+        cfg,
+    )
+}
+
+fn fit_report_budget(
+    mut out: ToolOutput,
+    max_chars: Option<usize>,
+    cfg: &ToolRuntimeConfig,
+) -> ToolOutput {
+    let bytes = cfg.inline_max_bytes;
+    let chars = max_chars.unwrap_or(bytes);
+    // Direct MCP replies share the byte limit with encoded metadata and the
+    // envelope. Flag omitted results before either text or metadata is lost.
+    let wire_overflow = cfg.spill_enabled
+        && exceeds_wire_budget(
+            &out.text,
+            bytes.saturating_sub(out.structured_content.as_ref().map_or(0, overhead)),
+        );
+    if out.text.len() > bytes || out.text.chars().count() > chars || wire_overflow {
+        if let Some(data) = &mut out.structured_content {
+            omit_for_budget(data);
         }
-        _ => text,
+        if !out.text.starts_with("[partial] ") {
+            out.text.insert_str(0, "[partial] ");
+        }
+        if cfg.spill_enabled {
+            // The wire notice can replace a few multibyte characters with more ASCII characters.
+            out = clamp_tool_output_to_wire_bytes(out, bytes);
+        }
+        out.text = enforce_char_and_byte_budget(&out.text, chars, bytes);
     }
+    out
 }
 
 pub(crate) fn display_rel_path(cwd: &Path, abs_path: &Path) -> String {
@@ -294,6 +337,7 @@ struct ParsedDiagnosticsArgs {
     min_sev: Option<LspDiagnosticSeverity>,
     max_results: usize,
     max_chars: Option<usize>,
+    cfg: ToolRuntimeConfig,
 }
 
 fn collect_diag_paths(
@@ -337,7 +381,7 @@ fn collect_diag_paths(
 
 fn parse_diagnostics_args(
     args: Value,
-    inline_max_bytes: usize,
+    cfg: ToolRuntimeConfig,
 ) -> Result<ParsedDiagnosticsArgs, ToolOutput> {
     analyze::validate_if_analyze(&args, "diagnostics")?;
     let raw: DiagnosticsArgs = deserialize_lsp_args(args, "diagnostics")?;
@@ -346,12 +390,14 @@ fn parse_diagnostics_args(
     let max_results = check_range(raw.max_results, "max_results", 1, MAX_RESULTS_CEILING)
         .map_err(ToolOutput::err)?
         .unwrap_or(DEFAULT_LSP_RESULTS);
-    let max_chars = check_inline_chars(raw.max_chars, inline_max_bytes).map_err(ToolOutput::err)?;
+    let max_chars =
+        check_inline_chars(raw.max_chars, cfg.inline_max_bytes).map_err(ToolOutput::err)?;
     Ok(ParsedDiagnosticsArgs {
         paths,
         min_sev,
         max_results,
         max_chars,
+        cfg,
     })
 }
 
@@ -433,7 +479,7 @@ pub(crate) async fn run_diagnostics_tool_with_roots(
     cancel: Option<CancellationToken>,
     client_workspace_roots: &[PathBuf],
 ) -> ToolOutput {
-    let parsed = match parse_diagnostics_args(args, cfg.inline_max_bytes) {
+    let parsed = match parse_diagnostics_args(args, cfg) {
         Ok(parsed) => parsed,
         Err(out) => return out,
     };
@@ -469,6 +515,7 @@ async fn run_diagnostics_inner(
         min_sev,
         max_results,
         max_chars,
+        cfg,
     } = args;
 
     let allowed_roots = build_allowed_roots(cwd, client_workspace_roots);
@@ -479,6 +526,7 @@ async fn run_diagnostics_inner(
     }
 
     let mut lines_out = Vec::new();
+    let mut coverage = Coverage::default();
     if paths.is_empty() {
         let dirty = await_with_cancel(
             agyrs_analyze::inspection::dirty_paths(cwd, deadline),
@@ -497,16 +545,16 @@ async fn run_diagnostics_inner(
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
         if paths.is_empty() {
-            return Ok(ToolOutput {
-                text: clamp_max_chars(
-                    "[static] No supported git dirty files under cwd; no diagnostics run.".into(),
-                    max_chars,
-                ),
-                is_error: false,
-                structured_content: Some(json!({"total":0,"diagnostics":[],"checked":0})),
-            });
+            return Ok(bounded_report(
+                "[static] No supported git dirty files under cwd; no diagnostics run.".into(),
+                json!({"total":0,"diagnostics":[],"checked":0}),
+                coverage,
+                max_chars,
+                &cfg,
+            ));
         }
         if paths.len() > MAX_DIAG_PATHS {
+            coverage.scan_gap("path_limit");
             lines_out.push(format!(
                 "[partial] Checking first {MAX_DIAG_PATHS} of {} supported dirty files; specify paths for remaining files.",
                 paths.len()
@@ -536,8 +584,8 @@ async fn run_diagnostics_inner(
     let mut json_items = Vec::new();
     let mut total_hits = 0usize;
     let mut succeeded = 0usize;
-    let mut fallback_read_errors = 0usize;
     let mut unavailable = Vec::new();
+    let mut unsupported = Vec::new();
     let mut pending_paths = Vec::new();
 
     for ((abs, boundary_root, rel), diag_res) in resolved.into_iter().zip(batch_results) {
@@ -555,6 +603,7 @@ async fn run_diagnostics_inner(
             }) => {
                 succeeded += 1;
                 if flycheck_pending {
+                    coverage.scan_gap("flycheck_pending");
                     pending_paths.push(rel.clone());
                     lines_out.push(format!("[partial] [{rel}] Rust flycheck pending; compiler diagnostics may be incomplete."));
                 }
@@ -596,6 +645,7 @@ async fn run_diagnostics_inner(
             Err(err) => match read_after_lsp(&abs, boundary_root, read_text_for_lsp).await {
                 Ok(source) => {
                     if let Some(name) = agyrs_core::lang::missing_grammar(analyzer.as_ref(), &abs) {
+                        coverage.scan_gap("missing_grammar");
                         unavailable.push(json!({"path": rel, "grammar": name}));
                         lines_out.push(format!(
                             "[partial] [{rel}] {}",
@@ -603,8 +653,16 @@ async fn run_diagnostics_inner(
                         ));
                         continue;
                     }
-                    succeeded += 1;
                     let report = analyzer.check_syntax(&abs, &source);
+                    if !report.supported {
+                        coverage.scan_gap("unsupported_syntax");
+                        lines_out.push(format!(
+                            "[partial] [{rel}] No diagnostics available ({err}). Syntax fallback unsupported."
+                        ));
+                        unsupported.push(rel);
+                        continue;
+                    }
+                    succeeded += 1;
                     lines_out.push(format!(
                         "[static] [{rel}] [fallback: tree-sitter syntax only; {err}] supported={} issues={}",
                         report.supported,
@@ -626,7 +684,7 @@ async fn run_diagnostics_inner(
                     }
                 }
                 Err(read_err) => {
-                    fallback_read_errors += 1;
+                    coverage.scan_gap("read_error");
                     lines_out.push(format!("[partial] [{rel}] [fallback error: {read_err}]"));
                     if total_hits < max_results {
                         json_items.push(json!({
@@ -644,29 +702,29 @@ async fn run_diagnostics_inner(
         }
     }
 
-    if succeeded == 0 && (fallback_read_errors > 0 || !unavailable.is_empty()) {
-        return Err(ToolOutput::err(clamp_max_chars(
-            lines_out.join("\n"),
-            max_chars,
-        )));
-    }
     if total_hits > max_results {
+        coverage.omit("max_results");
         lines_out.push(format!(
             "[partial] ... truncated to {max_results} of {total_hits} diagnostics."
         ));
     }
-    let mut structured = json!({ "total": total_hits, "diagnostics": json_items });
+    let mut structured =
+        json!({ "total": total_hits, "diagnostics": json_items, "checked": succeeded });
+    if !unsupported.is_empty() {
+        structured["unsupported_paths"] = json!(unsupported);
+    }
     if !unavailable.is_empty() {
         structured["missing_grammars"] = json!(unavailable);
     }
     if !pending_paths.is_empty() {
         structured["flycheck_pending"] = json!(pending_paths);
     }
-    Ok(ToolOutput {
-        text: clamp_max_chars(lines_out.join("\n"), max_chars),
-        is_error: false,
-        structured_content: Some(structured),
-    })
+    let mut report = bounded_report(lines_out.join("\n"), structured, coverage, max_chars, &cfg);
+    if succeeded == 0 {
+        report.is_error = true;
+        return Err(report);
+    }
+    Ok(report)
 }
 
 pub async fn run_semantic_refs_tool(
@@ -707,8 +765,8 @@ pub(crate) async fn run_semantic_refs_tool_with_roots(
 struct SemanticRefsArgs {
     #[serde(default, rename = "cwd")]
     _cwd: Option<Value>,
-    #[serde(default, rename = "action")]
-    _action: Option<Value>,
+    #[serde(default)]
+    action: Option<Value>,
     #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
     path: Option<String>,
     #[serde(default)]
@@ -741,6 +799,8 @@ fn parse_semantic_refs_args(
     analyze::validate_if_analyze(&args, "semantic_refs")?;
     let raw: SemanticRefsArgs = deserialize_lsp_args(args, "semantic_refs")?;
     check_range(raw.line, "line", 1, usize::MAX).map_err(ToolOutput::err)?;
+    crate::lsp_pos::validate_position(raw.line, raw.character, raw.symbol.as_deref())
+        .map_err(ToolOutput::err)?;
     check_range(raw.max_results, "max_results", 1, MAX_RESULTS_CEILING).map_err(ToolOutput::err)?;
     check_inline_chars(raw.max_chars, inline_max_bytes).map_err(ToolOutput::err)?;
     Ok(raw)
@@ -787,7 +847,7 @@ async fn run_semantic_refs_inner(
             target.source_text = current;
         }
         if parsed.path.is_none() || result.is_err() {
-            scope.infer_definition(&mut parsed, &target, analyzer.as_ref());
+            scope.infer_definition(&mut parsed, &target, cwd, analyzer.as_ref());
         }
         parsed.symbol = parsed.symbol.or(target.detected_symbol);
         match result {
@@ -825,18 +885,22 @@ async fn run_semantic_refs_inner(
                         "end_line": loc.end_line, "end_column": loc.end_column, "snippet": snippet,
                     }));
                 }
+                let mut coverage = Coverage::default();
                 if total > max_results {
+                    coverage.omit("max_results");
                     lines_out.push(format!(
                         "[partial] ... truncated to {max_results} of {total} references."
                     ));
                 }
-                return Ok(ToolOutput {
-                    text: clamp_max_chars(lines_out.join("\n"), parsed.max_chars),
-                    is_error: false,
-                    structured_content: Some(json!({
+                return Ok(bounded_report(
+                    lines_out.join("\n"),
+                    json!({
                         "mode": "lsp", "server": server_name, "total": total, "locations": loc_items,
-                    })),
-                });
+                    }),
+                    coverage,
+                    parsed.max_chars,
+                    &cfg,
+                ));
             }
             Err(err) => fallback_reason = err.to_string(),
         }
@@ -901,7 +965,7 @@ mod tests {
     static LSP_TOOLS_TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
     fn diagnostic_args(args: Value) -> ParsedDiagnosticsArgs {
-        parse_diagnostics_args(args, ToolRuntimeConfig::default().inline_max_bytes).unwrap()
+        parse_diagnostics_args(args, ToolRuntimeConfig::default()).unwrap()
     }
 
     fn temp_test_dir(tag: &str) -> PathBuf {
@@ -1135,6 +1199,7 @@ for await (const chunk of process.stdin) {
         for args in [
             json!({"paths":["def.ts"],"line":1}),
             json!({"paths":"[\"def.ts\"]","symbol":"ping"}),
+            json!({"paths":["def.ts"],"symbol":"ping","def_file":"./def.ts"}),
         ] {
             let from_paths = query(args).await.unwrap();
             assert_eq!(from_paths.text, definition.text);
@@ -1161,6 +1226,138 @@ for await (const chunk of process.stdin) {
             explicit.text
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_counts_only_checked_files_and_reports_unsupported_paths() {
+        let dir = temp_test_dir("diag-unsupported");
+        std::fs::write(dir.join("LICENSE"), "test").unwrap();
+        std::fs::write(dir.join("ok.rs"), "pub fn ok() {}").unwrap();
+        let manager = LspManager::with_overrides(1, Duration::from_secs(60), true, HashMap::new());
+        let run = |paths| {
+            run_diagnostics_inner(
+                diagnostic_args(json!({"paths":paths})),
+                &dir,
+                (Duration::from_secs(5), Duration::from_secs(5)),
+                Arc::new(TreeSitterAstAnalyzer),
+                None,
+                &[],
+                &manager,
+            )
+        };
+        let unsupported = run(json!(["LICENSE"])).await.unwrap_err();
+        assert!(unsupported.is_error && unsupported.text.contains("No diagnostics available"));
+        assert_eq!(unsupported.structured_content.unwrap()["checked"], 0);
+        let mixed = run(json!(["LICENSE", "ok.rs"])).await.unwrap();
+        assert!(mixed.text.contains("[partial] [LICENSE]"));
+        let data = mixed.structured_content.unwrap();
+        assert_eq!(data["checked"], 1);
+        assert_eq!(data["unsupported_paths"], json!(["LICENSE"]));
+        assert_eq!(data["complete"], false);
+        assert_eq!(data["scan_complete"], false);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn semantic_reports_fit_utf8_bytes_and_optional_character_limits() {
+        let cfg = ToolRuntimeConfig {
+            inline_max_bytes: 1024,
+            ..Default::default()
+        };
+        for chars in [None, Some(64), Some(800)] {
+            let output = bounded_report(
+                "多字节诊断".repeat(160),
+                json!({"total":1}),
+                Coverage::default(),
+                chars,
+                &cfg,
+            );
+            assert!(output.text.starts_with("[partial] "), "{}", output.text);
+            assert!(output.text.len() <= 1024);
+            assert!(chars.is_none_or(|cap| output.text.chars().count() <= cap));
+            let data = output.structured_content.unwrap();
+            assert_eq!(data["complete"], false);
+            assert_eq!(data["scan_complete"], true);
+            assert_eq!(data["results_omitted"], true);
+            assert_eq!(data["reasons"], json!(["output_budget"]));
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnostics_wire_budget_marks_omissions_without_narrowing_cli() {
+        let dir = temp_test_dir("diag-wire");
+        let paths: Vec<_> = (0..6)
+            .map(|i| format!("diagnostics_number_{i}.rs"))
+            .collect();
+        for path in &paths {
+            std::fs::write(dir.join(path), "fn ok() {}").unwrap();
+        }
+        let manager = LspManager::with_overrides(1, Duration::from_secs(60), true, HashMap::new());
+        let query = |spill_enabled| {
+            let cfg = ToolRuntimeConfig {
+                inline_max_bytes: 1024,
+                spill_enabled,
+                ..Default::default()
+            };
+            run_diagnostics_inner(
+                parse_diagnostics_args(json!({"paths":paths}), cfg).unwrap(),
+                &dir,
+                (Duration::from_secs(5), Duration::from_secs(5)),
+                Arc::new(TreeSitterAstAnalyzer),
+                None,
+                &[],
+                &manager,
+            )
+        };
+        let cli = query(false).await.unwrap();
+        assert!(
+            cli.text.len() < 1024 && paths.iter().all(|p| cli.text.contains(p)),
+            "{}",
+            cli.text
+        );
+        assert_eq!(cli.structured_content.unwrap()["complete"], true);
+        let wire = crate::protocol::tool_result_bounded(query(true).await.unwrap(), 1024);
+        assert!(agyrs_core::budget::mcp_result_wire_len(&wire) <= 1024);
+        assert!(
+            wire["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("[partial] "),
+            "{wire}"
+        );
+        let data = &wire["structuredContent"];
+        assert_eq!(data["complete"], false);
+        assert_eq!(data["scan_complete"], true);
+        assert_eq!(data["results_omitted"], true);
+        assert_eq!(data["reasons"], json!(["output_budget"]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn semantic_reports_account_for_json_escaping_and_dropped_metadata() {
+        let cfg = ToolRuntimeConfig {
+            inline_max_bytes: 1024,
+            spill_enabled: true,
+            ..Default::default()
+        };
+        for (text, data) in [
+            ("\"".repeat(480), json!({"total":1})),
+            ("short".to_string(), json!({"snippet":"x".repeat(1024)})),
+        ] {
+            let report = bounded_report(text, data, Coverage::default(), None, &cfg);
+            let wire = crate::protocol::tool_result_bounded(report, cfg.inline_max_bytes);
+            assert!(agyrs_core::budget::mcp_result_wire_len(&wire) <= cfg.inline_max_bytes);
+            assert!(
+                wire["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("[partial] "),
+                "{wire}"
+            );
+            if let Some(metadata) = wire.get("structuredContent") {
+                assert_eq!(metadata["results_omitted"], true);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1765,9 +1962,12 @@ process.stdin.on("data", (chunk) => {
         assert!(diag.min_sev.is_none());
         assert!(diag.max_chars.is_none());
 
-        let unknown_diag = parse_diagnostics_args(json!({ "path": "a.rs", "bogus": 1 }), bytes)
-            .err()
-            .expect("unknown field rejected");
+        let unknown_diag = parse_diagnostics_args(
+            json!({ "path": "a.rs", "bogus": 1 }),
+            ToolRuntimeConfig::default(),
+        )
+        .err()
+        .expect("unknown field rejected");
         assert!(unknown_diag.is_error);
         assert!(
             unknown_diag.text.contains("unknown field"),
@@ -1775,9 +1975,12 @@ process.stdin.on("data", (chunk) => {
             unknown_diag.text
         );
 
-        let bad_range = parse_diagnostics_args(json!({ "path": "a.rs", "max_results": 0 }), bytes)
-            .err()
-            .expect("range rejected");
+        let bad_range = parse_diagnostics_args(
+            json!({ "path": "a.rs", "max_results": 0 }),
+            ToolRuntimeConfig::default(),
+        )
+        .err()
+        .expect("range rejected");
         assert!(
             bad_range.text.contains("must be between 1 and 200"),
             "{}",

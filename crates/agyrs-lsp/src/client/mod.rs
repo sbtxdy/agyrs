@@ -705,7 +705,8 @@ impl LspClient {
             |params| self.request_for_document(&synced, METHOD, params, deadline, timeout);
         let mut result = request(params.clone()).await?;
 
-        if result.as_array().is_none_or(Vec::is_empty)
+        let empty = |value: &Value| value.is_null() || value.as_array().is_some_and(Vec::is_empty);
+        if empty(&result)
             && (self.active_progress_count() > 0
                 || (include_declaration && self.started_at.elapsed() < Duration::from_secs(5)))
         {
@@ -727,21 +728,14 @@ impl LspClient {
             };
             if should_retry {
                 result = request(params).await?;
-                if result.as_array().is_none_or(Vec::is_empty) && self.active_progress_count() > 0 {
+                if empty(&result) && self.active_progress_count() > 0 {
                     return Err(indexing_timeout(METHOD, timeout));
                 }
             }
         }
 
         self.check_source(&synced, METHOD).await?;
-        let Some(items) = result.as_array() else {
-            return Ok(Vec::new());
-        };
-        Ok(parse_reference_locations(
-            items,
-            self.caps.position_encoding,
-            MAX_SYNC_DOC_BYTES,
-        ))
+        parse_reference_locations(&result, self.caps.position_encoding, MAX_SYNC_DOC_BYTES)
     }
 
     pub async fn prepare_and_rename(

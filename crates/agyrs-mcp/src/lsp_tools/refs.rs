@@ -7,11 +7,8 @@ use crate::ipc::broker::{self, Semantic};
 use crate::lsp_pos::{has_definition, resolve_pos0};
 use agyrs_analyze::SymbolRefsRequest;
 use agyrs_core::args::parse_strict_optional_bool;
-use agyrs_core::budget::{clamp_tool_output_to_wire_bytes, enforce_char_and_byte_budget};
-use agyrs_core::continuation::{omit_for_budget, overhead};
 use agyrs_core::lang::is_test_path;
-use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
-use agyrs_core::spill::exceeds_wire_budget;
+use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, resolve_checked_path};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_lsp::{LspError, LspLocation, LspManager};
 use std::path::{Path, PathBuf};
@@ -59,7 +56,8 @@ impl ReferenceScope {
         cwd: &Path,
         roots: &[PathBuf],
     ) -> Result<Self, ToolOutput> {
-        let paths = SymbolRefsRequest::parse_paths(args.paths.as_ref())?;
+        let paths =
+            SymbolRefsRequest::parse_semantic_paths(args.paths.as_ref(), args.action.is_some())?;
         let exclude_tests =
             parse_strict_optional_bool(args.exclude_tests.as_ref(), "exclude_tests")
                 .map_err(ToolOutput::err)?
@@ -139,23 +137,36 @@ impl ReferenceScope {
         &mut self,
         args: &mut SemanticRefsArgs,
         target: &ResolvedLspTarget<'_>,
+        cwd: &Path,
         analyzer: &dyn AstAnalyzer,
     ) {
-        if args.def_file.is_some() {
+        // A definition pinned elsewhere makes a lone paths entry a filter.
+        // Repeating the target in def_file must not narrow the workspace lookup.
+        if let Some(pin) = &args.def_file
+            && (args.path.is_some()
+                || !resolve_checked_path(pin, cwd).is_ok_and(|path| {
+                    canonicalize_best_effort(&path) == canonicalize_best_effort(&target.abs_path)
+                }))
+        {
             return;
         }
-        if let Some(symbol) = args.symbol.as_deref().or(target.detected_symbol.as_deref())
-            && has_definition(
-                &target.abs_path,
-                &analyzer.extract_symbols_from_str(&target.abs_path, &target.source_text),
-                symbol,
-            )
-        {
+        let is_definition = args
+            .symbol
+            .as_deref()
+            .or(target.detected_symbol.as_deref())
+            .is_some_and(|symbol| {
+                has_definition(
+                    &target.abs_path,
+                    &analyzer.extract_symbols_from_str(&target.abs_path, &target.source_text),
+                    symbol,
+                )
+            });
+        if is_definition && args.def_file.is_none() {
             args.def_file = args.path.as_ref().or(self.paths.first()).cloned();
         }
         // A standalone `paths` file with a declaration or cursor is a target.
         // `path` plus `paths` always encodes an explicit scope, including CLI --scope.
-        if args.path.is_none() && (args.def_file.is_some() || args.line.is_some()) {
+        if args.path.is_none() && (is_definition || args.line.is_some()) {
             self.paths.clear();
             self.canonical.clear();
         }
@@ -215,26 +226,7 @@ pub(super) fn render_fallback(
     {
         out.text.insert_str(0, "[partial] ");
     }
-    let bytes = cfg.inline_max_bytes;
-    let chars = max_chars.unwrap_or(bytes);
-    let wire_overflow = cfg.spill_enabled
-        && out.structured_content.as_ref().is_some_and(|data| {
-            exceeds_wire_budget(&out.text, bytes.saturating_sub(overhead(data)))
-        });
-    if out.text.len() > bytes || out.text.chars().count() > chars || wire_overflow {
-        if let Some(data) = &mut out.structured_content {
-            omit_for_budget(data);
-        }
-        if !out.text.starts_with("[partial] ") {
-            out.text.insert_str(0, "[partial] ");
-        }
-        if cfg.spill_enabled {
-            // The wire notice can replace a few multibyte characters with more ASCII characters.
-            out = clamp_tool_output_to_wire_bytes(out, bytes);
-        }
-        out.text = enforce_char_and_byte_budget(&out.text, chars, bytes);
-    }
-    out
+    super::fit_report_budget(out, max_chars, cfg)
 }
 
 #[cfg(test)]

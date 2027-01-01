@@ -134,11 +134,7 @@ pub fn resolve_language_server(
     if let Some(raw_override) = std::env::var_os(lang.env_override_var()) {
         let trimmed = raw_override.to_string_lossy().trim().to_string();
         if !trimmed.is_empty() {
-            let default_args: Vec<String> = specs
-                .first()
-                .map(|(_, args)| args.iter().map(|s| (*s).to_string()).collect())
-                .unwrap_or_default();
-            return resolve_explicit_override(lang, &trimmed, default_args, project_root);
+            return resolve_explicit_override(lang, &trimmed, project_root);
         }
     }
 
@@ -179,7 +175,7 @@ fn resolve_clangd(
         let path = Path::new(raw);
         if !path.is_absolute() || !path.is_file() {
             return Err(missing(format!(
-                "{} (absolute clangd executable)",
+                "set {} to an existing absolute clangd executable or unset it for discovery",
                 lang.env_override_var()
             )));
         }
@@ -247,7 +243,7 @@ fn resolve_typescript_server(
             LspLanguage::TypeScript,
             "tsgo",
             tsgo,
-            vec!["--lsp".to_string(), "--stdio".to_string()],
+            native_ts_args(),
             project_root,
         );
     }
@@ -257,7 +253,7 @@ fn resolve_typescript_server(
             LspLanguage::TypeScript,
             "typescript-native-lsp",
             native_tsc,
-            vec!["--lsp".to_string(), "--stdio".to_string()],
+            native_ts_args(),
             project_root,
         );
     }
@@ -276,6 +272,10 @@ fn resolve_typescript_server(
         language: LspLanguage::TypeScript.as_str().to_string(),
         tried: "typescript-language-server, tsgo, typescript-native-lsp".to_string(),
     })
+}
+
+fn native_ts_args() -> Vec<String> {
+    vec!["--lsp".into(), "--stdio".into()]
 }
 
 fn find_tsserver_js(project_root: &Path, ts_ls_exe: Option<&Path>) -> Option<(PathBuf, bool)> {
@@ -348,19 +348,26 @@ pub fn resolve_explicit_path(
     exe_or_script: &Path,
     project_root: &Path,
 ) -> Result<LspDetectedServer, LspError> {
-    let specs = candidate_specs(lang);
-    let base_args: Vec<String> = specs
-        .first()
-        .map(|(_, args)| args.iter().map(|s| (*s).to_string()).collect())
-        .unwrap_or_default();
     let server_name = exe_or_script
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or(lang.as_str())
-        .to_string();
+        .unwrap_or(lang.as_str());
+    let base_args = if lang == LspLanguage::TypeScript
+        && (server_name.eq_ignore_ascii_case("tsgo")
+            || exe_or_script
+                .file_name()
+                .is_some_and(|s| s.eq_ignore_ascii_case("tsc.exe")))
+    {
+        native_ts_args()
+    } else {
+        candidate_specs(lang)
+            .first()
+            .map(|(_, args)| args.iter().map(|s| (*s).to_string()).collect())
+            .unwrap_or_default()
+    };
     finalize_launch_spec(
         lang,
-        &server_name,
+        server_name,
         exe_or_script.to_path_buf(),
         base_args,
         project_root,
@@ -378,33 +385,22 @@ pub(crate) const SUPPORTED_LANGUAGES: [LspLanguage; 5] = [
 fn resolve_explicit_override(
     lang: LspLanguage,
     raw: &str,
-    base_args: Vec<String>,
     project_root: &Path,
 ) -> Result<LspDetectedServer, LspError> {
     let candidate = PathBuf::from(raw);
-    if candidate.components().count() > 1 || candidate.is_absolute() {
-        if !candidate.is_file() {
-            return Err(LspError::ServerNotInstalled {
-                language: lang.as_str().to_string(),
-                tried: raw.to_string(),
-            });
-        }
-        let server_name = candidate
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(lang.as_str())
-            .to_string();
-        return finalize_launch_spec(lang, &server_name, candidate, base_args, project_root);
+    let path = if candidate.components().count() > 1 || candidate.is_absolute() {
+        candidate.is_file().then_some(candidate)
+    } else {
+        find_windows_executable_in_dirs(raw, &build_search_dirs(lang, project_root))
     }
-
-    let search_dirs = build_search_dirs(lang, project_root);
-    if let Some(exe_path) = find_windows_executable_in_dirs(raw, &search_dirs) {
-        return finalize_launch_spec(lang, raw, exe_path, base_args, project_root);
-    }
-    Err(LspError::ServerNotInstalled {
+    .ok_or_else(|| LspError::ServerNotInstalled {
         language: lang.as_str().to_string(),
-        tried: raw.to_string(),
-    })
+        tried: format!(
+            "executable specified by {} not found. Correct or unset the override",
+            lang.env_override_var()
+        ),
+    })?;
+    resolve_explicit_path(lang, &path, project_root)
 }
 
 fn finalize_launch_spec(
@@ -709,9 +705,39 @@ mod tests {
             &second.join("missing.exe"),
             &second,
         ] {
-            assert!(resolve_clangd(&project, Some(invalid.as_os_str()), Some(&path)).is_err());
+            let err = resolve_clangd(&project, Some(invalid.as_os_str()), Some(&path))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("AGYRS_LSP_CPP_BIN") && !err.contains("on PATH"),
+                "{err}"
+            );
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_typescript_uses_native_args_only_for_native_servers() {
+        let lang = LspLanguage::TypeScript;
+        for name in [
+            "tsgo.exe",
+            "TSC.EXE",
+            "typescript-language-server.exe",
+            "custom.exe",
+        ] {
+            let native = matches!(name, "tsgo.exe" | "TSC.EXE");
+            let path = Path::new(name);
+            let server = resolve_explicit_path(lang, path, Path::new(".")).unwrap();
+            let expected: &[&str] = if native {
+                &["--lsp", "--stdio"]
+            } else {
+                &["--stdio"]
+            };
+            assert_eq!(server.args, expected, "{name}");
+        }
+        let err =
+            resolve_explicit_override(lang, "./missing-tsgo.exe", Path::new(".")).unwrap_err();
+        assert!(err.to_string().contains("AGYRS_LSP_TS_BIN"));
     }
 
     #[test]

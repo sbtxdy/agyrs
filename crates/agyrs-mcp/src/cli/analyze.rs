@@ -49,7 +49,7 @@ const ACTION_FLAGS: &[(&str, &str)] = &[
     ("line", "--line <N>               1-based line number"),
     (
         "character",
-        "--character <N>          0-based UTF-16 character column",
+        "--character <N>          0-based UTF-16 column with --line, omit --symbol",
     ),
     (
         "include_declaration",
@@ -131,7 +131,7 @@ const ACTION_FLAGS: &[(&str, &str)] = &[
     ),
     (
         "include_rdeps",
-        "--include-rdeps[=bool]   Also expand reverse dependents",
+        "--include-rdeps[=bool]   Also expand reverse dependents with --from-deps",
     ),
     (
         "compress",
@@ -154,15 +154,16 @@ fn path_help(action: Option<&str>) -> String {
             };
             match action {
                 "diagnostics" => format!("  -p, --path <FILE>        Up to {limit} files. Omit to check supported Git dirty files.\n"),
-                "semantic_refs" => format!("  -p, --path <PATH>        Up to {limit} paths. A single file with a definition or --line searches workspace-wide.\n                           Use agyrs semantic-refs --scope <PATH> to restrict results.\n"),
+                "semantic_refs" => format!("  -p, --path <PATH>        Up to {limit} paths. A single file with a definition or --line searches workspace-wide\n                           unless --def-file names another file. Use agyrs semantic-refs --scope <PATH> to restrict results.\n"),
                 _ => format!("  -p, --path <PATH>        Repeat or supply [PATHS...] (max {limit})\n"),
             }
         }
     }
 }
 
-fn flag_limits(field: &str, _action: Option<&str>) -> String {
+fn flag_limits(field: &str, action: Option<&str>) -> String {
     match field {
+        "def_file" if action == Some("semantic_refs") => " for static fallback".into(),
         "max_callers_per_symbol" => format!(
             " ({MIN_CALLERS_PER_SYMBOL}..={MAX_CALLERS_PER_SYMBOL}, default: {DEFAULT_CALLERS_PER_SYMBOL})"
         ),
@@ -230,7 +231,13 @@ pub(super) fn help_text(action: Option<&str>) -> String {
     if matches!(action, Some("diagnostics" | "semantic_refs" | "lsp_status")) {
         text.push_str(&format!(" ({MIN_LSP_CHARS}..={MAX_LSP_CHARS})"));
     }
-    text.push_str(&format!("\n  --max-bytes <N>          UTF-8 byte ceiling ({MIN_INLINE_MAX_BYTES}..={CLI_MAX_BYTES_CEILING}, default: {DEFAULT_INLINE_MAX_BYTES} / env)\n  --timeout <SEC>          Timeout budget in seconds (1..=600, default: {MCP_CALL_BUDGET_SEC})\n"));
+    text.push_str(&format!("\n  --max-bytes <N>          UTF-8 byte ceiling ({MIN_INLINE_MAX_BYTES}..={CLI_MAX_BYTES_CEILING}, default: {DEFAULT_INLINE_MAX_BYTES} / env)\n  --timeout <SEC>          Requested seconds (1..=600, default: {MCP_CALL_BUDGET_SEC})\n"));
+    if !matches!(action, Some("diagnostics" | "lsp_status")) {
+        text.push_str("                           Static analysis clamps its scan budget to 5..=300 seconds.\n");
+    }
+    if matches!(action, None | Some("diagnostics" | "semantic_refs")) {
+        text.push_str(&format!("                           LSP budget at most {MCP_CALL_BUDGET_SEC} seconds, subject to shorter query limits.\n"));
+    }
     text.push_str("  --json-file <FILE>       Read JSON payload ({action,...}) from file\n  --json-stdin             Read JSON payload from stdin\n  --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n  -h, --help               Show this help");
     text
 }
@@ -561,6 +568,11 @@ mod tests {
             DEFAULT_PACK_FILES,
         );
         let help = help_text(Some(action));
+        assert!(
+            help.lines()
+                .any(|line| line.contains("--include-rdeps") && line.contains("--from-deps"))
+        );
+        assert!(help.contains("5..=300"));
         let limits = format!("({min}..={max}, default: {default})");
         assert!(
             help.lines()
@@ -591,6 +603,7 @@ mod tests {
         assert!(!diagnostics.contains("or directory"));
         let refs = help_text(Some("semantic_refs"));
         assert!(refs.contains("workspace-wide") && refs.contains("agyrs semantic-refs --scope"));
+        assert!(refs.contains("static fallback"));
     }
 
     #[tokio::test]

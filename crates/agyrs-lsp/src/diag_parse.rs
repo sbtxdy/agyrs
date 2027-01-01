@@ -1,7 +1,9 @@
 use crate::position::{
     PositionEncoding, byte_col_to_lsp_col, lsp_pos_to_one_based_utf8, nth_line_without_eol,
 };
-use crate::types::{LspDiagnostic, LspDiagnosticRelated, LspDiagnosticSeverity, LspLocation};
+use crate::types::{
+    LspDiagnostic, LspDiagnosticRelated, LspDiagnosticSeverity, LspError, LspLocation,
+};
 use agyrs_core::encoding::{
     BoundedTextReadWithMeta, RequestedEncoding, read_text_file_bounded_auto_gb_with_meta,
 };
@@ -269,28 +271,37 @@ pub(crate) fn merge_and_dedup_diagnostics(
 }
 
 pub(crate) fn parse_reference_locations(
-    items: &[Value],
+    result: &Value,
     position_encoding: PositionEncoding,
     max_file_bytes: u64,
-) -> Vec<LspLocation> {
+) -> Result<Vec<LspLocation>, LspError> {
+    // Null and [] are valid empty replies. A malformed item invalidates
+    // the count, so let the caller fall back instead of dropping locations.
+    let malformed = || LspError::Protocol {
+        method: "textDocument/references".into(),
+        message: "malformed or unsupported reference location".into(),
+    };
+    let items = match result {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(items) => items,
+        _ => return Err(malformed()),
+    };
     let mut out = Vec::with_capacity(items.len());
     let mut file_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
     for item in items {
-        let Some(loc_uri) = item.get("uri").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(loc_path) = file_uri_to_path(loc_uri) else {
-            continue;
-        };
+        let loc_path = item
+            .get("uri")
+            .and_then(Value::as_str)
+            .and_then(file_uri_to_path)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(malformed)?;
         let canon = canonicalize_best_effort(&loc_path);
-        let Some(range) = item.get("range") else {
-            continue;
-        };
-        let (Some((sl, sc)), Some((el, ec))) =
-            (parse_pos(range.get("start")), parse_pos(range.get("end")))
-        else {
-            continue;
-        };
+        let range = item.get("range").ok_or_else(malformed)?;
+        let (sl, sc) = parse_pos(range.get("start")).ok_or_else(malformed)?;
+        let (el, ec) = parse_pos(range.get("end")).ok_or_else(malformed)?;
+        if (sl, sc) > (el, ec) {
+            return Err(malformed());
+        }
         let text_opt = read_cached_text(&mut file_cache, &canon, max_file_bytes);
         let (line, column) = lsp_pos_to_one_based_utf8(text_opt, sl, sc, position_encoding);
         let (end_line, end_column) = lsp_pos_to_one_based_utf8(text_opt, el, ec, position_encoding);
@@ -302,7 +313,7 @@ pub(crate) fn parse_reference_locations(
             end_column,
         });
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn to_lsp_col(
@@ -345,6 +356,28 @@ mod tests {
             source: source.map(ToOwned::to_owned),
             message: message.to_string(),
             related,
+        }
+    }
+
+    #[test]
+    fn malformed_reference_locations_cannot_be_reported_as_complete() {
+        let parse = |value: Value| parse_reference_locations(&value, PositionEncoding::Utf16, 1024);
+        assert!(parse(Value::Null).unwrap().is_empty());
+        assert!(parse(json!([])).unwrap().is_empty());
+        let uri = path_to_file_uri(&std::env::current_exe().unwrap()).unwrap();
+        let location = json!({"uri":uri, "range":{
+            "start":{"line":0, "character":2}, "end":{"line":0, "character":4}
+        }});
+        assert_eq!(parse(json!([location])).unwrap().len(), 1);
+        for invalid in [
+            json!({}),
+            json!([location, null]),
+            json!([{"uri":uri}]),
+            json!([{"uri":uri, "range":{
+                "start":{"line":1, "character":0}, "end":{"line":0, "character":0}
+            }}]),
+        ] {
+            assert!(matches!(parse(invalid), Err(LspError::Protocol { .. })));
         }
     }
 

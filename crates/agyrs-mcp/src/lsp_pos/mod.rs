@@ -8,19 +8,35 @@ use code_mask::{
 };
 use std::path::Path;
 
-fn utf16_col_to_byte_col(line_text: &str, utf16_col: usize) -> usize {
+pub(crate) fn validate_position(
+    line: Option<usize>,
+    character: Option<usize>,
+    symbol: Option<&str>,
+) -> Result<(), String> {
+    if line == Some(0) || character.is_some() && (line.is_none() || symbol.is_some()) {
+        return Err(
+            "Error: use 1-based 'line' with at most one of 'character' and 'symbol'.".into(),
+        );
+    }
+    Ok(())
+}
+
+fn utf16_col_to_byte_col(line_text: &str, utf16_col: usize) -> Result<usize, String> {
     let mut acc = 0usize;
     for (idx, ch) in line_text.char_indices() {
-        if acc >= utf16_col {
-            return idx;
+        if acc == utf16_col {
+            return Ok(idx);
         }
-        let units = ch.len_utf16();
-        if acc.saturating_add(units) > utf16_col {
-            return idx;
+        acc += ch.len_utf16();
+        if acc > utf16_col {
+            break;
         }
-        acc += units;
     }
-    line_text.len()
+    (acc == utf16_col)
+        .then_some(line_text.len())
+        .ok_or_else(|| {
+            "Error: 'character' must be a valid UTF-16 boundary on the requested line.".into()
+        })
 }
 
 fn parse_top_level_target(target: &str) -> Option<&str> {
@@ -516,14 +532,9 @@ pub(crate) fn inspect_position(
             .lines()
             .nth(index)
             .ok_or_else(|| format!("Error: line {line1} out of range."))?;
-        let byte = character.map(|column| utf16_col_to_byte_col(text, column));
-        if let Some(byte) = byte
-            && Some(text[..byte].encode_utf16().count()) != character
-        {
-            return Err(
-                "Error: 'character' must be a valid UTF-16 boundary on the requested line.".into(),
-            );
-        }
+        let byte = character
+            .map(|column| utf16_col_to_byte_col(text, column))
+            .transpose()?;
         if detect_file_lang(file) == Some(FileLang::PowerShell)
             && let Some((offset, name)) = powershell_position(source, index, byte, symbol)?
         {
@@ -565,6 +576,7 @@ pub(crate) fn resolve_pos0(
     symbol: Option<&str>,
     analyzer: &dyn AstAnalyzer,
 ) -> Result<((u32, u32), Option<String>), String> {
+    validate_position(line_1based, char_0based_utf16, symbol)?;
     let lines: Vec<&str> = content
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
@@ -574,7 +586,7 @@ pub(crate) fn resolve_pos0(
     }
 
     if let Some(line1) = line_1based {
-        if line1 == 0 || line1 > lines.len() {
+        if line1 > lines.len() {
             return Err(format!(
                 "Error: line {line1} out of range (1..={}) in '{}'.",
                 lines.len(),
@@ -582,7 +594,9 @@ pub(crate) fn resolve_pos0(
             ));
         }
         let line_text = lines[line1 - 1];
-        let byte = char_0based_utf16.map(|column| utf16_col_to_byte_col(line_text, column));
+        let byte = char_0based_utf16
+            .map(|column| utf16_col_to_byte_col(line_text, column))
+            .transpose()?;
         if detect_file_lang(file) == Some(FileLang::PowerShell)
             && let Some((offset, name)) = powershell_position(content, line1 - 1, byte, symbol)?
         {
@@ -693,6 +707,36 @@ mod tests {
 
     fn parent_matches(container: &str, want_parent: &str) -> bool {
         parent_match_rank(container, want_parent) > 0
+    }
+
+    #[test]
+    fn lsp_positions_reject_conflicting_selectors_and_invalid_utf16_offsets() {
+        let resolve = |line, column, symbol| {
+            resolve_pos0(
+                Path::new("test.ts"),
+                "foo(); bar();\n'🦀'; foo();",
+                line,
+                Some(column),
+                symbol,
+                &TreeSitterAstAnalyzer,
+            )
+        };
+        for line in [None, Some(1)] {
+            assert!(
+                resolve(line, 7, Some("foo"))
+                    .unwrap_err()
+                    .contains("at most one")
+            );
+        }
+        assert_eq!(resolve(Some(1), 7, None).unwrap().1.as_deref(), Some("bar"));
+        for column in [2, 100] {
+            assert!(
+                resolve(Some(2), column, None)
+                    .unwrap_err()
+                    .contains("UTF-16")
+            );
+        }
+        assert_eq!(resolve(Some(2), 6, None).unwrap().0, (1, 8));
     }
 
     #[test]

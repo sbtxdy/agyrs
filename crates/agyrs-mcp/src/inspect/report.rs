@@ -118,7 +118,7 @@ impl Definition {
 }
 
 impl Context {
-    fn locations(&self, sites: &[InspectionSite]) -> String {
+    fn locations(&self, sites: &[InspectionSite], coverage: &mut Coverage) -> String {
         let mut result: Vec<_> = sites
             .iter()
             .take(self.limit)
@@ -130,12 +130,18 @@ impl Context {
             })
             .collect();
         if sites.len() > self.limit {
+            coverage.omit("max_results");
             result.push(format!("[partial] +{} more", sites.len() - self.limit));
         }
         result.join(", ")
     }
 
-    fn definition(&self, target: &Target, sites: &[InspectionSite]) -> Result<Definition, String> {
+    fn definition(
+        &self,
+        target: &Target,
+        sites: &[InspectionSite],
+        coverage: &mut Coverage,
+    ) -> Result<Definition, String> {
         let local_line = target.pos.0 as usize + 1;
         let language = detect_file_lang(&target.path);
         let name_matches = |sym: &OutlineSymbol| {
@@ -172,7 +178,7 @@ impl Context {
             _ => {
                 return Err(format!(
                     "[semantic] Ambiguous definitions: {}",
-                    self.locations(sites)
+                    self.locations(sites, coverage)
                 ));
             }
         };
@@ -510,6 +516,7 @@ impl Context {
         target: Target,
         result: Option<Result<LspInspection, LspError>>,
     ) -> Result<Report, String> {
+        let mut coverage = Coverage::default();
         let mut definitions = Vec::new();
         let mut references = None;
         let mut hover = "[partial] Hover: unavailable".to_string();
@@ -539,6 +546,7 @@ impl Context {
                         ));
                     }
                     if items.len() > self.limit {
+                        coverage.omit("max_results");
                         hints.push_str("\n[partial] Type hints limited.");
                     }
                     semantic |= !items.is_empty();
@@ -547,7 +555,10 @@ impl Context {
                     implementations = if sites.is_empty() {
                         "[semantic] Implementations: 0".to_string()
                     } else {
-                        format!("[semantic] Implementations: {}", self.locations(&sites))
+                        format!(
+                            "[semantic] Implementations: {}",
+                            self.locations(&sites, &mut coverage)
+                        )
                     };
                     semantic |= !sites.is_empty();
                 }
@@ -565,9 +576,8 @@ impl Context {
             Some(Err(err)) => format!("[static] {} [fallback: {err}]", target.symbol),
             None => format!("[static] {}", target.symbol),
         };
-        let definition = self.definition(&target, &definitions);
+        let definition = self.definition(&target, &definitions, &mut coverage);
         let def = definition.as_ref().ok();
-        let mut coverage = Coverage::default();
         let callers = self
             .callers(&target, def, references.as_deref(), &mut coverage)
             .unwrap_or_else(|err| {

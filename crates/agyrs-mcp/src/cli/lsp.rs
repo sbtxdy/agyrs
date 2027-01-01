@@ -24,6 +24,12 @@ pub(super) async fn run_lsp_cli(args: &[String]) -> Result<CliOutcome, CliOutcom
         ));
     };
 
+    // Ignoring a JSON selector on stop would silently stop every server.
+    if cli.common.json_file.is_some() || cli.common.json_stdin {
+        return Err(CliOutcome::usage_err(
+            "Error: `lsp` does not accept --json-file or --json-stdin. Use --language and/or --path to select the server.",
+        ));
+    }
     let mut action = cli.action;
     let mut language = cli.language;
     for pos in cli.positionals {
@@ -57,4 +63,20 @@ pub(super) async fn run_lsp_cli(args: &[String]) -> Result<CliOutcome, CliOutcom
             .await;
     LspManager::global().shutdown_all().await;
     Ok(CliOutcome::from_tool_output(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_rejects_json_scope_before_dispatch() {
+        for arg in ["--json-file=scope.json", "--json-stdin"] {
+            let err = run_lsp_cli(&["stop".into(), arg.into(), "--no-ipc".into()])
+                .await
+                .unwrap_err();
+            assert_eq!(err.exit_code, 2);
+            assert!(err.stderr.contains("--language") && err.stderr.contains("--path"));
+        }
+    }
 }

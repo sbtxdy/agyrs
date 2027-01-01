@@ -68,7 +68,14 @@ mod tests {
             let mut args = json!({"action": action, "toolSummary":"read"});
             args[field] = Value::Null;
             let error = if action == "diagnostics" {
-                super::super::parse_diagnostics_args(args, 1024).err()
+                super::super::parse_diagnostics_args(
+                    args,
+                    ToolRuntimeConfig {
+                        inline_max_bytes: 1024,
+                        ..ToolRuntimeConfig::default()
+                    },
+                )
+                .err()
             } else {
                 super::super::parse_semantic_refs_args(args, 1024).err()
             }
