@@ -4,6 +4,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
+// PowerShell wraps exception text at the console width and repeats the margin.
+export function syncErrorText(stderr) {
+  return stripVTControlCharacters(stderr).replace(/\r?\n[ \t]*\|[ \t]+/g, " ");
+}
+
 // Include empty directories, dangling links and the separate backing trees.
 function treeSnapshot(dir, sha256File) {
   return Object.fromEntries(fs.readdirSync(dir, { withFileTypes: true }).map(entry => {
@@ -273,7 +278,7 @@ export function checkSyncRecovery({ repoRoot, baseTmp, runSync, isolatedEnv, sha
     let output;
     assert.throws(() => runSync(opts, { ...session, ...fault }), err => {
       if (err.status !== 1) return false;
-      output = stripVTControlCharacters(err.stdout + "\n" + err.stderr);
+      output = stripVTControlCharacters(err.stdout) + "\n" + syncErrorText(err.stderr);
       return true;
     });
     return output;

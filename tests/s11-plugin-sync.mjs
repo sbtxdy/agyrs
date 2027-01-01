@@ -8,7 +8,7 @@ import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { buildIsolatedEnv } from "./sandbox-env.mjs";
 import { NativeStdioMcpClient, toolText } from "./shell-blackbox/client.mjs";
-import { checkSyncDestinations, checkSyncRecovery } from "./s11-sync-recovery.mjs";
+import { checkSyncDestinations, checkSyncRecovery, syncErrorText } from "./s11-sync-recovery.mjs";
 
 function findWindowsShell() {
   for (const exe of ["pwsh", "powershell"]) {
@@ -1136,7 +1136,7 @@ export async function s11PluginPackagingAndSync({
       fs.copyFileSync(expectedAbsBin, competingBin);
       assert.throws(
         () => runSync({ repoRoot: releasePkgDir, pluginDir: competing }, { S11_COMPETING_PUBLISHER: "1" }),
-        /Cannot restore/,
+        err => err.status === 1 && /Cannot restore/.test(syncErrorText(err.stderr)),
       );
       assert.equal(fs.readFileSync(competingBin, "utf8"), "concurrent publication");
       const backup = fs.readdirSync(path.dirname(competingBin)).filter(name => name.startsWith("agyrs.exe.old."));
