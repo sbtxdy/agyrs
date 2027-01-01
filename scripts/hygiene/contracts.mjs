@@ -235,7 +235,7 @@ export function checkAnalyzeActionLockstep(analyzeActions, ruleEntries) {
       issues.push({
         rule: "ANALYZE_ACTION_LOCKSTEP",
         location: `${rel} needs a registered analyze action 'task_context' for navigation`,
-        fix: "Keep the default `analyze` action `task_context` in the schema and routing rules.",
+        fix: 'Keep the `analyze` action `task_context` registered and show its explicit use in the routing rules, e.g. `{"action":"task_context"}`.',
       });
     }
 

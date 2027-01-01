@@ -74,15 +74,83 @@ test("the hygiene CLI runs through a directory junction", t => {
   assert.match(stdout, /^agyrs hygiene check PASSED \(crates=[1-9]\d*,/m);
 });
 
-test("required Node steps reject skipped-only or missing summaries and report partial skips", t => {
+function createCheckWorkspace(t) {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-check-step-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dir, "scripts"));
   fs.mkdirSync(path.join(dir, "tests"));
+  for (const file of ["check.ps1", "build-snapshot.ps1", "test-guards.ps1"]) {
+    fs.copyFileSync(path.join(REPO_ROOT, "scripts", file), path.join(dir, "scripts", file));
+  }
+  return dir;
+}
+
+test("missing hygiene engine reports the Cargo dependency and bootstrap command", t => {
+  const root = createCheckWorkspace(t);
+  for (const binary of [undefined, path.join(root, "missing.exe")]) {
+    assert.throws(() => resolveToolManifestBinary(binary, { root, env: {} }),
+      /--agyrs-bin.*AGYRS_BIN.*cargo metadata.*pwsh -File scripts\/check\.ps1 hygiene/);
+  }
+});
+
+test("L3 rerun hints select the same binary with custom target, profile and PowerShell quoting", t => {
+  const dir = createCheckWorkspace(t);
+  const env = {
+    ...process.env, TEMP: dir, TMP: dir, TMPDIR: dir,
+    CARGO_TARGET_DIR: "target O'Neil $local", CARGO_BUILD_TARGET: "x86_64-pc-windows-msvc",
+    AGYRS_BUILD_GIT_SHA: "abcd1234abcd", AGYRS_BUILD_GIT_DIRTY: "false",
+    AGYRS_UNIFIED_BIN: "old-unified", AGYRS_SHELL_BIN: "old-shell",
+  };
+  delete env.AGYRS_BIN;
+  delete env.NODE_TEST_CONTEXT;
+  const binary = path.join(dir, env.CARGO_TARGET_DIR, env.CARGO_BUILD_TARGET, "drill", "agyrs.exe");
+  fs.mkdirSync(path.dirname(binary), { recursive: true });
+  fs.writeFileSync(binary, "fixture");
+  const options = { cwd: dir, env, encoding: "utf8", windowsHide: true };
+  for (const [file, flag, expectedStatus = 23] of [
+    ["scripts/check-hygiene.mjs", "--agyrs-bin"], ["tests/hygiene-gates.mjs"],
+    ["scripts/prefix-budget.mjs", "--bin"], ["tests/phase1-workflows.mjs"],
+    ["tests/shell-blackbox/run.mjs", undefined, 4],
+  ]) {
+    const run = spawnSync("pwsh", ["-NoProfile", "-Command", `
+      function rustc { 'fixture' }
+      function cargo-nextest {}
+      function cargo {
+        if ($args[0] -eq 'nextest') { 'Summary [ 0.01s] 1 test run: 1 passed, 0 skipped' }
+        $global:LASTEXITCODE = 0
+      }
+      function node {
+        if ($args -contains '${file}') { $global:LASTEXITCODE = ${expectedStatus === 4 ? 0 : expectedStatus}; return }
+        if ($args[0] -eq '--test') { '# pass 1' }
+        if ($args[0] -eq 'tests/run-blackbox-stress.mjs') { 'PASS: all 1' }
+        if ($args[0] -eq 'tests/behavior.mjs') { '{"ok":true}' }
+        if ($args[0] -eq 'tests/phase1-workflows.mjs') { '{"results":[{"firstPassRate":1}],"terminal":{"results":[{"firstPassRate":1}]}}' }
+        $global:LASTEXITCODE = 0
+      }
+      & ./scripts/check.ps1 l3 -WithE2e -E2eProfile drill -Compact
+      exit $LASTEXITCODE
+    `], options);
+    assert.equal(run.status, expectedStatus, run.stdout + run.stderr);
+    if (expectedStatus === 4) assert.match(run.stderr, /missing the Node TAP pass count/);
+    const hint = run.stderr.match(/^Rerun: (.+)$/m)?.[1];
+    assert.ok(hint?.includes(file), run.stderr);
+    // Replay the printed command against a stub instead of matching its spelling.
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), [
+      'import assert from "node:assert/strict";',
+      flag ? `assert.deepEqual(process.argv.slice(2), ${JSON.stringify([flag, binary])});`
+        : file === "tests/hygiene-gates.mjs" ? `assert.equal(process.env.AGYRS_BIN, ${JSON.stringify(binary)});`
+        : `assert.deepEqual([process.env.AGYRS_UNIFIED_BIN, process.env.AGYRS_SHELL_BIN], ${JSON.stringify([binary, binary])});`,
+      'console.log("reran selected engine");',
+    ].join("\n"));
+    const output = execFileSync("pwsh", ["-NoProfile", "-Command", hint], options);
+    assert.match(output, /reran selected engine/);
+  }
+});
+
+test("required Node steps reject skipped-only or missing summaries and report partial skips", t => {
+  const dir = createCheckWorkspace(t);
   const runner = path.join(dir, "scripts", "check.ps1");
-  fs.copyFileSync(path.join(REPO_ROOT, "scripts", "check.ps1"), runner);
-  fs.copyFileSync(path.join(REPO_ROOT, "scripts", "build-snapshot.ps1"), path.join(dir, "scripts", "build-snapshot.ps1"));
-  fs.copyFileSync(path.join(REPO_ROOT, "scripts", "test-guards.ps1"), path.join(dir, "scripts", "test-guards.ps1"));
   fs.writeFileSync(path.join(dir, "scripts", "check-hygiene.mjs"), [
     'import assert from "node:assert/strict";',
     'assert.deepEqual(process.argv.slice(2), ["--agyrs-bin", process.env.AGYRS_BIN]);',
@@ -989,6 +1057,7 @@ test("manifest analyze actions match schema enums and every moved-tool hint", ()
 
 test("ANALYZE_ACTION_LOCKSTEP enforces the registered navigation route and rejects legacy CLI hints", () => {
   const actions = parseToolManifest(readSchema(["--manifest"])).analyzeActions;
+  assert.ok(readSchema(["analyze"]).inputSchema.required.includes("action"));
   const realWinRule = fs.readFileSync(
     path.join(REPO_ROOT, "plugin", "rules", "AGENTS.windows.md"),
     "utf8"
@@ -1018,7 +1087,9 @@ test("ANALYZE_ACTION_LOCKSTEP enforces the registered navigation route and rejec
       (i) =>
         i.rule === "ANALYZE_ACTION_LOCKSTEP" &&
         i.location.includes("AGENTS.windows.md") &&
-        i.location.includes("task_context")
+        i.location.includes("task_context") &&
+        i.fix.includes('{"action":"task_context"}') &&
+        !i.fix.includes("default")
     ),
     JSON.stringify(missingActionIssues)
   );

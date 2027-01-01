@@ -90,7 +90,12 @@ function Format-FirstRootCause([string]$LogFile) {
     return @($lines[$tailStart..($lines.Count - 1)])
 }
 
-function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireNodeSummary, [string]$RustTestRunner, [string]$RequirePattern = "") {
+function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireNodeSummary, [string]$RustTestRunner, [string]$RequirePattern = "", [string]$RerunHint = "") {
+    function Stop-InvalidCheckSummary([string]$Reason) {
+        [Console]::Error.WriteLine("ERROR: Step '$Label' $Reason. Log: $LogFile")
+        if ($RerunHint) { [Console]::Error.WriteLine("Rerun: $RerunHint") }
+        exit 4
+    }
     $raw = if (Test-Path -LiteralPath $LogFile) { Get-Content -LiteralPath $LogFile -Raw }
     if ($raw) {
         $raw = $raw -replace '\x1b\[[0-9;]*[A-Za-z]', ''
@@ -101,8 +106,7 @@ function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireN
             $passCounts = [regex]::Matches($raw, '(?m)^# pass (\d+)\r?$')
         }
         if ($passCounts.Count -eq 0) {
-            [Console]::Error.WriteLine("ERROR: Step '$Label' is missing the Node TAP pass count. Log: $LogFile")
-            exit 4
+            Stop-InvalidCheckSummary "is missing the Node TAP pass count"
         }
         $passed = 0
         foreach ($count in $passCounts) {
@@ -110,28 +114,24 @@ function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireN
         }
         $emptyFiles = [regex]::Matches($raw, '(?m)^1\.\.0\r?\n# Subtest: ([^\r\n]+)\r?\nok \d+ - \1\r?$').Count
         if ($passed -le $emptyFiles) {
-            [Console]::Error.WriteLine("ERROR: Step '$Label' passed 0 Node tests. Log: $LogFile")
-            exit 4
+            Stop-InvalidCheckSummary "passed 0 Node tests"
         }
         if ($raw -match '(?m)^# fail [1-9]\d*\r?$') {
-            [Console]::Error.WriteLine("ERROR: Step '$Label' reported failed Node tests. Log: $LogFile")
-            exit 4
+            Stop-InvalidCheckSummary "reported failed Node tests"
         }
         if ($raw -match '(?m)^# skipped (\d+)\r?$' -and [int]$Matches[1] -gt 0) {
             $SkippedNotes.Add("${Label}: $($Matches[1]) skipped")
         }
     } else {
         if ($RequirePattern -and (-not $raw -or $raw -notmatch $RequirePattern)) {
-            [Console]::Error.WriteLine("ERROR: Step '$Label' is missing required output pattern '$RequirePattern'. Log: $LogFile")
-            exit 4
+            Stop-InvalidCheckSummary "is missing required output pattern '$RequirePattern'"
         }
         try {
             foreach ($note in (Get-RustTestNotes -Text $raw -Runner $RustTestRunner)) {
                 $SkippedNotes.Add("${Label}: $note")
             }
         } catch {
-            [Console]::Error.WriteLine("ERROR: Step '$Label' $($_.Exception.Message). Log: $LogFile")
-            exit 4
+            Stop-InvalidCheckSummary $_.Exception.Message
         }
     }
     if (-not $raw) { return }
@@ -225,7 +225,7 @@ function Invoke-Step {
         exit $exitCode
     }
 
-    Inspect-StepSummary -Label $Label -LogFile $logFile -RequireNodeSummary:$RequireNodeSummary -RustTestRunner $RustTestRunner -RequirePattern $RequirePattern
+    Inspect-StepSummary -Label $Label -LogFile $logFile -RequireNodeSummary:$RequireNodeSummary -RustTestRunner $RustTestRunner -RequirePattern $RequirePattern -RerunHint $RerunHint
     if (-not $Compact) {
         Write-Host "    OK ($([Math]::Round($sw.Elapsed.TotalSeconds, 2))s)" -ForegroundColor Green
     }
@@ -259,6 +259,21 @@ function Test-HygieneBinaryStale([string]$BinaryPath) {
     return $false
 }
 
+function ConvertTo-CheckPathLiteral([string]$Path) {
+    $escaped = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Path)
+    return "'$escaped'"
+}
+
+function Get-NodeRerunHint([string]$Command, [string]$E2eBinary) {
+    # The standalone runners have different defaults. Pin the same engine in a child shell.
+    $binding = if ($E2eBinary) {
+        "`$env:AGYRS_UNIFIED_BIN = `$env:AGYRS_SHELL_BIN = $(ConvertTo-CheckPathLiteral $E2eBinary)"
+    } else {
+        "`$env:AGYRS_BIN = $(ConvertTo-CheckPathLiteral $env:AGYRS_BIN)"
+    }
+    return "pwsh -NoProfile -Command { $binding; $Command; exit `$LASTEXITCODE }"
+}
+
 function Invoke-HygieneStep([string]$Label) {
     $binary = $AgyrsBin
     if (-not $binary) {
@@ -287,10 +302,11 @@ function Invoke-HygieneStep([string]$Label) {
     if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Hygiene binary not found: $binary" }
     $hostOverrides['AGYRS_BIN'] = $env:AGYRS_BIN
     $env:AGYRS_BIN = $binary
-    Invoke-Step $Label { node scripts/check-hygiene.mjs --agyrs-bin $binary } "node scripts/check-hygiene.mjs --agyrs-bin `"$binary`""
+    Invoke-Step $Label { node scripts/check-hygiene.mjs --agyrs-bin $binary } "node scripts/check-hygiene.mjs --agyrs-bin $(ConvertTo-CheckPathLiteral $binary)"
 }
-function Invoke-NodeTestStep([string]$Label, [string]$TestFile) {
-    Invoke-Step $Label { node --test --test-reporter=tap $TestFile } "node --test --test-reporter=tap $TestFile" -RequireNodeSummary
+function Invoke-NodeTestStep([string]$Label, [string]$TestFile, [string]$E2eBinary) {
+    $hint = Get-NodeRerunHint "node --test --test-reporter=tap $TestFile" $E2eBinary
+    Invoke-Step $Label { node --test --test-reporter=tap $TestFile } $hint -RequireNodeSummary
 }
 
 function Record-Degraded {
@@ -411,20 +427,22 @@ try {
                     -InstallHint "cargo install cargo-deny --locked"
             }
             if ($WithE2e) {
-                Invoke-Step "L3 Turn-0 prefix determinism & budget gate" { node scripts/prefix-budget.mjs --bin $e2eBin } "node scripts/prefix-budget.mjs --bin $e2eBin"
-                Invoke-Step "L3 code engine black-box E2E (S1-S12)" { node tests/run-blackbox-stress.mjs --bin $e2eBin } "node tests/run-blackbox-stress.mjs --bin $e2eBin" -RequirePattern '(?m)^PASS:\s+all\s+\d+'
+                $binLiteral = ConvertTo-CheckPathLiteral $e2eBin
+                Invoke-Step "L3 Turn-0 prefix determinism & budget gate" { node scripts/prefix-budget.mjs --bin $e2eBin } "node scripts/prefix-budget.mjs --bin $binLiteral"
+                Invoke-Step "L3 code engine black-box E2E (S1-S12)" { node tests/run-blackbox-stress.mjs --bin $e2eBin } "node tests/run-blackbox-stress.mjs --bin $binLiteral" -RequirePattern '(?m)^PASS:\s+all\s+\d+'
                 $prevUnifiedBin = $env:AGYRS_UNIFIED_BIN
                 $prevShellBin = $env:AGYRS_SHELL_BIN
                 try {
                     $env:AGYRS_UNIFIED_BIN = $e2eBin
                     $env:AGYRS_SHELL_BIN = $e2eBin
-                    Invoke-NodeTestStep "L3 unified E2E" "tests/unified-blackbox.mjs"
-                    Invoke-Step "L3 behavior contracts" { node tests/behavior.mjs } "node tests/behavior.mjs --bin `"$e2eBin`"" -RequirePattern '"ok"\s*:\s*true\s*}\s*$'
-                    Invoke-NodeTestStep "L3 workflow contracts" "tests/workflow-contracts.mjs"
+                    Invoke-NodeTestStep "L3 unified E2E" "tests/unified-blackbox.mjs" $e2eBin
+                    Invoke-Step "L3 behavior contracts" { node tests/behavior.mjs } "node tests/behavior.mjs --bin $binLiteral" -RequirePattern '"ok"\s*:\s*true\s*}\s*$'
+                    Invoke-NodeTestStep "L3 workflow contracts" "tests/workflow-contracts.mjs" $e2eBin
                     $passedGroup = '"results"\s*:\s*\[\s*\{[\s\S]*?"firstPassRate"\s*:\s*1\s*[,}]'
-                    Invoke-Step "L3 coding and terminal workflows" { node tests/phase1-workflows.mjs } "node tests/phase1-workflows.mjs" -RequirePattern ($passedGroup + '[\s\S]*?"terminal"\s*:\s*\{\s*' + $passedGroup)
-                    Invoke-NodeTestStep "L3 host event validation" "tests/antigravity-host.mjs"
-                    Invoke-NodeTestStep "L3 Windows shell engine black-box E2E" "tests/shell-blackbox/run.mjs"
+                    $workflowHint = Get-NodeRerunHint "node tests/phase1-workflows.mjs" $e2eBin
+                    Invoke-Step "L3 coding and terminal workflows" { node tests/phase1-workflows.mjs } $workflowHint -RequirePattern ($passedGroup + '[\s\S]*?"terminal"\s*:\s*\{\s*' + $passedGroup)
+                    Invoke-NodeTestStep "L3 host event validation" "tests/antigravity-host.mjs" $e2eBin
+                    Invoke-NodeTestStep "L3 Windows shell engine black-box E2E" "tests/shell-blackbox/run.mjs" $e2eBin
                 } finally {
                     $env:AGYRS_UNIFIED_BIN = $prevUnifiedBin
                     $env:AGYRS_SHELL_BIN = $prevShellBin

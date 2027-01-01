@@ -4,6 +4,9 @@ import { execFileSync } from "node:child_process";
 import { buildRegistrationEnv, resolveCargoOutputDir } from "../child-env.mjs";
 import { ROOT } from "./source.mjs";
 
+const missingBinary = "No existing agyrs binary found. Pass --agyrs-bin <path> or set AGYRS_BIN. " +
+  "The Node check uses cargo metadata. To build a missing engine, run pwsh -File scripts/check.ps1 hygiene with AGYRS_BIN unset.";
+
 export function resolveToolManifestBinary(binary, { root = ROOT, env = process.env } = {}) {
   const explicit = binary ?? env.AGYRS_BIN;
   const executable = process.platform === "win32" ? "agyrs.exe" : "agyrs";
@@ -12,7 +15,7 @@ export function resolveToolManifestBinary(binary, { root = ROOT, env = process.e
     try {
       if (fs.statSync(resolved).isFile()) return resolved;
     } catch {}
-    throw new Error("No existing agyrs binary found. Pass --agyrs-bin <path> or set AGYRS_BIN. Hygiene never invokes Cargo.");
+    throw new Error(missingBinary);
   }
   const targetDir = resolveCargoOutputDir(root, env);
   const profileCandidates = ["release", "debug", "drill"]
@@ -39,7 +42,7 @@ export function resolveToolManifestBinary(binary, { root = ROOT, env = process.e
     }
   });
   if (!resolved) {
-    throw new Error("No existing agyrs binary found. Pass --agyrs-bin <path> or set AGYRS_BIN. Hygiene never invokes Cargo.");
+    throw new Error(missingBinary);
   }
   return resolved;
 }
