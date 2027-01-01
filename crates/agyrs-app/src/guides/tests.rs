@@ -147,6 +147,8 @@ fn custom_selections_only_describe_available_edit_options() {
     for tools in [
         "apply_edits,log_read",
         "apply_edits,job_kill",
+        "rename_symbol",
+        "rename_symbol,checkpoint",
         "rename_symbol,exec",
         "apply_edits,job_start",
         "exec_batch,inspect",
@@ -176,12 +178,18 @@ fn custom_selections_only_describe_available_edit_options() {
                 "{tools}: {tool}"
             );
         }
-        assert_eq!(
-            guide.text.contains("verify_cwd"),
-            registry.can_execute()
-                && (registry.find("apply_edits").is_some()
-                    || registry.find("rename_symbol").is_some())
-        );
+        let inline_checks = registry.can_execute()
+            && (registry.find("apply_edits").is_some() || registry.find("rename_symbol").is_some());
+        for field in ["verify_cwd", "rollback_on_verify_fail"] {
+            assert_eq!(
+                guide.text.contains(field),
+                inline_checks,
+                "{tools}: {field}"
+            );
+        }
+        if tools == "rename_symbol" {
+            assert!(!guide.text.contains("rollback"), "{}", guide.text);
+        }
         assert_eq!(
             guide.text.contains("format: true"),
             registry.can_execute() && registry.find("apply_edits").is_some()

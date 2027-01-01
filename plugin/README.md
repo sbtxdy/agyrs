@@ -32,7 +32,9 @@ The first diff covers unstaged changes to tracked files. The second covers stage
 
 ## Maintaining skill guides
 
-Edit `skills/*/SKILL.md` in the repository. Keep selection criteria and recovery steps in the guide, parameter lists in the tool schema, and setup flags here. Tool sections start with a level-two heading whose first word is the backtick-quoted tool name. Within a section, put host-specific lines between standalone `<!-- agyrs:host=antigravity -->` (or `<!-- agyrs:host=generic -->`) and `<!-- agyrs:end -->` markers. Do not nest blocks or span sections. Shared lines need no markers. The renderer filters by both host and enabled tools. `schema --skills`, MCP prompts/resources and the installer share the result.
+Edit `skills/*/SKILL.md` in the repository. Keep selection criteria and recovery steps in the guide, parameter lists in the tool schema, and setup flags here. Tool sections start with a level-two heading whose first word is the backtick-quoted tool name. Within a section, put host-specific lines between standalone `<!-- agyrs:host=antigravity -->` (or `<!-- agyrs:host=generic -->`) and `<!-- agyrs:end -->` markers. Do not nest blocks or span sections. Shared lines need no markers.
+
+The renderer filters by host and enabled tools. Generic MCP clients can discover guides as prompts and resources. Antigravity reads installed skill files directly and advertises only tools over MCP. To preview its guides, run `agyrs schema --host antigravity --skills` with the same visible tool selection.
 
 After rebuilding, run `node scripts/prefix-budget.mjs --bin target/debug/agyrs.exe` from the repo root. It checks unified, code-only, read-only and filtered Antigravity registrations. Turn-0 counts rendered plugin rules, rendered skill headers, initialization instructions, eager schemas and the stable snapshot. Project and user rules and on-demand bodies are excluded. Body growth over the per-profile baseline produces a warning. Use `--json` for `report.profiles` or `--static-only` to check source files without rendering.
 

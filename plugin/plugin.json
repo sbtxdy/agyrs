@@ -11,8 +11,8 @@
   "homepage": "https://github.com/sbtxdy/agyrs",
   "repository": "https://github.com/sbtxdy/agyrs",
   "suggestedPrompts": [
-    "Run a fuzzy and AST-enclosing batch_search for the snapshot builder, outline large modules, and read targeted slices",
-    "Apply coordinated multi-file edits with expected_rev CAS protection, syntax_check strict, and compacted verification",
-    "Analyze branch diff_impact, affected_tests, and caller dependencies against main using analyze"
+    "Use the available read-only tools to find the entry points and explain how this project starts.",
+    "Plan a multi-file change. If apply_edits is enabled and authorized, preview it with dry_run:true, expected_rev and strict syntax checks.",
+    "Compare the current branch with its base. If analyze is enabled, use diff_impact and affected_tests to identify callers and relevant tests."
   ]
 }

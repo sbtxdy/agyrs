@@ -39,11 +39,11 @@ Review the LSP diff. Replay `action_id` (full or unique 8+ hex prefix) for stric
 
 ## `rename_symbol` — Semantic rename
 
-Writes by default. Preview via LSP with `dry_run:true`. Use `symbol` or `line` + optional UTF-16 `character`. Replay `plan_id` for strict CAS (default `strict_rev:true`). Supports `auto_mark`, rollback and index invalidation.
+Writes by default (`strict_rev:true`). Pass `path`, `new_name` and `symbol` or `line` + optional UTF-16 `character`. Preview via LSP with `dry_run:true`, then replace `dry_run` with `plan_id` and resend. Supports `auto_mark`.
 
 ## `checkpoint` — Session rollback
 
-- Mark for undo or attribution. `PLUGIN_DATA` journals persist across restarts per workspace and session.
+- Mark for undo (including renames) or attribution. `PLUGIN_DATA` journals survive restarts per workspace/session.
 <!-- agyrs:host=antigravity -->
 - Hooks add `edit_file` / `write_file` to the session journal.
 <!-- agyrs:end -->
@@ -56,7 +56,7 @@ Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. For interleave
 
 ## Inline checks
 
-- Prefer deterministic `verify` under 15s. Check `verify_cwd`, `verify_timeout_ms`. Bind custom checks in preview. If unbound, only add authorized allowlisted checks like `git diff --check`. `rollback_on_verify_fail:true` needs sync checks. Inspect `write`, `verify`, `rollback` before retry.
+- Prefer deterministic `verify` under 15s. Check `verify_cwd`, `verify_timeout_ms`. Bind custom checks in preview. If unbound, add only authorized allowlisted checks like `git diff --check`. `rollback_on_verify_fail:true` needs synchronous `verify`. Inspect `write`, `verify`, `rollback` before retry.
 
 ## Atomic edit checks
 
@@ -106,12 +106,11 @@ Run services directly without `&` or detached launchers. Keep `job_id` on this c
 
 ## `job_wait` — Continue a handoff
 
+Use `job_ids` + `mode:"any"`/`"all"`. Check `condition_met` and exits. `by_input_order:true` aligns `jobs` and optional `statuses` by input index. One `job_id` for output/readiness. With `wait_for_output`, omitted offsets start at each stream's end. Pass offsets to read earlier output. `wait_ms` limits waiting only. Never poll via sleep. `status_known:false` means unknown.
 
-Use `job_ids` + `mode:"any"`/`"all"`. Check `condition_met` and exits. `by_input_order:true` aligns `jobs` and optional `statuses` by input index. One `job_id` for output/readiness. Resume at last safe offset. `wait_ms` limits waiting only. Never poll via sleep. `status_known:false` means unknown.
+## `job_list` — Find jobs
 
-## `job_list` — Find active jobs
-
-Recover on this connection. Page with `result_cursor` alone.
+Includes finished jobs by default. Use `status:"running"` for active jobs on this connection. Page with `result_cursor` alone.
 
 ## `job_kill` — Stop jobs
 
