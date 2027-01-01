@@ -558,6 +558,232 @@ fn limits_inline_exceptions_to_literal_prints_and_one_local_python_remove() {
 }
 
 #[test]
+fn allows_static_python_subprocess_calls_and_rechecks_each_argv() {
+    let cwd = Path::new(r"C:\work\repo");
+    for command in [
+        r#"python -c "import subprocess; r = subprocess.run(['python', 'app.py', '--help'], capture_output=True, text=True); print(r.stdout)""#,
+        r#"python -c "import sys, subprocess; out = subprocess.check_output([sys.executable, 'test.py', '-k', 'smoke']); print(out)""#,
+        r#"python -c "import subprocess; subprocess.run(('pytest', '-q'), shell=False); subprocess.run(['python', r'tests\smoke.py'])""#,
+    ] {
+        for runtime in [Runtime::Bash, Runtime::Pwsh] {
+            check_command_policy(command, runtime, cwd, &[]).unwrap();
+        }
+    }
+    for script in [
+        "import subprocess; subprocess.run(['python', 'a.py'])",
+        "import subprocess; subprocess.call(('pytest',))",
+        "import subprocess\nsubprocess.check_call(\n args=['pytest', '-q',], cwd='tests', shell=False,\n)",
+        r#"import subprocess; subprocess.Popen(args=["python", "a\\b.py", "a,);'[]", 'it\'s ok'])"#,
+        r#"import subprocess; subprocess.run(["git", "st\x61tus"], cwd=r"tests\unit", timeout=3)"#,
+        "import subprocess; subprocess.run(['python', '-c', 'print(42)'])",
+        r#"import subprocess; subprocess.run(['python', '-cimport subprocess; subprocess.run(["echo"])'])"#,
+    ] {
+        check_command_policy(script, Runtime::Python, cwd, &[]).unwrap();
+        check_native_policy("python", &["-c".into(), script.into()], cwd, &[]).unwrap();
+    }
+}
+
+#[test]
+fn accepts_literal_cli_input_and_prints_multiple_results() {
+    let cwd = Path::new(r"C:\work\repo");
+    for script in [
+        r"import subprocess; r = subprocess.run(['python', 'app.py'], input='hello\n', capture_output=True, text=True); print(r.returncode, r.stdout, r.stderr)",
+        r"import subprocess; r = subprocess.run(['python', 'app.py'], input='1\n2\n', text=True); print('rc=', r.returncode, sep='', end='\n')",
+        r"import sys, subprocess; r = subprocess.run(input=r'a,b', args=[sys.executable, 'app.py'], text=True); print('a,b', r, r.stdout, end='', sep='|',)",
+        r"import subprocess; r = subprocess.run(['python', 'app.py']); print(r, 'hello',)",
+    ] {
+        check_command_policy(script, Runtime::Python, cwd, &[]).unwrap();
+        for runtime in [Runtime::Bash, Runtime::Pwsh] {
+            check_command_policy(&format!(r#"python -c "{script}""#), runtime, cwd, &[]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn rejects_dynamic_input_and_print_side_effects() {
+    let cwd = Path::new(r"C:\work\repo");
+    for call in [
+        "run(['python', 'app.py'], input=user_var)",
+        "run(['python', 'app.py'], env={'PATH': '/tmp'})",
+        "run(['python', 'app.py'], input=f'{x}')",
+        "run(['python', 'app.py'], input=b'hello')",
+        "run(['python', 'app.py'], input='a' + 'b')",
+        "run(['python', 'app.py'], input='a', input='b')",
+        r"run(['python', 'app.py'], input='\0')",
+        "run(['python', '-'], input='print(1)', text=True)",
+        "run(['bash'], input='echo hello', text=True)",
+        "run(['python', 'app.py']); print(r.stdout, file=open('~/.gemini/config/pwn', 'w'))",
+        "run(['python', 'app.py']); print(eval('1'))",
+        "run(['python', 'app.py']); print(r.stdout, file=stream)",
+        "run(['python', 'app.py']); print(r.stdout.strip())",
+        "run(['python', 'app.py']); print(r.stdout[0])",
+        "run(['python', 'app.py']); print(r.stdout + 'x')",
+        "run(['python', 'app.py']); print(r, True)",
+        "run(['python', 'app.py']); print(r, None)",
+        "run(['python', 'app.py']); print(r, sep=x)",
+        "run(['python', 'app.py']); print(r, end='', end='')",
+        "run(['python', 'app.py']); print(r, sep='', sep='')",
+        "run(['python', 'app.py']); print(sep='', r)",
+        "run(['python', 'app.py']); print(r,,)",
+        r"run(['python', 'app.py']); print('a\x00b')",
+        r"run(['python', 'app.py']); print(r, end='\0')",
+    ] {
+        let script = format!("import subprocess; r = subprocess.{call}");
+        let err = check_command_policy(&script, Runtime::Python, cwd, &[]).expect_err(call);
+        assert_eq!(err, SUBPROCESS_DENIED, "{call}");
+    }
+    let script = r#"import subprocess; subprocess.run(['python', 'app.py'], input="os.getenv('ANTIGRAVITY_FOO')")"#;
+    let err = check_command_policy(script, Runtime::Python, cwd, &[]).unwrap_err();
+    assert!(err.contains("ANTIGRAVITY_"), "{err}");
+}
+
+#[test]
+fn rejects_unverified_python_subprocess_syntax() {
+    let cwd = Path::new(r"C:\work\repo");
+    for call in [
+        "run()",
+        "run([])",
+        "run(())",
+        "run(('git'))",
+        "run([''])",
+        "run(['echo', 'hi')",
+        "run(['echo', 'hi])",
+        "run(['echo']",
+        "run(['echo']))",
+        "run('echo ok', shell=True)",
+        "run(['echo'], shell=True)",
+        "run(['echo', 'ok'], shell=flag)",
+        "run(['echo'], shell=0)",
+        "run(['echo'], shell=False, shell=True)",
+        "run(['echo', 'ok'], executable='/bin/sh')",
+        "Popen(['echo'], -1, 'sh')",
+        "run(['git', cmd])",
+        "run([f'g{x}', 'push'])",
+        "run([b'git', 'push'])",
+        "run(['git', 'pu' + 'sh'])",
+        "run(['git', 'pu' 'sh'])",
+        "run(['git', '%s' % cmd])",
+        "run(['git', '{}'.format(cmd)])",
+        "run(['git', str(cmd)])",
+        "run(['echo', sys.executable])",
+        "run(cmd)",
+        "run(args=cmd)",
+        "run(*a)",
+        "run([*a])",
+        "run(['echo', 'hi'], **kw)",
+        "run(['echo'], cwd=path)",
+        "run(['echo'], cwd='a' + 'b')",
+        "run(['echo'], args=['echo'])",
+        "run(['echo'], env=env)",
+        "getoutput('echo ok')",
+        "run(['echo']); f = subprocess.run",
+        "run(['echo']); print(subprocess)",
+        "run(['echo']); # subprocess.run(['echo'])",
+        "run(['echo', 'subprocess.run([])'])",
+        r#"run(['python', '-c', 'import subprocess; subprocess.run(["echo"])', 'import subprocess; subprocess.run(["echo"])'])"#,
+    ] {
+        let script = format!("import sys, subprocess; subprocess.{call}");
+        let err = check_command_policy(&script, Runtime::Python, cwd, &[]).expect_err(call);
+        assert_eq!(err, "inline script subprocess execution", "{call}");
+    }
+    for script in [
+        "subprocess.run(['echo'])",
+        "import subprocess; print('module present')",
+        "from subprocess import run; run(['echo', 'hi'])",
+        "import subprocess as sp; sp.run(['echo', 'hi'])",
+        "import subprocess; getattr(subprocess, 'run')(['echo', 'hi'])",
+        "__import__('subprocess').run(['echo', 'hi'])",
+        "import subprocess; f = subprocess.run; f(['echo', 'hi'])",
+        "import subprocess; subprocess.run = f; subprocess.run(['echo'])",
+        "import sys, subprocess; sys.executable = 'git'; subprocess.run([sys.executable, 'push'])",
+        "import subprocess; subprocess.run([sys.executable, 'push'])",
+        "# import subprocess\nsubprocess.run(['echo'])",
+        "s = 'import subprocess'; subprocess.run(['echo'])",
+    ] {
+        assert!(
+            check_command_policy(script, Runtime::Python, cwd, &[]).is_err(),
+            "{script}"
+        );
+    }
+    for interpreter in ["node -e", "ruby -e", "perl -e", "php -r"] {
+        let command = format!(r#"{interpreter} "import subprocess; subprocess.run(['echo'])""#);
+        assert!(
+            check_command_policy(&command, Runtime::Bash, cwd, &[]).is_err(),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn enforces_child_policy_and_protected_cwd_for_python_subprocess() {
+    let cwd = Path::new(r"C:\work\repo");
+    let protected = [cwd.join("tests").join("ro")];
+    for args in [
+        "['git', 'push', 'origin', 'main']",
+        "['rm', '-rf', 'foo']",
+        "['git', 'reset', '--hard']",
+        r"['g\x69t', 'pu\u0073h']",
+        r"['g\151t', '\U00000070ush']",
+        "['bash', '-c', 'git push']",
+        "['pwsh', '-Command', 'Remove-Item -Recurse -Force foo']",
+        r#"['python', '-c', 'import os; os.system("whoami")']"#,
+        "['cmd', '/c', 'del /f /q a']",
+        "['echo'], cwd='~/.gemini/config'",
+        "['echo'], cwd='tests/ro'",
+        "['touch', 'ro/file'], cwd='tests'",
+        r#"['python', '-c', 'import subprocess; subprocess.run(["git", "push"])']"#,
+    ] {
+        let script = format!("import subprocess; subprocess.run({args})");
+        assert!(
+            check_command_policy(&script, Runtime::Python, cwd, &protected).is_err(),
+            "{args}"
+        );
+    }
+    for tail in [
+        "subprocess.run(['git', 'push'])",
+        "open('~/.gemini/config/x', 'w').write('x')",
+        "shutil.rmtree('x')",
+        "print(os.environ['ANTIGRAVITY_FOO'])",
+        "os.system('echo')",
+        "os.popen('echo')",
+        "os.execv('a', ['a'])",
+        "os.spawnl(1, 'a')",
+        "pty.spawn('echo')",
+        "asyncio.create_subprocess_exec('echo')",
+        "import importlib",
+        "getattr(x, 'run')",
+        "eval('1')",
+        "exec('pass')",
+        "compile('pass', 'x', 'exec')",
+    ] {
+        let script = format!("import subprocess; subprocess.run(['python', '--version']); {tail}");
+        assert!(
+            check_command_policy(&script, Runtime::Python, cwd, &protected).is_err(),
+            "{tail}"
+        );
+    }
+}
+
+#[test]
+fn python_subprocess_shares_shell_recursion_budget() {
+    let cwd = Path::new(r"C:\work\repo");
+    let wrap =
+        |script: &str| format!("import subprocess; subprocess.run(['python', '-c', {script:?}])");
+    let mut script = "print(1)".to_owned();
+    for _ in 0..MAX_RECURSION_DEPTH {
+        script = wrap(&script);
+        check_command_policy(&script, Runtime::Python, cwd, &[]).unwrap();
+    }
+    let err = check_command_policy(&wrap(&script), Runtime::Python, cwd, &[]).unwrap_err();
+    assert!(err.contains("depth"), "{err}");
+    let nested = wrap("import subprocess; subprocess.run(['git', 'push'])");
+    assert_eq!(
+        check_command_policy(&nested, Runtime::Python, cwd, &[]).unwrap_err(),
+        "git push"
+    );
+}
+
+#[test]
 fn blocks_git_destructive_commands_with_leading_flags_and_allows_safe_subcommands() {
     let cwd = std::env::temp_dir();
     for blocked in [

@@ -4,8 +4,8 @@
 mod interactive;
 
 use super::policy_inline::{
-    ScriptLang, check_antigravity_env_ref, check_inline_script, contains_shell_word,
-    extract_inline_scripts,
+    SUBPROCESS, SUBPROCESS_DENIED, ScriptLang, check_antigravity_env_ref, check_inline_script,
+    contains_shell_word, extract_inline_scripts, is_python_command, python_invocation,
 };
 use super::policy_rules::{
     WRAPPERS, check_destructive_ops, check_git_rules, check_ripgrep_pre_flags,
@@ -58,7 +58,14 @@ const PRINT_OR_SEARCH: &[&str] = &[
     "sls",
     "findstr",
 ];
-const MAX_SHELL_NESTING_DEPTH: usize = 3;
+const MAX_RECURSION_DEPTH: usize = 3;
+
+fn check_depth(depth: usize) -> Result<(), String> {
+    if depth > MAX_RECURSION_DEPTH {
+        return Err("nested shell depth limit exceeded".into());
+    }
+    Ok(())
+}
 
 pub(super) fn check_native_policy(
     program: &str,
@@ -104,7 +111,7 @@ pub(in crate::session) fn check_command_policy(
 ) -> Result<(), String> {
     let protected = collect_protected_roots(cwd, read_only_dirs, &[command]);
     if runtime == Runtime::Python {
-        return check_inline_script(command, ScriptLang::Python, cwd, &protected);
+        return check_inline_script(command, ScriptLang::Python, cwd, &protected, 0, true);
     }
     check_segments(command, runtime == Runtime::Pwsh, cwd, &protected, 0)
 }
@@ -116,9 +123,7 @@ fn check_segments(
     protected: &[ProtectedRoot],
     depth: usize,
 ) -> Result<(), String> {
-    if depth > MAX_SHELL_NESTING_DEPTH {
-        return Err("nested shell depth limit exceeded".into());
-    }
+    check_depth(depth)?;
     check_antigravity_env_ref(command)?;
     for seg in scan_segments(command, pwsh) {
         for redir in &seg.redirects {
@@ -136,6 +141,7 @@ fn check_segment_tokens(
     protected: &[ProtectedRoot],
     depth: usize,
 ) -> Result<(), String> {
+    check_depth(depth)?;
     for tok in tokens {
         check_antigravity_env_ref(&tok.text)?;
     }
@@ -180,63 +186,48 @@ fn check_segment_tokens(
                     {
                         check_segments(&script, false, cwd, protected, depth + 1)?;
                     }
-                    if let Some(inline) = inline_arg {
-                        check_segments(inline, inner_pwsh, cwd, protected, depth + 1)?;
-                        if !rest.is_empty() && (join_trailing_args || !inline_quoted) {
-                            if join_trailing_args {
-                                let mut joined = String::from(inline);
-                                for tok in rest {
-                                    joined.push(' ');
-                                    joined.push_str(&tok.text);
-                                }
-                                check_segments(&joined, inner_pwsh, cwd, protected, depth + 1)?;
-                            }
-                            let mut combined = Vec::with_capacity(rest.len() + 1);
-                            combined.push(SegToken {
-                                text: inline.to_string(),
-                                quoted: false,
-                                comma_after: false,
-                            });
-                            combined.extend(rest.iter().cloned());
-                            check_segment_tokens(&combined, inner_pwsh, cwd, protected, depth + 1)?;
-                        } else if !rest.is_empty() {
-                            check_quoted_subshell_positional(
-                                inline,
-                                rest,
-                                inner_pwsh,
-                                cwd,
-                                protected,
-                                depth + 1,
-                            )?;
-                        }
+                    // Normalize attached and separate -c arguments before inspecting
+                    // the script, joined command and any positional expansions.
+                    let combined;
+                    let (command, quoted) = if let Some(inline) = inline_arg {
+                        let first = SegToken {
+                            text: inline.to_owned(),
+                            quoted: false,
+                            comma_after: false,
+                        };
+                        combined = std::iter::once(first)
+                            .chain(rest.iter().cloned())
+                            .collect::<Vec<_>>();
+                        (combined.as_slice(), inline_quoted)
+                    } else if let Some(first) = rest.first() {
+                        (rest, first.quoted)
+                    } else {
+                        break;
+                    };
+                    let script = &command[0].text;
+                    check_segments(script, inner_pwsh, cwd, protected, depth + 1)?;
+                    if command.len() == 1 {
                         return Ok(());
                     }
-                    if let Some(script) = rest.first() {
-                        check_segments(&script.text, inner_pwsh, cwd, protected, depth + 1)?;
-                        if rest.len() > 1 {
-                            if join_trailing_args || !script.quoted {
-                                if join_trailing_args {
-                                    let joined = rest
-                                        .iter()
-                                        .map(|tok| tok.text.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join(" ");
-                                    check_segments(&joined, inner_pwsh, cwd, protected, depth + 1)?;
-                                }
-                                check_segment_tokens(rest, inner_pwsh, cwd, protected, depth + 1)?;
-                            } else {
-                                check_quoted_subshell_positional(
-                                    &script.text,
-                                    &rest[1..],
-                                    inner_pwsh,
-                                    cwd,
-                                    protected,
-                                    depth + 1,
-                                )?;
-                            }
-                        }
-                        return Ok(());
+                    if quoted && !join_trailing_args {
+                        return check_quoted_subshell_positional(
+                            script,
+                            &command[1..],
+                            inner_pwsh,
+                            cwd,
+                            protected,
+                            depth + 1,
+                        );
                     }
+                    if join_trailing_args {
+                        let joined = command
+                            .iter()
+                            .map(|t| t.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        check_segments(&joined, inner_pwsh, cwd, protected, depth + 1)?;
+                    }
+                    return check_segment_tokens(command, inner_pwsh, cwd, protected, depth + 1);
                 }
             }
         }
@@ -278,7 +269,7 @@ fn check_segment_tokens(
                         .position(|arg| matches!(arg.text.as_str(), ";" | "+"))
                         .unwrap_or(rest.len());
                     let nested = &rest[..end];
-                    if depth >= MAX_SHELL_NESTING_DEPTH
+                    if depth >= MAX_RECURSION_DEPTH
                         || nested.first().is_none_or(|arg| arg.text.contains("{}"))
                     {
                         return Err("dynamic or deeply nested find command".into());
@@ -326,13 +317,54 @@ fn check_segment_tokens(
     }
     if let Some((lang, scripts)) = extract_inline_scripts(&cmd, args) {
         for script in scripts {
-            check_inline_script(&script, lang, cwd, protected)?;
+            // The Windows py launcher can select another interpreter.
+            check_inline_script(&script, lang, cwd, protected, depth, cmd != "py")?;
         }
     }
     check_git_rules(&cmd, args)?;
     check_destructive_ops(&cmd, args)?;
     check_system_and_publish(&cmd, args)?;
     check_write_delete_targets(&cmd, args, pwsh && is_pwsh_writer(program), cwd, protected)
+}
+
+pub(super) fn check_subprocess_argv(
+    tokens: &[SegToken],
+    cwd: &Path,
+    protected: &[ProtectedRoot],
+    depth: usize,
+) -> Result<(), String> {
+    // A nested Python -c is the only argument allowed to contain more
+    // subprocess references. The same command gate parses it recursively.
+    let program = &tokens[0].text;
+    let stem = command_stem(program);
+    let nested = is_python_command(&stem)
+        .then(|| python_invocation(&tokens[1..]).code)
+        .flatten();
+    for token in tokens {
+        // The borrowed code may start inside -cCODE. An equal trailing
+        // argument is still data, not the code selected by python_invocation.
+        let bytes = token.text.as_bytes().as_ptr_range();
+        if SUBPROCESS.is_match(&token.text)
+            && !nested.is_some_and(|code| bytes.contains(&code.as_ptr()))
+        {
+            return Err(SUBPROCESS_DENIED.into());
+        }
+    }
+    check_segment_tokens(tokens, false, cwd, protected, depth + 1)?;
+    // cmd and batch files re-parse the command line, even with shell=False.
+    if stem == "cmd"
+        || program.rsplit_once('.').is_some_and(|(_, ext)| {
+            ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd")
+        })
+    {
+        return Err(SUBPROCESS_DENIED.into());
+    }
+    if stem == "touch" {
+        for arg in &tokens[1..] {
+            check_protected_target(&arg.text, cwd, protected, "touch")?;
+        }
+    }
+    Ok(())
 }
 
 fn check_quoted_subshell_positional(
