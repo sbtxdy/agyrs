@@ -818,6 +818,7 @@ async fn already_cancelled_job_kill_does_not_start_a_stop() {
                 progress_token: None,
                 peer,
                 modern_2026: false,
+                result_frame_extra_bytes: 0,
                 entered_at: std::time::Instant::now(),
                 turn: None,
             },

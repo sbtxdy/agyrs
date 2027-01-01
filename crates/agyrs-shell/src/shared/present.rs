@@ -3,7 +3,7 @@
 //! outcome/batch/diagnostic key ordering, and exact serialized compact screen-budget sizing
 //! for the negotiated host budget.
 
-use crate::shared::limits::DEFAULT_TIMEOUT_MS;
+use crate::shared::limits::{DEFAULT_TIMEOUT_MS, minimum_receipt_bytes};
 use serde_json::{Map, Value, json};
 
 const OPTIONAL_ZERO_DIAGNOSTICS: &[&str] = &[
@@ -472,7 +472,7 @@ pub fn present_to_json_string(payload: Value, opts: PresentOptions) -> (Value, S
 /// Shell handlers return a JSON payload as `content[0].text`, and some hosts also receive the
 /// same value in `structuredContent`. Measuring only the payload misses JSON string escaping and
 /// the duplicated structured value. This helper measures the complete JSON-RPC tools/call frame
-/// shape with a conservative six-digit request id.
+/// shape with a six-digit placeholder. The caller deducts excess request ID bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ShellWireBudget {
     pub(crate) max_wire_bytes: usize,
@@ -482,6 +482,14 @@ pub(crate) struct ShellWireBudget {
 }
 
 impl ShellWireBudget {
+    /// Check after argument validation, before starting or stopping a process.
+    pub(crate) fn require_receipt_space(self, multi_job: bool) -> Result<(), String> {
+        if self.max_wire_bytes < minimum_receipt_bytes(multi_job) {
+            return Err("Use a shorter JSON-RPC request ID.".into());
+        }
+        Ok(())
+    }
+
     pub(crate) const fn new(
         max_wire_bytes: usize,
         include_structured: bool,
@@ -516,7 +524,8 @@ impl ShellWireBudget {
         // Include the advertised structured copy and reserve space for late
         // decorations. Otherwise an apparent fit can skip retaining the log.
         let opts = PresentOptions::new(self.compact, false, self.selected_stream);
-        shell_wire_len(payload, opts, self.include_structured, is_error).saturating_add(64)
+        shell_wire_len(payload, opts, self.include_structured, is_error)
+            .saturating_add(agyrs_core::budget::MCP_TOOL_RESULT_FRAME_RESERVE_BYTES)
     }
 }
 

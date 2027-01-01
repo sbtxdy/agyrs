@@ -100,7 +100,11 @@ fn is_schema_help_tail(tail: &[String]) -> bool {
     false
 }
 
-fn is_help_invocation(args: &[String]) -> bool {
+pub(crate) fn command_args(args: &[String]) -> &[String] {
+    consume_host_flags(args).map_or(&[], |i| &args[i..])
+}
+
+pub(crate) fn is_help_invocation(args: &[String]) -> bool {
     let Some(i) = consume_host_flags(args) else {
         return false;
     };
@@ -131,8 +135,8 @@ pub(crate) fn reject_retired_host(flag: &str, value: &str) -> Result<(), String>
 }
 
 impl Options {
-    pub fn parse(args: Vec<String>) -> Result<Self, String> {
-        let ipc = if is_help_invocation(&args) {
+    pub fn parse(args: &[String]) -> Result<Self, String> {
+        let ipc = if is_help_invocation(args) {
             false
         } else {
             validate_bool_env_vars(APP_BOOL_ENV_VARS)?;
@@ -149,7 +153,7 @@ impl Options {
     }
 
     fn parse_with_env(
-        args: Vec<String>,
+        args: &[String],
         ipc: bool,
         workspace: Option<PathBuf>,
     ) -> Result<Self, String> {
@@ -158,7 +162,7 @@ impl Options {
             workspace,
             ..Self::default()
         };
-        let mut iter = args.into_iter();
+        let mut iter = args.iter().cloned();
         while let Some(arg) = iter.next() {
             if arg == "--" {
                 if options.command.is_none() || options.command.as_deref() == Some("mcp") {
@@ -275,7 +279,8 @@ mod tests {
     #[test]
     fn preserves_subcommand_arguments_that_resemble_host_switches() {
         let parse = |args: &[&str]| {
-            Options::parse(args.iter().map(|s| (*s).to_owned()).collect()).expect("valid")
+            Options::parse(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+                .expect("valid")
         };
         let verify = parse(&[
             "--profile",
@@ -320,7 +325,8 @@ mod tests {
     #[test]
     fn apply_subcommand_does_not_swallow_mcp_server_flags() {
         let parse = |args: &[&str]| {
-            Options::parse(args.iter().map(|s| (*s).to_owned()).collect()).expect("valid")
+            Options::parse(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+                .expect("valid")
         };
 
         let trailing = parse(&[

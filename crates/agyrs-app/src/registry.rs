@@ -47,14 +47,32 @@ const CLI_DIAGNOSTICS: &[(&str, &str, &str)] = &[
     ("file_locks", "file-locks", " <PATH> --json"),
 ];
 
+fn retired_tool_hint(name: &str) -> Option<String> {
+    if let Some(bare) = name.strip_prefix("mcp__agyrs__") {
+        let mut hint = "The 'mcp__agyrs__' prefix is retired. Use bare tool names.".to_owned();
+        if let Some(entry) = catalog().find(|entry| entry.name == bare) {
+            hint.push_str(&format!(" Inspect with '{}'.", entry.schema_command()));
+        }
+        return Some(hint);
+    }
+    match name {
+        "job_write" => {
+            Some("Tool 'job_write' is retired. Send one-shot stdin with job_start or exec instead.")
+        }
+        "repo_map" => Some(
+            "Tool 'repo_map' is retired. Use analyze with action 'task_context' or 'dep_graph', or use quick_outline.",
+        ),
+        _ => None,
+    }
+    .map(str::to_owned)
+}
+
 pub(crate) fn moved_tool_hint(name: &str, help: bool) -> Option<String> {
-    if name == "repo_map" {
+    if let Some(hint) = retired_tool_hint(name) {
         return Some(if help {
-            "Tool 'repo_map' is retired; use task_context with dep_graph and quick_outline instead."
-                .to_owned()
+            hint
         } else {
-            "MCP error -32602: Tool 'repo_map' is retired; use task_context with dep_graph and quick_outline instead."
-                .to_owned()
+            format!("MCP error -32602: {hint}")
         });
     }
     let (canonical, cli, example) =
@@ -122,6 +140,15 @@ pub struct Entry {
 }
 
 impl Entry {
+    fn schema_command(self) -> String {
+        let profile = if self.default_enabled {
+            ""
+        } else {
+            "--profile shell "
+        };
+        format!("agyrs schema {profile}{}", self.name)
+    }
+
     fn definition(
         self,
         eager: bool,
@@ -191,6 +218,10 @@ fn selection(flag: &str, csv: &str) -> Result<HashSet<String>, String> {
                 .find(|entry| entry.name == name)
                 .map(|entry| entry.name.to_owned())
                 .ok_or_else(|| {
+                    let normalized = strip_tool_prefix(name).replace('-', "_");
+                    if let Some(hint) = retired_tool_hint(&normalized) {
+                        return format!("{hint} Remove '{name}' from {flag}.");
+                    }
                     format!(
                         "Unknown or empty tool '{name}' in {flag}. Valid tools: {}",
                         Registry::all_tool_names().join(", ")
@@ -259,6 +290,21 @@ impl Registry {
 
     pub fn is_shell_name(raw: &str) -> bool {
         TOOL_NAMES.contains(&strip_tool_prefix(raw))
+    }
+
+    /// Route disabled and migrated tools through the shell's bounded error renderer.
+    /// This mapping must never extend the enabled catalog.
+    pub(crate) fn shell_response_name(raw: &str) -> Option<&str> {
+        let bare = strip_tool_prefix(raw);
+        if Self::is_shell_name(raw) {
+            return Some(bare);
+        }
+        if matches!(bare, "job_write" | "job-write") {
+            return Some("job_write");
+        }
+        CLI_DIAGNOSTICS
+            .iter()
+            .find_map(|&(tool, cli, _)| (bare == tool || bare == cli).then_some(tool))
     }
 
     pub fn cli_entry(name: &str) -> Option<Entry> {
@@ -448,8 +494,9 @@ impl Registry {
         }
         if let Some(disabled) = catalog().find(matches_target) {
             return Err(CliOutcome::usage_err(format!(
-                "Tool '{}' is not enabled in the active profile/filter. Enabled tools: {enabled_list}",
-                disabled.name
+                "Tool '{}' is not enabled in the active profile/filter. Inspect with '{}'. Enabled tools: {enabled_list}",
+                disabled.name,
+                disabled.schema_command()
             )));
         }
         Err(CliOutcome::usage_err(format!(
@@ -831,8 +878,8 @@ mod tests {
             .expect("MCP args")
             .iter()
             .map(|v| v.as_str().expect("string flag").to_owned())
-            .collect();
-        let options = crate::options::Options::parse(args).expect("configured flags");
+            .collect::<Vec<_>>();
+        let options = crate::options::Options::parse(&args).expect("configured flags");
         let configured = Registry::select(
             options.profile,
             options.tools.as_deref(),

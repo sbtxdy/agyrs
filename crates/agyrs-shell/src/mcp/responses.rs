@@ -4,7 +4,7 @@
 //! canonical key ordering, and compact screen checks live in [`crate::shared::present`].
 
 use crate::jobs::StreamSelection;
-use crate::shared::error_code::{ErrorCode, all_batch_items_rejected};
+pub(crate) use crate::shared::error_code::is_tool_level_error_payload;
 use crate::shared::present::{PresentOptions, present_value, wrap_tool_result};
 use crate::shared::settings::{
     configured_preview_bytes, is_structured_content_enabled, use_compact,
@@ -62,11 +62,8 @@ pub(crate) fn present_mcp_payload(
 
 /// Conservative estimate of the complete JSON-RPC frame sent by the shared MCP transport.
 ///
-/// The transport adds `resultType` for the modern protocol and the request id is not known at
-/// this layer.  A numeric zero keeps the calculation deterministic while the extra reserve covers
-/// the decoration and ordinary numeric/string request ids.  The content text is still measured
-/// with [`json_string_encoded_len`] so quotes, backslashes, and control characters are counted
-/// after the second JSON serialization.
+/// The caller has deducted request ID and protocol bytes beyond the shared frame reserve.
+/// Measure the content text after JSON escaping, including quotes and control characters.
 fn response_wire_len(result: &Value) -> usize {
     let text_wire = result
         .get("content")
@@ -221,6 +218,8 @@ fn rewind_paged_continuation(
     }
 }
 
+const CLIP_NOTICE: &str = "... [truncated for wire budget]";
+
 fn clip_json_string(text: &str, max_encoded_bytes: usize, keep_tail: bool) -> String {
     if json_string_encoded_len(text) <= max_encoded_bytes {
         return text.to_owned();
@@ -235,8 +234,7 @@ fn clip_json_string(text: &str, max_encoded_bytes: usize, keep_tail: bool) -> St
     if keep_tail {
         return slice_suffix_for_json_budget(text, max_encoded_bytes).to_owned();
     }
-    const NOTICE: &str = "... [truncated for wire budget]";
-    let notice_len = json_string_encoded_len(NOTICE);
+    let notice_len = json_string_encoded_len(CLIP_NOTICE);
     if notice_len >= max_encoded_bytes {
         return slice_prefix_for_json_budget(text, max_encoded_bytes).to_owned();
     }
@@ -244,7 +242,7 @@ fn clip_json_string(text: &str, max_encoded_bytes: usize, keep_tail: bool) -> St
         .saturating_sub(notice_len)
         .saturating_add(2);
     let prefix = slice_prefix_for_json_budget(text, prefix_budget);
-    format!("{prefix}{NOTICE}")
+    format!("{prefix}{CLIP_NOTICE}")
 }
 
 fn retain_continuation_fields(
@@ -514,64 +512,53 @@ pub fn tool_invalid_params(tool_name: &str, message: &str, max_wire_bytes: usize
         return full;
     }
     let room = max_wire_bytes.saturating_sub(mcp_result_wire_len(&frame("")));
+    // Near the frame limit the usual prefix can consume more space than the reason.
+    if room / 2 <= json_string_encoded_len(CLIP_NOTICE) {
+        let available =
+            max_wire_bytes.saturating_sub(mcp_result_wire_len(&tool_error_text(String::new())));
+        // A long request ID can leave just 40 text bytes. Send an intact reason
+        // (regex diagnostics end with one), never an arbitrary fragment of a field name.
+        let fits = |text: &str| json_string_encoded_len(text) <= available + 2;
+        let reason = if fits(message) {
+            message
+        } else {
+            message
+                .lines()
+                .next_back()
+                .filter(|s| !s.is_empty() && fits(s))
+                .unwrap_or("Use a shorter JSON-RPC request ID.")
+        };
+        return tool_error_text(reason.to_owned());
+    }
     let head = clip_json_string(message, room / 2, false);
     let tail = clip_json_string(message, (room - room / 2).saturating_sub(2), true);
     frame(&format!("{head}\n{tail}"))
 }
 
-pub(crate) fn retired_diagnostic_hint(tool_name: &str) -> Option<&'static str> {
-    // Tool registries may add the `agyrs_` namespace once or more than once
-    // before dispatch reaches this helper. Keep retired-tool diagnostics
-    // stable across those namespaced forms.
+/// Format the unknown-tool error with a short migration hint for long request IDs.
+pub(crate) fn tool_not_found(tool_name: &str, max_wire_bytes: usize) -> Value {
     let bare = tool_name.trim_start_matches("agyrs_");
-    match bare {
-        "doctor" => Some(
-            "MCP error -32602: Tool 'doctor' not found; moved to CLI: run 'agyrs doctor --json'.",
-        ),
-        "port_listeners" => Some(
-            "MCP error -32602: Tool 'port_listeners' not found; moved to CLI: run 'agyrs port-listeners <PORT> --json'.",
-        ),
-        "file_locks" => Some(
-            "MCP error -32602: Tool 'file_locks' not found; moved to CLI: run 'agyrs file-locks <PATH> --json'.",
-        ),
-        "job_write" => Some(
-            "MCP error -32602: Tool 'job_write' is retired; send one-shot stdin with job_start or exec instead.",
-        ),
-        _ => None,
-    }
-}
-
-/// Format an unknown-tool MCP `-32602` tool error result (without `structuredContent`).
-pub(crate) fn tool_not_found(tool_name: &str) -> Value {
-    if let Some(hint) = retired_diagnostic_hint(tool_name) {
-        return tool_error_text(hint.to_string());
-    }
-    tool_error_text(format!("MCP error -32602: Tool {tool_name} not found"))
-}
-
-/// Returns `true` when a shell MCP payload represents a tool-level failure (missing handle,
-/// invalid/missing cwd, runtime unavailable, spawn failure, or job limit) rather than a command
-/// that ran and exited non-zero or a readiness wait timeout.
-pub(crate) fn is_tool_level_error_payload(payload: &Value) -> bool {
-    let Some(obj) = payload.as_object() else {
-        return false;
+    let moved = |command| {
+        (
+            format!("MCP error -32602: Tool '{bare}' not found. It moved to CLI. Run '{command}'."),
+            command,
+        )
     };
-    if let Some(code) = obj.get("error_code").and_then(Value::as_str) {
-        return ErrorCode::from_code_str(code).is_some_and(ErrorCode::is_tool_level_error);
+    let (text, short) = match bare {
+        "doctor" => moved("agyrs doctor --json"),
+        "port_listeners" => moved("agyrs port-listeners <PORT> --json"),
+        "file_locks" => moved("agyrs file-locks <PATH> --json"),
+        "job_write" => (
+            "MCP error -32602: Tool 'job_write' is retired. Send one-shot stdin with job_start or exec instead.".to_owned(),
+            "job_write retired. Use exec with stdin.",
+        ),
+        _ => (format!("MCP error -32602: Tool {tool_name} not found"), "Tool not found."),
+    };
+    let result = tool_error_text(text);
+    if mcp_result_wire_len(&result) > max_wire_bytes {
+        return tool_error_text(short.into());
     }
-    if obj.get("ok") == Some(&Value::Bool(false))
-        && let Some(results) = obj.get("results").and_then(Value::as_array)
-    {
-        if obj
-            .get("total")
-            .and_then(Value::as_u64)
-            .is_some_and(|n| n > results.len() as u64)
-        {
-            return payload["all_rejected"] == true;
-        }
-        return all_batch_items_rejected(results);
-    }
-    false
+    result
 }
 
 /// Format a structured JSON tool error payload.
@@ -597,6 +584,31 @@ pub(crate) fn tool_error_json_for_host(
 mod tests {
     use super::*;
     use agyrs_core::limits::HostKind;
+
+    #[test]
+    fn minimum_reply_retains_actionable_hints_without_cutting_words() {
+        let budget = agyrs_core::budget::MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES;
+        for (name, expected) in [
+            (
+                "agyrs_agyrs_job_write",
+                "job_write retired. Use exec with stdin.",
+            ),
+            ("port_listeners", "agyrs port-listeners <PORT> --json"),
+            ("doctor", "agyrs doctor --json"),
+            ("file_locks", "agyrs file-locks <PATH> --json"),
+        ] {
+            let err = tool_not_found(name, budget);
+            assert!(mcp_result_wire_len(&err) <= budget);
+            assert_eq!(err["content"][0]["text"], expected);
+        }
+        let err = tool_invalid_params(
+            "exec",
+            &format!("{}\nerror: unclosed group", "中".repeat(120)),
+            budget,
+        );
+        assert!(mcp_result_wire_len(&err) <= budget);
+        assert_eq!(err["content"][0]["text"], "error: unclosed group");
+    }
 
     #[test]
     fn tool_invalid_params_matches_sdk_format_without_structured_content() {

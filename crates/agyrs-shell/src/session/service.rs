@@ -337,6 +337,9 @@ impl ExecutionService {
         if !one_shot && !req.effective_background() && !self.can_handoff() {
             validate_synchronous_limits(req.foreground_wait_ms, req.timeout_ms)?;
         }
+        if let Some(wire) = wire_budget {
+            wire.require_receipt_space(false)?;
+        }
         let call = CallCtx {
             cancel,
             heartbeat,
@@ -417,6 +420,9 @@ impl ExecutionService {
                 validate_synchronous_limits(None, command.timeout_ms)
                     .map_err(|error| format!("commands[{index}]: {error}"))?;
             }
+        }
+        if let Some(wire) = wire_budget {
+            wire.require_receipt_space(false)?;
         }
         run_batch_with_ctx(
             self,

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { buildIsolatedEnv } from '../sandbox-env.mjs'
-import { FULL_TOOLS_ARG, call, connect, executable, options, shell, text } from './support.mjs'
+import { FULL_TOOLS_ARG, call, callWithId, connect, executable, options, shell, text } from './support.mjs'
 
 const compact = {
   AGYRS_SHELL_STRUCTURED_CONTENT: '0',
@@ -261,6 +261,11 @@ test('tiny batch pages preserve every status, diagnostic and log without running
   assert.equal(page.complete, false)
   assert.equal(page.cursor.tool, 'exec_batch')
   const originalCursor = page.cursor.arguments
+  for (const length of [700, 871]) {
+    const crowded = await callWithId(client, 'b'.repeat(length), 'exec_batch', originalCursor, 1024)
+    assert.equal(crowded.result.isError, true)
+    assert.match(text(crowded.result), /same result_cursor.*shorter/)
+  }
   for (const [connection, args] of [
     [other.client, originalCursor],
     [client, { ...originalCursor, resume_id: 'never-execute' }],
@@ -298,9 +303,10 @@ test('tiny batch pages preserve every status, diagnostic and log without running
 })
 
 test('only a fully rejected batch reports an MCP tool error across its receipt pages', options, async t => {
-  const extra = { ...compact, AGYRS_MAX_INLINE_BYTES: '1024' }
-  const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), extra)
-  for (const blocked of [10, 16]) {
+  // In noncompact mode a two-row page near 1070 bytes must count isError too.
+  for (const [blocked, limit, mode] of [[10, 1024, '1'], [16, 1024, '1'], [16, 1070, '0']]) {
+    const extra = { ...compact, AGYRS_MAX_INLINE_BYTES: String(limit), AGYRS_SHELL_COMPACT_DEFAULT: mode }
+    const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), extra)
     const commands = Array.from({ length: 16 }, (_, i) => i < blocked
       ? { shell: 'python', command: "import subprocess; print('module present')" }
       : { command: 'echo ok' })
@@ -308,9 +314,9 @@ test('only a fully rejected batch reports an MCP tool error across its receipt p
     let pages = 0
     let denials = 0
     for (;;) {
-      const result = await call(client, 'exec_batch', args)
+      const { result } = await callWithId(client, client.nextId++, 'exec_batch', args, limit)
       assert.equal(Boolean(result.isError), blocked === 16, text(result))
-      assert.ok(Buffer.byteLength(text(result)) <= 1024)
+      assert.ok(Buffer.byteLength(text(result)) <= limit)
       const body = JSON.parse(text(result))
       assert.equal(body.ok, false)
       assert.equal(body.failed, blocked)
@@ -348,6 +354,88 @@ test('argument errors stay inside the reply limit and keep the reason', options,
       assert.match(text(result), /error: unclosed group$/)
     }
   }
+})
+
+for (const [host, limit] of [['generic', 9800], ['Antigravity', 10200]]) {
+  test('argument errors fit the default ' + host + ' frame with string request IDs', options, async t => {
+    const { client } = await connect(t, ['--read-only', '--tools', 'log_read'], tmpdir(), {
+      AGYRS_MAX_INLINE_BYTES: null,
+    }, host)
+    for (const [id, version] of [['a'.repeat(64), '2026-07-28'], ['"'.repeat(48), '2025-11-25']]) {
+      const frame = await callWithId(client, id, 'log_read', {
+        log_id: 'unused', options: { filter_regex: '(' + '中'.repeat(4095) },
+      }, limit, version)
+      assert.equal(frame.result.isError, true)
+      assert.equal(frame.result.structuredContent, undefined)
+      assert.match(text(frame.result), /^MCP error -32602: Invalid arguments for tool log_read:/)
+      assert.match(text(frame.result), /error: unclosed group$/)
+    }
+  })
+}
+
+test('long request IDs leave room for the cause or fail before launching a command', options, async t => {
+  const env = { ...compact, AGYRS_MAX_INLINE_BYTES: '1024' }
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), env)
+  const readOnly = await connect(t, ['--read-only', '--tools', 'log_read'], tmpdir(), env)
+  const disabled = await callWithId(readOnly.client, 'd'.repeat(871), 'agyrs_agyrs_exec_batch', {}, 1024)
+  assert.equal(disabled.result.isError, true)
+  assert.match(text(disabled.result), /not found/)
+  for (const [length, version] of [[850, '2025-11-25'], [871, '2026-07-28']]) {
+    const retired = await callWithId(client, 'r'.repeat(length), 'job_write', {}, 1024, version)
+    assert.equal(retired.result.isError, true)
+    assert.match(text(retired.result), /retired.*exec.*stdin|retired.*stdin.*exec/)
+  }
+  const command = 'echo ran > ran.txt'
+  const args = { cwd: dir, command }
+  const commands = { cwd: dir, commands: [{ command }] }
+  for (const [name, input] of [['log_read', { log_id: 'unused' }], ['exec', args], ['exec_batch', commands]]) {
+    const invalid = await callWithId(client, 'a'.repeat(865), name, {
+      ...input, options: { filter_regex: '(' + 'x'.repeat(3000) },
+    }, 1024)
+    assert.equal(invalid.result.isError, true)
+    assert.match(text(invalid.result), /error: unclosed group$/)
+  }
+  for (const [name, input] of [['exec', args], ['exec_batch', commands], ['job_start', args]]) {
+    const refused = await callWithId(client, 'a'.repeat(640), name, input, 1024)
+    assert.equal(refused.result.isError, true)
+    assert.match(text(refused.result), /shorter JSON-RPC request ID/)
+    assert.equal(existsSync(join(dir, 'ran.txt')), false)
+  }
+  for (const length of [890, 1024]) {
+    const id = 'a'.repeat(length)
+    const frame = await callWithId(client, id, 'exec', args, 1024)
+    assert.equal(frame.id, length === 890 ? id : null)
+    assert.equal(frame.error.code, -32600)
+    assert.match(frame.error.message, /shorter JSON-RPC request ID/)
+    assert.equal(existsSync(join(dir, 'ran.txt')), false)
+  }
+  const batch = await callWithId(client, 'b'.repeat(128), 'exec_batch', {
+    cwd: dir, commands: [{ command: 'printf "%0650d" 0' }],
+  }, 1024)
+  const row = JSON.parse(text(batch.result)).results[0]
+  assert.equal(row.exit_code, 0)
+  const raw = '0'.repeat(650)
+  if (row.stdout !== raw) {
+    assert.ok(row.log_id)
+    await replayLog(client, { log_id: row.log_id, stream: 'stdout', offset_bytes: 0 }, 1024, { stdout: raw })
+  }
+  // 295 ASCII bytes plus the modern decoration leave a 768-byte receipt budget.
+  const minimum = await callWithId(client, 'p'.repeat(295), 'exec_batch', {
+    cwd: dir, commands: Array.from({ length: 4 }, () => ({ command: 'printf "%01200d" 0; echo FAIL >&2; exit 4' })),
+  }, 1024)
+  let page = JSON.parse(text(minimum.result))
+  assert.equal(page.cursor.tool, 'exec_batch')
+  const indexes = []
+  for (;;) {
+    for (const item of page.results) {
+      assert.equal(item.exit_code, 4)
+      assert.ok(item.log_id)
+      indexes.push(item.index)
+    }
+    if (page.complete) break
+    page = await shell(client, 'exec_batch', page.cursor.arguments)
+  }
+  assert.deepEqual(indexes, [0, 1, 2, 3])
 })
 
 test('timed-out exec stops the process but keeps its truncated output pageable', options, async t => {

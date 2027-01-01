@@ -5,6 +5,10 @@ use super::{
     McpHandler, PROTOCOL_VERSION_2026, RequestContext, RequestIdKey, RpcError,
     SUPPORTED_PROTOCOL_VERSIONS,
 };
+use crate::budget::{
+    MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, MCP_TOOL_RESULT_FRAME_RESERVE_BYTES,
+    json_string_encoded_len,
+};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -130,6 +134,20 @@ fn decorate_result(
         }
     }
     result
+}
+
+fn result_frame_extra_bytes(id: &Value, era: ProtocolEra) -> usize {
+    // mcp_result_wire_len already charges for id:0 and the standard reserve.
+    // All JSON numbers (including the modern decoration) fit that reserve.
+    let Some(id) = id.as_str() else {
+        return 0;
+    };
+    let decoration = match era {
+        ProtocolEra::Modern2026 => r#","resultType":"complete""#.len(),
+        ProtocolEra::Legacy2025 => 0,
+    };
+    (json_string_encoded_len(id) + decoration)
+        .saturating_sub(1 + MCP_TOOL_RESULT_FRAME_RESERVE_BYTES)
 }
 
 pub(super) async fn handle_client_request<H: McpHandler>(
@@ -258,6 +276,21 @@ pub(super) async fn handle_client_request<H: McpHandler>(
         },
         "tools/call" => match parse_tool_call_params(params) {
             Ok((name, arguments, progress_token)) => {
+                ctx.result_frame_extra_bytes = result_frame_extra_bytes(&id, era);
+                if ctx.result_frame_extra_bytes > 0
+                    && let Some(limit) = handler.tool_frame_limit(&name)
+                    && ctx.result_frame_extra_bytes + MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES
+                        > limit
+                {
+                    // Do not run a command if its response cannot carry even a minimal receipt.
+                    let err = RpcError::invalid_request("Use a shorter JSON-RPC request ID.");
+                    let reply = response(id, Err(err.clone()));
+                    return Some(if reply.len() <= limit {
+                        reply
+                    } else {
+                        response(Value::Null, Err(err))
+                    });
+                }
                 report_after_cancellation = handler.report_cancelled_tool(&name, &arguments);
                 ctx.progress_token = progress_token;
                 match handler.prepare_arguments(&name, arguments) {

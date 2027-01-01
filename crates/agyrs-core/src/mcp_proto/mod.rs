@@ -161,6 +161,8 @@ pub struct RequestContext {
     pub progress_token: Option<Value>,
     pub peer: PeerHandle,
     pub modern_2026: bool,
+    /// Encoded request ID and result decoration bytes beyond the standard frame reserve.
+    pub result_frame_extra_bytes: usize,
     pub entered_at: std::time::Instant,
     pub turn: Option<CallTurn>,
 }
@@ -212,6 +214,10 @@ pub trait McpHandler: Send + Sync + 'static {
     /// An accepted operation can return its final effects after explicit cancellation.
     fn report_cancelled_tool(&self, _name: &str, _arguments: &Value) -> bool {
         false
+    }
+    /// Reject an ID that cannot leave room for a reply before dispatching the tool.
+    fn tool_frame_limit(&self, _name: &str) -> Option<usize> {
+        None
     }
     fn server_name(&self) -> &'static str {
         "agyrs"

@@ -81,7 +81,7 @@ pub struct BatchRequest {
     pub options: Option<ExecOptions>,
 }
 
-/// Pre-validated, field-merged batch command ready for parallel or DAG dispatch.
+/// Pre-validated batch command with merged options, ready for independent execution.
 #[derive(Debug, Clone)]
 pub struct PreparedBatchItem {
     pub name: Option<String>,
@@ -452,7 +452,13 @@ pub(crate) async fn run_batch_with_ctx(
     };
 
     let limits = compact_screen_budget
-        .map(|screen| BatchBudget::new(screen, service.host_profile().inline_max_bytes))
+        .map(|screen| {
+            let inline = wire_budget.map_or_else(
+                || service.host_profile().inline_max_bytes,
+                |wire| wire.max_wire_bytes,
+            );
+            BatchBudget::new(screen, inline)
+        })
         .or_else(|| wire_budget.map(BatchBudget::for_wire));
     let mut result = if let Some(limits) = limits {
         fit_batch_to_compact_screen(

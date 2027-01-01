@@ -139,9 +139,6 @@ pub(crate) fn observe_host_exit(
 pub(crate) fn format_unknown_tool_error(name: &str) -> String {
     let bare = crate::registry::strip_tool_prefix(name);
     let normalized = bare.replace('-', "_");
-    if normalized == "job_write" {
-        return "MCP error -32602: Tool 'job_write' is retired; send one-shot stdin with job_start or exec instead.".to_owned();
-    }
     crate::registry::moved_tool_hint(&normalized, false)
         .unwrap_or_else(|| format!("MCP error -32602: Tool {name} not found"))
 }

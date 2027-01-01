@@ -5,9 +5,9 @@
 
 use crate::shared::limits::{
     DEFAULT_JOB_WAIT_MS, DEFAULT_TIMEOUT_MS, FOREGROUND_MS, MAX_BATCH_COMMANDS, MAX_CONCURRENCY,
-    MAX_CONTEXT_LINES, MAX_GRACEFUL_MS, MAX_JOB_WAIT_MS, MAX_MATCHES_CAP, MAX_PATTERN_LENGTH,
-    MAX_PORT, MAX_STDIN_BYTES, MAX_TAIL_LINES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, OUTPUT_CAP_BYTES,
-    QUEUE_FLOOR_MS, RUNTIME_NAMES,
+    MAX_CONTEXT_LINES, MAX_GRACEFUL_MS, MAX_ITEM_NAME_UTF16, MAX_JOB_WAIT_MS, MAX_MATCHES_CAP,
+    MAX_PATTERN_LENGTH, MAX_PORT, MAX_STDIN_BYTES, MAX_TAIL_LINES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
+    OUTPUT_CAP_BYTES, QUEUE_FLOOR_MS, RUNTIME_NAMES,
 };
 use serde_json::{Map, Value, json};
 
@@ -15,10 +15,10 @@ const DESC_MERGE_STDERR: &str = "Into stdout.";
 const DESC_STRIP_ANSI: &str = "Default true (configurable).";
 const DESC_OUTPUT_ENC: &str = "Both streams.";
 const DESC_TAIL_LINES: &str = "Last N lines.";
-const DESC_FILTER_REGEX: &str = "RE2 line filter.";
+const DESC_FILTER_REGEX: &str = "Rust regex. Limit in UTF-16 units.";
 const DESC_CONTEXT_LINES: &str = "Around matches.";
 const DESC_CASE_SENSITIVE: &str = "Default true.";
-const DESC_INCLUDE_CMD: &str = "Include the original command.";
+const DESC_INCLUDE_CMD: &str = "Redacted command for job_id only.";
 const DESC_LOGIN: &str = "Bash login (-lc).";
 const DESC_ARGS: &str = "Literal program args. [] if none.";
 const DESC_STDIN_FULL: &str = "UTF-8, <=1 MiB. Then closed.";
@@ -249,7 +249,7 @@ fn log_options_schema() -> Value {
             "filter_regex",
             1,
             MAX_PATTERN_LENGTH,
-            "RE2 regex filter (scans forward from offset 0 unless tail_* is set).",
+            "Rust regex (UTF-16 units). Scans forward unless tail_* is set.",
         )
         .int(
             "context_lines",
@@ -275,7 +275,7 @@ fn log_options_schema() -> Value {
             "digest",
             "JSON/CSV/text summary (excludes verify_compact/filter_regex/tail_*/offsets).",
         )
-        .build_desc("Byte paging, tailing, or RE2 filtering options.")
+        .build_desc("Byte paging, tailing or filtering.")
 }
 
 fn readiness_schema(include_wait_ms: bool, compact: bool, desc: &str) -> Value {
@@ -319,7 +319,7 @@ pub(super) fn exec() -> Value {
 
 pub(super) fn exec_batch() -> Value {
     let batch_item = Obj::new()
-        .str_len("name", 1, 64, "Display label.")
+        .str_len("name", 1, MAX_ITEM_NAME_UTF16, "Label (UTF-16 units).")
         .nonempty("command", "Shell command.")
         .nonempty("program", "Local .exe/.cmd/.bat by absolute path or PATH. Omit shell/login at both levels.")
         .p("args", json!({"type":"array", "items":{"type":"string"}, "description":DESC_ARGS}))

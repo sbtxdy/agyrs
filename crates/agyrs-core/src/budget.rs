@@ -610,9 +610,8 @@ pub const MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES: usize = 192;
 
 /// Extra room reserved when measuring a JSON-RPC tool result.
 ///
-/// The request id and the modern transport's `resultType` decoration are owned by the
-/// transport layer, so callers cannot know their exact size while fitting a result.  A
-/// fixed reserve keeps every producer on the same conservative accounting path.
+/// Covers ordinary request IDs and the modern `resultType` decoration. The transport
+/// reports any excess separately in `RequestContext::result_frame_extra_bytes`.
 pub const MCP_TOOL_RESULT_FRAME_RESERVE_BYTES: usize = 64;
 
 /// Returns the conservative wire length of a serialized JSON-RPC tool result.

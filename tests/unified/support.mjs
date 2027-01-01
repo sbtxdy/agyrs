@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -54,6 +55,25 @@ export function editRequest(dir, extra = {}) {
 
 export function call(client, name, args) {
   return client.callTool({ name, arguments: args })
+}
+
+// The client normally uses numeric IDs. Capture the unmodified JSON-RPC response line.
+export async function callWithId(client, id, name, args, limit, version = '2026-07-28') {
+  const params = {
+    _meta: { 'io.modelcontextprotocol/protocolVersion': version },
+    name, arguments: args,
+  }
+  const reply = once(client.rl, 'line', { signal: AbortSignal.timeout(15000) })
+  client.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params }) + '\n')
+  const [line] = await reply
+  const bytes = Buffer.byteLength(line)
+  assert.ok(bytes <= limit, version + ' used ' + bytes + ' bytes on the wire, limit ' + limit)
+  const frame = JSON.parse(line)
+  if (frame.result) {
+    assert.equal(frame.id, id)
+    assert.equal(frame.result.resultType, version === '2026-07-28' ? 'complete' : undefined)
+  }
+  return frame
 }
 
 export function text(result) {

@@ -68,7 +68,7 @@ enum CliCommand {
     #[command(name = "file-locks", alias = "file_locks")]
     FileLocks(FileLocksArgs),
 
-    /// Query audit logs or clean expired spill files
+    /// Query audit logs or clean expired and over-budget spill files
     Audit(AuditCliArgs),
 }
 
@@ -84,7 +84,8 @@ struct AuditCliArgs {
 
 #[derive(Debug, Subcommand)]
 enum AuditSubcommand {
-    /// Remove expired temporary spill and script files
+    /// Remove expired spill and script files. Above 512 MiB, also remove the oldest
+    /// eligible files even if unexpired. Files owned by live sessions are protected.
     Clean {
         /// Also remove spill files owned by dead processes regardless of age
         #[arg(long)]
@@ -118,7 +119,8 @@ fn raw_wants_json(args: &[String]) -> bool {
         .any(|a| a == "--json")
 }
 
-fn format_cli_error(args: &[String], message: &str) -> (String, String, i32) {
+/// Format an error for the shell subcommand, including errors detected before dispatch.
+pub fn format_cli_error(args: &[String], message: &str) -> (String, String, i32) {
     if raw_wants_json(args) {
         (error_json(message), String::new(), 1)
     } else {
@@ -162,9 +164,12 @@ pub async fn run_cli_as_with_compactor(
                     .any(|arg| matches!(arg.split('=').next(), Some("--host" | "--performance")))
             {
                 if args.iter().enumerate().any(|(i, arg)| {
-                    arg == "--host=codex"
-                        || (arg == "--host"
-                            && args.get(i + 1).is_some_and(|value| value == "codex"))
+                    let host = if arg == "--host" {
+                        args.get(i + 1).map(String::as_str)
+                    } else {
+                        arg.strip_prefix("--host=")
+                    };
+                    host.is_some_and(|value| value.trim().eq_ignore_ascii_case("codex"))
                 }) {
                     return emit_cli_error(
                         &args,

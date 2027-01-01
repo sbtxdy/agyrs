@@ -262,6 +262,7 @@ impl<H: McpHandler> Requests<H> {
                     cancel: cancel.clone(),
                     progress_token: None,
                     modern_2026: false,
+                    result_frame_extra_bytes: 0,
                     turn,
                 };
                 if matches!(method.as_str(), "initialize" | "server/discover")

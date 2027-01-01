@@ -43,6 +43,17 @@ pub const COMPACT_SCREEN_BYTES: usize = 4_096;
 pub const DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES: usize =
     agyrs_core::limits::ANTIGRAVITY_INLINE_MAX_BYTES;
 
+/// Multi-job wait and kill have to return up to 16 outcomes together.
+/// For a single receipt or a paged batch, reserve 576 encoded bytes for
+/// the status, control or log handle and cursor, plus the MCP envelope.
+pub(crate) const fn minimum_receipt_bytes(multi_job: bool) -> usize {
+    if multi_job {
+        agyrs_core::limits::MIN_INLINE_MAX_BYTES
+    } else {
+        agyrs_core::budget::MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES + 576
+    }
+}
+
 pub const CWD_PROBE_TIMEOUT_MS: u64 = 2_500;
 pub const ROOTS_TIMEOUT_MS: u64 = 2_500;
 pub const ROOTS_CACHE_TTL_MS: u64 = 3_000;
@@ -55,6 +66,7 @@ pub const MAX_CLI_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TAIL_LINES: usize = 1_000;
 pub const MAX_CONTEXT_LINES: usize = 20;
 pub const MAX_PATTERN_LENGTH: usize = 4_096;
+pub(crate) const MAX_ITEM_NAME_UTF16: usize = 64;
 pub const MAX_REGEX_LINE: usize = 256 * 1024;
 pub const MAX_MATCHES_CAP: usize = 1_000;
 pub const MAX_ABORT_TEXT_ITEMS: usize = 16;

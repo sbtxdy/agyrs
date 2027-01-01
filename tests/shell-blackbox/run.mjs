@@ -178,7 +178,7 @@ test('2. Strict protocol validation rejects unknown/removed fields, oversized st
       assert.match(result.stderr, /--which/)
     }
 
-    for (const host of [['--host', 'codex'], ['--host=codex']]) {
+    for (const host of [['--host', 'codex'], ['--host=codex'], ['--host', ' Codex '], ['--host=CODEX']]) {
       const result = spawnSync(binPath, ['doctor', ...host, '--performance', '--json'], {
         encoding: 'utf8', windowsHide: true, timeout: 5_000, env: buildIsolatedEnv(auditHome),
       })
@@ -1126,6 +1126,9 @@ test('Native argv launches local batch files and rejects unrepresentable argumen
         assert.match(rejected.json.hint, reason)
         assert.ok(!rejected.json.hint.includes(arg))
       }
+      const overCap = await session.call('exec', { cwd: repoRoot, program: path, args: ['x'.repeat(32768 - path.length - 1)] })
+      assert.equal(overCap.raw.isError, true)
+      assert.match(overCap.text, /32767 UTF-16 code units before quoting/)
     }
   } finally {
     await session.close()

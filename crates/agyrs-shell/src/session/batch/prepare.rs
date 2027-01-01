@@ -3,13 +3,11 @@
 use super::{BatchRequest, PreparedBatchItem};
 use crate::session::service::{OneShotExecInput, validate_execute_request_with_cache};
 use crate::shared::limits::{
-    FOREGROUND_MS, MAX_BATCH_COMMANDS, MAX_CONCURRENCY, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
-    QUEUE_FLOOR_MS,
+    FOREGROUND_MS, MAX_BATCH_COMMANDS, MAX_CONCURRENCY, MAX_ITEM_NAME_UTF16, MAX_TIMEOUT_MS,
+    MIN_TIMEOUT_MS, QUEUE_FLOOR_MS,
 };
 use regex::Regex;
 use std::collections::HashMap;
-
-const MAX_ITEM_NAME_UTF16: usize = 64;
 
 /// Validate batch-level settings and every command item BEFORE dispatching the first item.
 ///
@@ -54,7 +52,7 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
             let len = name.encode_utf16().count();
             if name.is_empty() || len > MAX_ITEM_NAME_UTF16 {
                 return Err(format!(
-                    "commands[{index}]: name must be 1 to {MAX_ITEM_NAME_UTF16} characters."
+                    "commands[{index}]: name must contain 1 to {MAX_ITEM_NAME_UTF16} UTF-16 code units."
                 ));
             }
         }

@@ -1,6 +1,7 @@
 //! Canonical machine-readable error codes returned in MCP/CLI JSON payloads.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fmt;
 
 macro_rules! define_error_codes {
@@ -68,6 +69,31 @@ pub(crate) fn all_batch_items_rejected(rows: &[serde_json::Value]) -> bool {
                 Some(ErrorCode::JobNotFound | ErrorCode::HostApprovalRequired)
             )
         })
+}
+
+/// Returns `true` when a shell MCP payload represents a tool-level failure (missing handle,
+/// invalid/missing cwd, runtime unavailable, spawn failure, or job limit) rather than a command
+/// that ran and exited non-zero or a readiness wait timeout.
+pub(crate) fn is_tool_level_error_payload(payload: &Value) -> bool {
+    let Some(obj) = payload.as_object() else {
+        return false;
+    };
+    if let Some(code) = obj.get("error_code").and_then(Value::as_str) {
+        return ErrorCode::from_code_str(code).is_some_and(ErrorCode::is_tool_level_error);
+    }
+    if obj.get("ok") == Some(&Value::Bool(false))
+        && let Some(results) = obj.get("results").and_then(Value::as_array)
+    {
+        if obj
+            .get("total")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > results.len() as u64)
+        {
+            return payload["all_rejected"] == true;
+        }
+        return all_batch_items_rejected(results);
+    }
+    false
 }
 
 impl ErrorCode {

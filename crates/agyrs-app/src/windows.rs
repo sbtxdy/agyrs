@@ -1,6 +1,6 @@
 //! Fast-path CLI and protocol startup for the unified Windows executable.
 use crate::edit_backend::{lazy_windows_edit_services, windows_output_compactor};
-use crate::options::Options;
+use crate::options::{Options, command_args, is_help_invocation};
 use crate::registry::{Engine, Profile, Registry};
 use crate::session;
 use agyrs_mcp::cli::{
@@ -8,12 +8,37 @@ use agyrs_mcp::cli::{
     run_rename_symbol_with_services, run_verify_with_services, try_run_cli_subcommand_sync,
 };
 use agyrs_mcp::{build_cli_runtime, build_mcp_runtime, emit_cli_outcome_sync, run_code_entry};
-use agyrs_shell::cli::run_cli_as_with_compactor;
+use agyrs_shell::cli::{format_cli_error, run_cli_as_with_compactor};
 use agyrs_win32::win32;
 use std::io::Write;
 
 fn usage(message: impl Into<String>) -> ! {
     emit_cli_outcome_sync(CliOutcome::usage_err(message))
+}
+
+fn is_shell_diagnostic(sub: &str) -> bool {
+    matches!(
+        sub,
+        "audit" | "doctor" | "file-locks" | "file_locks" | "port-listeners" | "port_listeners"
+    )
+}
+
+/// Dispatch errors can precede shell argument parsing. Keep the same JSON and exit
+/// conventions as the owning subcommand, without examining a child command's argv.
+fn dispatch_error(args: &[String], error: CliOutcome) -> ! {
+    let command = command_args(args);
+    if command
+        .first()
+        .is_some_and(|sub| matches!(sub.as_str(), "exec" | "run") || is_shell_diagnostic(sub))
+    {
+        let (stdout, stderr, exit_code) = format_cli_error(command, &error.stderr);
+        emit_cli_outcome_sync(CliOutcome {
+            stdout,
+            stderr,
+            exit_code,
+        });
+    }
+    emit_cli_outcome_sync(error)
 }
 
 pub fn run(args: Vec<String>) -> ! {
@@ -34,10 +59,12 @@ pub fn run(args: Vec<String>) -> ! {
         }
         run_code_entry(args);
     }
-    if let Ok(profile) = std::env::var("AGYRS_HOST_PROFILE")
+    let help_requested = is_help_invocation(&args);
+    if !help_requested
+        && let Ok(profile) = std::env::var("AGYRS_HOST_PROFILE")
         && let Err(err) = crate::options::reject_retired_host("AGYRS_HOST_PROFILE", &profile)
     {
-        usage(err);
+        dispatch_error(&args, CliOutcome::usage_err(err));
     }
     if matches!(
         first,
@@ -52,16 +79,18 @@ pub fn run(args: Vec<String>) -> ! {
         run_code_entry(args);
     }
 
-    let mut options = Options::parse(args).unwrap_or_else(|err| usage(err));
+    let invalid = |err: String| -> ! { dispatch_error(&args, CliOutcome::usage_err(err)) };
+    let mut options = Options::parse(&args).unwrap_or_else(|err| invalid(err));
     let registry = Registry::select(
         options.profile,
         options.tools.as_deref(),
         options.eager.as_deref(),
         options.read_only,
     )
-    .unwrap_or_else(|err| usage(err));
+    .unwrap_or_else(|err| invalid(err));
     let mut sub = crate::help::resolve_command(&mut options);
-    if matches!(sub.as_str(), "schema" | "mcp")
+    if !help_requested
+        && matches!(sub.as_str(), "schema" | "mcp")
         && let Err(err) = agyrs_core::limits::validate_output_settings()
     {
         usage(err);
@@ -125,17 +154,23 @@ pub fn run(args: Vec<String>) -> ! {
     if (!options.read_only_dirs.is_empty() || !options.writable_dirs.is_empty())
         && canonical_sub != "apply"
     {
-        usage("Directory permissions are supported by agyrs mcp and agyrs apply.");
+        invalid("Directory permissions are supported by agyrs mcp and agyrs apply.".into());
     }
     if options.explicit_workspace {
-        usage("--workspace is an MCP server option. Use the subcommand's --cwd for a CLI call.");
+        invalid(
+            "--workspace is an MCP server option. Use the subcommand's --cwd for a CLI call."
+                .into(),
+        );
     }
     if let Some(e) = entry {
         if !is_help && registry.find(e.name).is_none() {
-            emit_cli_outcome_sync(CliOutcome::tool_err(format!(
-                "{} is disabled on this tool surface. [effects: none]",
-                e.name
-            )));
+            dispatch_error(
+                &args,
+                CliOutcome::tool_err(format!(
+                    "{} is disabled on this tool surface. [effects: none]",
+                    e.name
+                )),
+            );
         }
         if matches!(e.engine, Engine::Shell) {
             shell_cli(sub, options.args);
@@ -156,10 +191,7 @@ pub fn run(args: Vec<String>) -> ! {
         }
         options.args.splice(0..0, flags);
     }
-    if matches!(
-        sub.as_str(),
-        "audit" | "doctor" | "file-locks" | "file_locks" | "port-listeners" | "port_listeners"
-    ) {
+    if is_shell_diagnostic(&sub) {
         shell_cli(sub, options.args);
     }
     if sub == "verify" && !is_help && !registry.can_execute() {

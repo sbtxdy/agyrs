@@ -49,6 +49,7 @@ fn test_session_with_options(
         progress_token: None,
         peer,
         modern_2026: true,
+        result_frame_extra_bytes: 0,
         entered_at: Instant::now(),
         turn: None,
     };
@@ -85,6 +86,7 @@ async fn session_edit_call_rejects_configured_read_only_path() {
         progress_token: None,
         peer,
         modern_2026: true,
+        result_frame_extra_bytes: 0,
         entered_at: Instant::now(),
         turn: None,
     };
@@ -368,6 +370,7 @@ async fn rename_symbol_only_session_omits_read_only_and_exposes_edit_shell_guide
         progress_token: None,
         peer,
         modern_2026: true,
+        result_frame_extra_bytes: 0,
         entered_at: Instant::now(),
         turn: None,
     };
@@ -734,6 +737,17 @@ async fn unified_session_demotes_analyze_tools_from_mcp_while_keeping_ipc_only_c
 #[tokio::test]
 async fn migrated_cli_tool_hints_accept_both_hyphenated_and_underscored_names() {
     let (all, ctx) = test_session(Profile::All);
+    for name in ["job_write", "agyrs_agyrs_job-write"] {
+        assert!(all.tool_frame_limit(name).is_some());
+        let result = all.call_tool(name.into(), json!({}), ctx.clone()).await;
+        assert_eq!(result["isError"], true);
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("retired")
+        );
+    }
     for (call_name, expected) in [
         ("doctor", "agyrs doctor --json"),
         ("agyrs_agyrs_doctor", "agyrs doctor --json"),

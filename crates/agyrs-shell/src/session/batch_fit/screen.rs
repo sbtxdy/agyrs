@@ -7,6 +7,7 @@ use crate::jobs::JobRegistry;
 use crate::session::batch::PreparedBatchItem;
 use crate::session::foreground_result::DeferredScreenLog;
 use crate::session::outcomes::BatchOutcome;
+use crate::shared::error_code::is_tool_level_error_payload;
 use crate::shared::present::{
     PresentOptions, ShellWireBudget, binary_search_budget, exceeds_screen_budget,
     present_to_json_string, present_value,
@@ -53,7 +54,7 @@ impl BatchBudget {
         // Noncompact rows keep default fields. A compact estimate can fit even
         // when the response wrapper would silently shorten individual streams.
         if let Some(wire) = self.wire {
-            return wire.fits(payload, false);
+            return wire.fits(payload, is_tool_level_error_payload(payload));
         }
         !exceeds_screen_budget(payload, self.screen, false)
             && self
@@ -67,9 +68,10 @@ impl BatchBudget {
         let Some(wire) = self.wire.map(ShellWireBudget::without_structured) else {
             return page;
         };
-        if !wire.fits(&page, false) {
+        let is_error = is_tool_level_error_payload(&page);
+        if !wire.fits(&page, is_error) {
             page = present_value(page, PresentOptions::compact_screen(false));
-            if !wire.fits(&page, false) && page["results"][0]["log_id"].is_string() {
+            if !wire.fits(&page, is_error) && page["results"][0]["log_id"].is_string() {
                 clear_inline_streams(&mut page["results"][0]);
             }
         }

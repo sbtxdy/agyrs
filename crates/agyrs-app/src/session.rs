@@ -285,6 +285,10 @@ impl McpHandler for UnifiedSession {
         crate::guides::read_resource(&self.registry, uri, self.shell.host_profile().kind)
     }
 
+    fn tool_frame_limit(&self, name: &str) -> Option<usize> {
+        Registry::shell_response_name(name).map(|_| self.shell.host_profile().inline_max_bytes)
+    }
+
     fn prepare_arguments(&self, name: &str, args: Value) -> Result<Value, RpcError> {
         let Some(entry) = self.registry.find(name) else {
             // Defer disabled/retired/unknown tool errors to `call_tool` so all surfaces return a
@@ -306,9 +310,8 @@ impl McpHandler for UnifiedSession {
     ) -> Pin<Box<dyn Future<Output = Value> + Send + '_>> {
         Box::pin(async move {
             let Some(entry) = self.registry.find(&name) else {
-                if Registry::is_shell_name(&name) {
-                    // The shell session supplies the disabled-tool error for known shell tools.
-                    return self.shell.call_tool(name, args, ctx).await;
+                if let Some(shell_name) = Registry::shell_response_name(&name) {
+                    return self.shell.call_tool(shell_name.to_owned(), args, ctx).await;
                 }
                 let msg = format_unknown_tool_error(&name);
                 return json!({"isError": true, "content":[{"type":"text", "text": msg}]});

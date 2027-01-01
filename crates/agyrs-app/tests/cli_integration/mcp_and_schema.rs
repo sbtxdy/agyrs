@@ -33,6 +33,85 @@ fn retired_host_settings_are_rejected_before_startup() {
 }
 
 #[test]
+fn invalid_host_settings_keep_help_and_shell_error_channels_available() {
+    let invalid_env = [
+        ("AGYRS_HOST_PROFILE", "codex"),
+        ("AGYRS_OUTPUT_PROFILE", "maybe"),
+        ("AGYRS_SHELL_SCRUB_ENV", "maybe"),
+    ];
+    for args in [
+        &["--help"][..],
+        &["mcp", "--help"],
+        &["schema", "--help"],
+        &["help", "schema"],
+        &["--read-only", "exec", "--help"],
+    ] {
+        let out = run_bin_with_env(args, None, None, &invalid_env, OUTPUT_ENV);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr_str(&out));
+        assert!(!out.stdout.is_empty());
+    }
+    for (args, env, expected) in [
+        (&["doctor", "--json"][..], &invalid_env[..], "retired"),
+        (&["exec", "--stdin-json"], &invalid_env[..], "retired"),
+        (&["--read-only", "run", "--stdin-json"], &[][..], "disabled"),
+        (
+            &["--profile=code", "exec", "--stdin-json"],
+            &[][..],
+            "disabled",
+        ),
+        (
+            &["audit", "--json"],
+            &invalid_env[2..],
+            "AGYRS_SHELL_SCRUB_ENV",
+        ),
+    ] {
+        let out = run_bin_with_env(args, None, None, env, OUTPUT_ENV);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr_str(&out));
+        assert!(out.stderr.is_empty(), "{args:?}: {}", stderr_str(&out));
+        let report: Value = serde_json::from_slice(&out.stdout).expect("JSON error");
+        assert_eq!(report["ok"], false);
+        assert!(
+            report["error"].as_str().unwrap().contains(expected),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn retired_tools_explain_migration_in_schema_and_selection_errors() {
+    for (name, hint) in [
+        ("mcp__agyrs__inspect", "agyrs schema inspect"),
+        (
+            "mcp__agyrs__job_wait",
+            "agyrs schema --profile shell job_wait",
+        ),
+        ("job_wait", "agyrs schema --profile shell job_wait"),
+    ] {
+        let out = run_bin_with_env(&["schema", name], None, None, &[], OUTPUT_ENV);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(stderr_str(&out).contains(hint), "{}", stderr_str(&out));
+    }
+    for (name, replacement) in [
+        ("job_write", "one-shot stdin"),
+        ("repo_map", "task_context"),
+    ] {
+        let list = format!("exec,{name}");
+        for args in [
+            &["schema", name][..],
+            &["schema", "--tools", &list],
+            &["schema", "--eager-tools", &list],
+        ] {
+            let out = run_bin_with_env(args, None, None, &[], OUTPUT_ENV);
+            assert_eq!(out.status.code(), Some(2), "{args:?}");
+            let error = stderr_str(&out);
+            assert!(error.contains(&format!("'{name}' is retired")), "{error}");
+            assert!(error.contains(replacement), "{error}");
+            assert!(!error.contains("MCP error"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn schema_host_and_qualified_names_follow_the_plugin_and_explicit_filters() {
     let schema = |args: &[&str], settings: &[(&str, &str)]| {
         let out = run_bin_with_env(args, None, None, settings, OUTPUT_ENV);

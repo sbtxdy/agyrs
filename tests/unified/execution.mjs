@@ -8,7 +8,7 @@ import test from 'node:test'
 import { NativeStdioMcpClient } from '../shell-blackbox/client.mjs'
 import { buildIsolatedEnv } from '../sandbox-env.mjs'
 import {
-  executable, options, original, edited, FULL_TOOLS_ARG, connect, editRequest, call, text, shell, until, readPids, pidAlive, createTreeFixture,
+  executable, options, original, edited, FULL_TOOLS_ARG, connect, editRequest, call, callWithId, text, shell, until, readPids, pidAlive, createTreeFixture,
 } from './support.mjs'
 
 test('CLI records selected workspace checks only and compares an explicit current run', options, async t => {
@@ -162,6 +162,18 @@ for (const next of ['exec', 'job_start']) {
   })
 }
 
+test('job_start and log_read return the same redacted command outside compact mode', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
+  const started = await call(client, 'job_start', { cwd: dir, command: 'API_KEY=example-value true' })
+  assert.equal(started.isError ?? false, false)
+  assert.doesNotMatch(JSON.stringify(started), /example-value/)
+  const job = JSON.parse(text(started))
+  assert.equal(job.command, 'API_KEY=[REDACTED] true')
+  assert.equal(started.structuredContent.command, job.command)
+  const read = await shell(client, 'log_read', { job_id: job.job_id, include_command: true })
+  assert.equal(read.command, job.command)
+})
+
 test('job_wait any/all counts exits only and never treats a missing job as completed', options, async t => {
   const { client, dir } = await connect(t, FULL_TOOLS_ARG)
   const start = command => shell(client, 'job_start', { cwd: dir, command })
@@ -233,6 +245,9 @@ test('job wire preserves every wait outcome and pages a filtered job list withou
   assert.equal(page.cursor?.tool, 'job_list')
   assert.equal(page.complete, false)
   const args = page.cursor.arguments
+  const crowded = await callWithId(client, 'j'.repeat(700), 'job_list', args, 1024)
+  assert.equal(crowded.result.isError, true)
+  assert.match(text(crowded.result), /same result_cursor.*shorter/)
   assert.equal((await call(client, 'job_list', { ...args, status: 'all' })).isError, true)
   assert.equal((await call(client, 'exec_batch', args)).isError, true)
   let next = page
@@ -258,7 +273,11 @@ test('job wire preserves all 16 batch job_kill outcomes within 1 KiB', options, 
   }
   await jobCall(client, 'job_wait', { job_ids: ids, wait_ms: 10000 })
 
-  const stopped = await jobCall(client, 'job_kill', { job_ids: [...ids, 'job-missing'], discard: true })
+  const stop = { job_ids: [...ids, 'job-missing'], discard: true }
+  const crowded = await callWithId(client, 'k'.repeat(640), 'job_kill', stop, 1024)
+  assert.equal(crowded.result.isError, true)
+  assert.match(text(crowded.result), /shorter JSON-RPC request ID/)
+  const stopped = await jobCall(client, 'job_kill', stop)
   assert.equal(stopped.ok, false)
   assert.equal(stopped.by_input_order, true)
   assert.equal(stopped.results.length, 16)

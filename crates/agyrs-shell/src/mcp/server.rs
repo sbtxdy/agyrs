@@ -151,12 +151,7 @@ impl McpSession {
         self.execution.host_profile()
     }
 
-    fn screen_budget(&self) -> Option<usize> {
-        compact_text_budget(self.host_profile())
-    }
-
-    fn wire_budget(&self) -> ShellWireBudget {
-        let host = self.host_profile();
+    fn wire_budget(host: HostProfile) -> ShellWireBudget {
         ShellWireBudget::new(
             host.inline_max_bytes,
             is_structured_content_enabled(),
@@ -164,13 +159,13 @@ impl McpSession {
         )
     }
 
-    fn read_wire_budget(&self, req: &ReadJobRequest) -> ShellWireBudget {
+    fn read_wire_budget(host: HostProfile, req: &ReadJobRequest) -> ShellWireBudget {
         let selected = match req.stream {
             Some(crate::jobs::StreamSelection::Stdout) => Some("stdout"),
             Some(crate::jobs::StreamSelection::Stderr) => Some("stderr"),
             Some(crate::jobs::StreamSelection::Both) | None => None,
         };
-        self.wire_budget().with_selected_stream(selected)
+        Self::wire_budget(host).with_selected_stream(selected)
     }
 
     pub fn workspace(&self) -> &McpWorkspaceResolver {
@@ -195,11 +190,14 @@ impl McpSession {
     }
 
     async fn dispatch_tool(&self, name: &str, arguments: Value, ctx: RequestContext) -> Value {
-        self.dispatch_tool_inner(name, arguments, ctx)
+        // Fit the preview, any continuation and the final response to the same request.
+        let mut host = self.host_profile();
+        host.inline_max_bytes = host
+            .inline_max_bytes
+            .saturating_sub(ctx.result_frame_extra_bytes);
+        self.dispatch_tool_inner(name, arguments, ctx, host)
             .await
-            .unwrap_or_else(|msg| {
-                tool_invalid_params(name, &msg, self.host_profile().inline_max_bytes)
-            })
+            .unwrap_or_else(|msg| tool_invalid_params(name, &msg, host.inline_max_bytes))
     }
 
     async fn dispatch_tool_inner(
@@ -207,33 +205,36 @@ impl McpSession {
         name: &str,
         arguments: Value,
         ctx: RequestContext,
+        host: HostProfile,
     ) -> Result<Value, String> {
         if !self.tool_filter.is_enabled(name) {
-            return Ok(tool_not_found(name));
+            return Ok(tool_not_found(name, host.inline_max_bytes));
         }
         match name {
             "exec" => {
                 let req = parse_exec_args(arguments)?;
-                self.run_exec(ExecCall::Single(req), ctx).await
+                self.run_exec(ExecCall::Single(req), ctx, host).await
             }
             "job_start" => {
                 let req = parse_job_start_args(arguments)?;
-                self.run_exec(ExecCall::Single(req), ctx).await
+                self.run_exec(ExecCall::Single(req), ctx, host).await
             }
             "exec_batch" if !arguments["result_cursor"].is_null() => {
                 let token = super::schemas::parse_batch_page_args(arguments)?;
-                Ok(self.action_result(self.execution.read_batch_page(&token)?))
+                Self::cached_page(self.execution.read_batch_page(&token)?, host, &ctx)
             }
             "exec_batch" => {
                 let req = parse_exec_batch_args(arguments)?;
-                self.run_exec(ExecCall::Batch(req), ctx).await
+                self.run_exec(ExecCall::Batch(req), ctx, host).await
             }
             "log_read" => {
                 let req = parse_log_read_args(arguments)?;
-                self.run_read(req, ctx, false).await
+                self.run_read(req, ctx, false, host).await
             }
             "job_wait" if !arguments["job_ids"].is_null() => {
                 let req = super::schemas::parse_multi_wait(arguments)?;
+                let wire = Self::wire_budget(host);
+                wire.require_receipt_space(true)?;
                 let hb = Self::make_heartbeat(&ctx);
                 let result = crate::jobs::wait_for_exits(
                     self.execution.jobs(),
@@ -243,47 +244,46 @@ impl McpSession {
                         .unwrap_or(crate::shared::limits::DEFAULT_JOB_WAIT_MS),
                     ctx.cancel,
                     hb.as_ref().map(|beat| beat as &dyn Heartbeat),
-                    self.wire_budget(),
+                    wire,
                 )
                 .await;
-                Ok(tool_ok_json(result, self.host_profile()))
+                Ok(tool_ok_json(result, host))
             }
             "job_wait" => {
                 let req = parse_job_wait_args(arguments)?;
-                self.run_read(req, ctx, true).await
+                self.run_read(req, ctx, true, host).await
             }
             "job_list" => {
                 let req = parse_job_list_args(arguments)?;
-                let payload = if let Some(token) = &req.result_cursor {
-                    self.job_pages.read(token)?
-                } else {
-                    let wire = self.wire_budget().without_structured();
-                    let snapshot =
-                        req.summaries(self.execution.jobs(), self.screen_budget(), Some(wire));
-                    self.job_pages.first(snapshot, wire)
-                };
-                Ok(tool_ok_json(payload, self.host_profile()))
+                if let Some(token) = &req.result_cursor {
+                    return Self::cached_page(self.job_pages.read(token)?, host, &ctx);
+                }
+                let wire = Self::wire_budget(host).without_structured();
+                wire.require_receipt_space(false)?;
+                let snapshot =
+                    req.summaries(self.execution.jobs(), compact_text_budget(host), Some(wire));
+                Ok(tool_ok_json(self.job_pages.first(snapshot, wire), host))
             }
             "job_kill" => {
                 let parsed = parse_job_kill_args(arguments, !use_compact(None))?;
+                let wire = Self::wire_budget(host);
+                wire.require_receipt_space(matches!(parsed, ParsedJobKill::Batch(_)))?;
                 if ctx.cancel.is_cancelled() {
-                    return Ok(self.action_result(json!({ "cancelled": true })));
+                    return Ok(Self::action_result(json!({ "cancelled": true }), host));
                 }
                 // Request cancellation only suppresses this RPC response. Do not pass the
                 // request token into a process-tree stop after validation and dispatch.
                 let payload = match parsed {
                     ParsedJobKill::Single(req) => self.execution.stop_job(&req).await,
                     ParsedJobKill::Batch(req) => {
-                        self.execution
-                            .stop_jobs_with_wire(&req, self.wire_budget())
-                            .await
+                        self.execution.stop_jobs_with_wire(&req, wire).await
                     }
                 };
                 #[cfg(test)]
                 self.job_kill_completed.notify_one();
-                Ok(self.action_result(payload))
+                Ok(Self::action_result(payload, host))
             }
-            other => Ok(tool_not_found(other)),
+            other => Ok(tool_not_found(other, host.inline_max_bytes)),
         }
     }
 
@@ -292,9 +292,14 @@ impl McpSession {
         McpHeartbeat::from_token(ctx.progress_token.clone(), sink, ctx.cancel.clone())
     }
 
-    async fn run_exec(&self, call: ExecCall, ctx: RequestContext) -> Result<Value, String> {
-        let screen_budget = self.screen_budget();
-        let wire_budget = Some(self.wire_budget());
+    async fn run_exec(
+        &self,
+        call: ExecCall,
+        ctx: RequestContext,
+        host: HostProfile,
+    ) -> Result<Value, String> {
+        let screen_budget = compact_text_budget(host);
+        let wire_budget = Some(Self::wire_budget(host));
         let allow_roots = !ctx.modern_2026;
         let hb = Self::make_heartbeat(&ctx);
         let hb_ref = hb.as_ref().map(|h| h as &dyn Heartbeat);
@@ -328,14 +333,30 @@ impl McpSession {
             }
         };
         drop(hb);
-        Ok(self.action_result(payload))
+        Ok(Self::action_result(payload, host))
     }
 
-    fn action_result(&self, payload: Value) -> Value {
+    // Pages are immutable snapshots. Clipping one would advance past undelivered rows.
+    fn cached_page(
+        payload: Value,
+        host: HostProfile,
+        ctx: &RequestContext,
+    ) -> Result<Value, String> {
+        if ctx.result_frame_extra_bytes > 0
+            && !Self::wire_budget(host)
+                .without_structured()
+                .fits(&payload, is_tool_level_error_payload(&payload))
+        {
+            return Err("Use same result_cursor and a shorter ID.".into());
+        }
+        Ok(Self::action_result(payload, host))
+    }
+
+    fn action_result(payload: Value, host: HostProfile) -> Value {
         if is_tool_level_error_payload(&payload) {
-            tool_error_json_for_host(payload, None, self.host_profile())
+            tool_error_json_for_host(payload, None, host)
         } else {
-            tool_ok_json(payload, self.host_profile())
+            tool_ok_json(payload, host)
         }
     }
 
@@ -386,10 +407,12 @@ impl McpSession {
         req: ReadJobRequest,
         ctx: RequestContext,
         use_heartbeat: bool,
+        host: HostProfile,
     ) -> Result<Value, String> {
         let prepared = self.execution.prepare_read(&req)?;
-        let screen_budget = self.screen_budget();
-        let wire_budget = Some(self.read_wire_budget(&req));
+        let screen_budget = compact_text_budget(host);
+        let wire = Self::read_wire_budget(host, &req);
+        wire.require_receipt_space(false)?;
         let hb = use_heartbeat.then(|| Self::make_heartbeat(&ctx)).flatten();
         let hb_ref = hb.as_ref().map(|h| h as &dyn Heartbeat);
         let result = self
@@ -400,19 +423,19 @@ impl McpSession {
                 ctx.cancel,
                 hb_ref,
                 screen_budget,
-                wire_budget,
+                Some(wire),
             )
             .await;
         drop(hb);
         if is_tool_level_error_payload(&result) {
-            return Ok(tool_error_json_for_host(result, None, self.host_profile()));
+            return Ok(tool_error_json_for_host(result, None, host));
         }
         let forward_paged =
             req.wait_for_output || req.offset_bytes.is_some() || req.stderr_offset_bytes.is_some();
         let omit_unselected = !forward_paged;
         Ok(tool_read_ok_json(
             result,
-            self.host_profile(),
+            host,
             omit_unselected,
             req.stream,
             forward_paged,
@@ -421,6 +444,10 @@ impl McpSession {
 }
 
 impl McpHandler for McpSession {
+    fn tool_frame_limit(&self, _name: &str) -> Option<usize> {
+        Some(self.host_profile().inline_max_bytes)
+    }
+
     fn reserve_tool_call(&self, name: &str, args: &Value) -> Option<CallTurn> {
         let _ = (name, args);
         None
