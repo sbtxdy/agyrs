@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync,
   rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
@@ -53,7 +53,8 @@ function reportFixture(t, host = 'codex') {
   const stage = { sha256: digest('synthetic local artifact, no model or executable'),
     files: { [pinned]: digest(readFileSync(pinned)) }, versions: { [host]: 'synthetic-test' },
     surface: { [host]: { candidate: surface } }, plugins: { [host]: plugin },
-    ...(current ? { optimizedAgy: plugin } : { codexArms }) }
+    ...(current ? { optimizedAgy: plugin, frozenRunner: runner } : { codexArms }) }
+  if (current) stage.files[runner] = digest(readFileSync(runner))
   const stagePath = join(root, 'stage.json')
   save(stagePath, stage)
   const arms = current ? [{ id: 'native', components: components(0), surface: { names: [], eager: [] } },
@@ -130,6 +131,39 @@ function pendingTrial(t, state, cleanup) {
   else save(join(state, 'cleanup.json'), cleanup)
   return trial
 }
+
+test('agent CLI help and missing inputs are diagnosed without writes or model processes', () => {
+  function cli(script, ...args) {
+    const file = fileURLToPath(new URL('./' + script + '.mjs', import.meta.url))
+    const result = spawnSync(process.execPath, ['--permission', '--allow-fs-read=*', file, ...args],
+      { encoding: 'utf8', windowsHide: true, timeout: 15000 })
+    assert.ifError(result.error)
+    return result
+  }
+  for (const [script, expected] of [['benchmark', /resume .*--surface --repos/],
+    ['experiment-stage', /prepare .*--baseline .*--agy-bin .*\nUse agy 1\.6\.7/],
+    ['experiment', /node <frozenRunner> run\|resume .*--suite reading\|resilience\|probes .*--stage/]]) {
+    const help = cli(script, '--help')
+    assert.equal(help.status, 0, help.stderr)
+    assert.match(help.stdout, expected)
+  }
+  for (const [args, expected] of [
+    [['benchmark', 'resume', 'output'], /resume .*--surface --repos/],
+    [['experiment', 'run', 'output', '--suite', 'reading'], /--stage .*experiment-stage\.mjs prepare/],
+    [['experiment', 'run', 'output', '--suite', 'reading', '--stage', 'stage.json', '--tasks='], /nonempty, unique --tasks/],
+    [['experiment', 'resume', 'output', '--suite', 'reading', '--stage', 'stage.json', '--tasks=eta,'], /nonempty, unique --tasks/],
+    [['experiment', 'resume', 'output', '--suite', 'reading', '--stage', 'stage.json'], /--repos .*ts and rg/],
+    [['benchmark', 'resume', 'output', '--surface', '--repos'], /--repos .*argument missing/],
+    [['experiment-stage', 'prepare', 'output', '--baseline'], /--baseline .*argument missing/],
+    [['experiment', 'run', 'output', '--stage'], /--stage .*argument missing/],
+    [['benchmark', '--invalid-study'], /Unknown option .*--invalid-study/],
+  ]) {
+    const result = cli(...args)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, expected)
+    assert.doesNotMatch(result.stderr, /node:internal|\n\s+at /)
+  }
+})
 
 test('inputChanges compares exact frozen bytes, including BOM and unchanged timestamps', t => {
   const fixture = reportFixture(t)
@@ -295,6 +329,10 @@ test('report remains incomplete without input receipts or after a changed-input 
   const missing = await experimentReport(fixture.out)
   assert.equal(missing.summary.complete, true)
   assert.equal(missing.complete, false)
+  save(join(fixture.out, 'resume-1-inputs.json'), { changed: [], name: 'inputs.json' })
+  const resumed = await experimentReport(fixture.out)
+  assert.equal(resumed.complete, false)
+  assert.equal(resumed.receipts[0].name, 'resume-1-inputs.json')
   save(join(fixture.out, 'inputs.json'), { changed: [] })
   save(join(fixture.out, 'resume-1-inputs.json'), { changed: [fixture.pinned] })
   const changed = await experimentReport(fixture.out)
@@ -420,6 +458,23 @@ test('resume refuses changed pinned inputs and changed plans before collecting a
   save(path, { ...plan.plan, seed: 188 })
   assert.throws(() => resume(plan), error => /Resume plan differs/.test(String(error.stderr)))
   assert.equal(existsSync(join(plan.out, 'resume-1-inputs.json')), false)
+})
+
+test('resume requires the pinned runner and the original, continuous series of verified input receipts', t => {
+  const other = reportFixture(t, 'agy')
+  save(other.stagePath, { ...other.stage, frozenRunner: other.pinned })
+  assert.throws(() => resume(other), error => /pinned frozenRunner/.test(String(error.stderr)))
+  for (const issue of ['missing initial', 'missing continuation', 'changed']) {
+    const fixture = reportFixture(t, 'agy')
+    const original = join(fixture.out, 'inputs.json')
+    if (issue === 'missing initial') rmSync(original)
+    if (issue === 'missing continuation') save(join(fixture.out, 'resume-2-inputs.json'), { changed: [] })
+    if (issue === 'changed') save(original, { changed: [fixture.pinned] })
+    const trial = pendingTrial(t, fixture.states[0])
+    assert.throws(() => resume(fixture, [trial.cwd]), error => /Resume requires inputs\.json/.test(String(error.stderr)))
+    assert.equal(existsSync(join(fixture.out, 'resume-1-inputs.json')), false)
+    assert.equal(existsSync(trial.cwd), true)
+  }
 })
 
 test('resume retains an interrupted trial without launching or overwriting it', t => {

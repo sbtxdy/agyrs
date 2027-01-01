@@ -1,11 +1,11 @@
 import { appendFileSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
 import { createInterface } from 'node:readline'
 import { buildIsolatedEnv } from '../sandbox-env.mjs'
 import { NativeStdioMcpClient, toolText } from '../shell-blackbox/client.mjs'
 import { groups, pluginGroups, repoGroups, surfaceServer, surfaces } from './surface.mjs'
+import { waitForTrialIpc } from './plugins.mjs'
 
 const [exe, workspace, stateDir, host, group] = process.argv.slice(2)
 const experiment = group === 'experiment' ? JSON.parse(readFileSync(join(stateDir, 'proxy.json'), 'utf8')) : null
@@ -334,12 +334,8 @@ try {
   })
   tools = await catalog()
   if (plugin) {
-    // Only check for this child in the trial's private directory. Discovery files contain IPC credentials.
     const pid = client.proc.pid
-    const marker = join(stateDir, 'ipc', 'session-' + pid + '.json')
-    const deadline = performance.now() + 5000
-    while (!lstatSync(marker, { throwIfNoEntry: false }) && performance.now() < deadline) await delay(25)
-    if (!lstatSync(marker).isFile()) throw new Error('Missing trial IPC registration')
+    await waitForTrialIpc(stateDir, pid)
     evidence({ kind: 'ipc', pid })
   }
   actions = tools.find(t => t.name === 'analyze')?.inputSchema.properties.action.enum ?? []

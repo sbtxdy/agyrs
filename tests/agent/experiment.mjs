@@ -3,7 +3,8 @@ import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { isDeepStrictEqual, parseArgs } from 'node:util'
+import { isDeepStrictEqual } from 'node:util'
+import { parseStudyArgs } from './cli.mjs'
 import { balancedOrder, components, digest, readJson, readLines, scoreTrial, snapshot } from './experiment-core.mjs'
 import { experimentInvocation } from './experiment-hosts.mjs'
 import { launch, models, effort, profile } from './hosts.mjs'
@@ -174,6 +175,16 @@ function summarizeRows(rows, plan) {
   return { complete: !issues.length, issues, groups }
 }
 
+const receiptName = index => index === 0 ? 'inputs.json' : 'resume-' + index + '-inputs.json'
+
+function collectionInputs(out) {
+  const names = new Set(readdirSync(out).filter(name => /^(?:inputs|resume-\d+-inputs)\.json$/.test(name)))
+  const receipts = [...names].map(name => ({ ...readJson(join(out, name)), name }))
+  const verified = receipts.length > 0 && receipts.every(({ changed }, index) =>
+    names.has(receiptName(index)) && isDeepStrictEqual(changed, []))
+  return { receipts, verified }
+}
+
 export async function experimentReport(out) {
   const plan = readJson(join(out, 'plan.json'))
   if (digest(readFileSync(plan.stage)) !== plan.stageDigest) throw new Error('Pinned stage manifest changed')
@@ -209,11 +220,11 @@ export async function experimentReport(out) {
   const summary = factorial(plan.suite)
     ? (await import('./component-report.mjs')).componentSummary(rows, plan)
     : summarizeRows(rows, plan)
-  const receipts = readdirSync(out).filter(name => /^(?:inputs|resume-\d+-inputs)\.json$/.test(name)).map(name => ({ name, ...readJson(join(out, name)) }))
+  const { receipts, verified } = collectionInputs(out)
   const cleanup = Object.entries(plan.order).flatMap(([host, order]) => order.map((_, index) => join(out, host + '-' + index)))
     .filter(state => existsSync(join(state, 'outcome.json')))
     .filter(state => !existsSync(join(state, 'cleanup.json')) || readJson(join(state, 'cleanup.json')).complete !== true)
-  const complete = summary.complete && !cleanup.length && receipts.length > 0 && receipts.every(receipt => isDeepStrictEqual(receipt.changed, []))
+  const complete = summary.complete && !cleanup.length && verified
   const result = { complete, summary, receipts, cleanupPending: cleanup, plan, rows }
   writeFileSync(join(out, 'report.json'), JSON.stringify(result, null, 2) + '\n')
   console.log(JSON.stringify({ suite: plan.suite, attempts: rows.length, successes: rows.filter(row => row.ok).length, complete }))
@@ -221,53 +232,76 @@ export async function experimentReport(out) {
 }
 
 async function main() {
-  const { positionals, values } = parseArgs({ allowPositionals: true, options: {
+  const usage = [
+    'node <frozenRunner> run|resume <directory> --suite reading|resilience|probes --stage <stage.json>',
+    '  [--repos <directory>] [--tasks <ids>] [--arms <ids>] [--rounds <count>] [--seed <uint32>]',
+    'node tests/agent/experiment.mjs report <directory>',
+    '',
+    'Use frozenRunner and stage from experiment-stage.mjs prepare. Repository tasks require --repos with ts and rg clones.',
+    'Use comma-separated task and arm IDs. Omit --tasks to run all tasks. Run and resume use live model quota.',
+    'Resume requires the original inputs.json and all prior receipts with unchanged inputs.',
+    'Report replays saved trials offline and needs the original stage manifest, including for archived suites.',
+  ].join('\n')
+  const { positionals, values } = parseStudyArgs(usage, {
     suite: { type: 'string' }, stage: { type: 'string' }, repos: { type: 'string' },
     rounds: { type: 'string', default: '2' }, seed: { type: 'string', default: '187' }, tasks: { type: 'string' }, arms: { type: 'string' },
-  } })
+  })
+  function invalid(message) {
+    console.error(message)
+    process.exitCode = 1
+  }
   const [action, directory] = positionals
-  if (positionals.length !== 2 || !['run', 'resume', 'report'].includes(action)) throw new Error('Expected run|resume|report <directory> with declared experiment options')
+  if (positionals.length !== 2 || !directory.trim() || !['run', 'resume', 'report'].includes(action)) return invalid(usage)
   const out = resolve(directory)
   if (action === 'report') {
     const result = await experimentReport(out)
     if (!result.complete) process.exitCode = 1
     return
   }
-  const stagePath = resolve(values.stage)
-  const stage = readJson(stagePath)
   const suite = values.suite
-  if (!['reading', 'resilience', 'probes'].includes(suite)) throw new Error('New runs support reading, resilience and probes. Use report for archived suites.')
+  if (!['reading', 'resilience', 'probes'].includes(suite)) return invalid('Choose --suite reading, resilience or probes. Use report for archived suites.')
+  if (!values.stage?.trim()) return invalid('Expected --stage <stage.json> from experiment-stage.mjs prepare')
   let selected = await fixtures(suite)
-  if (values.tasks) {
+  if (values.tasks !== undefined) {
     const ids = values.tasks.split(',')
-    if (new Set(ids).size !== ids.length || ids.some(id => !selected.some(task => task.id === id))) throw new Error('Unknown or duplicate requested task')
+    if (new Set(ids).size !== ids.length || ids.some(id => !selected.some(task => task.id === id))) {
+      return invalid('Expected nonempty, unique --tasks IDs from the chosen suite. Omit --tasks for all tasks.')
+    }
     selected = ids.map(id => selected.find(task => task.id === id))
   }
   if (!selected.length) throw new Error('No selected tasks')
+  const needsRepos = selected.some(task => task.repo)
+  if (needsRepos && !values.repos?.trim()) return invalid('Repository tasks require --repos <directory> containing the ts and rg clones')
+  const stagePath = resolve(values.stage)
+  const stage = readJson(stagePath)
+  if (typeof stage.frozenRunner !== 'string' || !stage.files?.[stage.frozenRunner] ||
+      relative(fileURLToPath(import.meta.url), stage.frozenRunner)) {
+    return invalid('Use the pinned frozenRunner from experiment-stage.mjs prepare with its matching --stage manifest.')
+  }
   const rounds = Number(values.rounds)
   const seed = Number(values.seed)
   const hosts = Object.keys(models)
   const requested = values.arms?.split(',')
   const arms = Object.fromEntries(hosts.map(host => [host, armsFor(stage, suite).filter(arm => !requested || requested.includes(arm.id))]))
   if (requested && (new Set(requested).size !== requested.length || requested.some(id =>
-    !Object.values(arms).some(group => group.some(arm => arm.id === id))))) throw new Error('Unknown or duplicate arm')
+    !Object.values(arms).some(group => group.some(arm => arm.id === id))))) return invalid('Expected nonempty, unique --arms IDs from the chosen suite.')
   const order = Object.fromEntries(hosts.map(host => [host, balancedOrder(selected.map(task => task.id), arms[host].map(arm => arm.id), rounds, seed)]))
-  const inputs = selected.some(task => task.repo) ? repositoryInputs(resolve(values.repos), studyTasks) : undefined
+  const inputs = needsRepos ? repositoryInputs(resolve(values.repos), studyTasks) : undefined
   const versions = stage.versions
   if (inputChanges(stage).length) throw new Error('Pinned experiment inputs changed')
   const plan = { suite, stage: stagePath, rounds, seed, tasks: selected.map(task => task.id), arms, order,
     models, effort, versions, profile,
     sha256: stage.sha256, repositories: inputs?.repositories, stageDigest: digest(readFileSync(stagePath)) }
-  let receipt = 'inputs.json'
+  let receipt = receiptName(0)
   if (action === 'run') {
     mkdirSync(out)
     save(join(out, 'plan.json'), plan)
   } else {
     if (!isDeepStrictEqual(readJson(join(out, 'plan.json')), JSON.parse(JSON.stringify(plan)))) throw new Error('Resume plan differs from collection')
+    const { receipts, verified } = collectionInputs(out)
+    if (!verified) return invalid('Resume requires inputs.json and consecutive resume receipts with unchanged inputs. Check the original collection with report.')
     await recoverCleanup(out, plan)
-    let attempt = 1
-    while (existsSync(join(out, 'resume-' + attempt + '-inputs.json'))) attempt++
-    receipt = 'resume-' + attempt + '-inputs.json'
+    receipt = receiptName(receipts.length)
   }
   const results = await Promise.allSettled(hosts.map(async host => {
     for (const [index, pair] of order[host].entries()) {

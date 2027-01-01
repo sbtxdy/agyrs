@@ -9,7 +9,7 @@ import { renderCodeIntelSkill } from './reading.mjs'
 
 const support = ['tests/sandbox-env.mjs', 'tests/shell-blackbox/client.mjs', 'scripts/child-env.mjs',
   'scripts/antigravity-rules.mjs', 'scripts/hygiene/source.mjs', 'scripts/hygiene/manifest.mjs',
-  'plugin/mcp_config.template.json']
+  'plugin/mcp_config.template.json', 'tests/agent/cli.mjs']
 const tools = ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'checkpoint', 'analyze',
   'rename_symbol', 'inspect', 'code_actions', 'trace', 'verify_delta', 'changes', 'exec', 'exec_batch', 'log_read']
 const eager = ['batch_search', 'apply_edits', 'read_slices', 'exec']
@@ -119,6 +119,13 @@ test('invalid reading choices fail before any CLI probes or writes', async t => 
     await assert.rejects(prepareExperimentStage({ ...f.options, reading }, f.dependencies), /Expected --reading/)
   }
   assert.equal(f.checks(), 0)
+  assert.equal(existsSync(f.options.out), false)
+})
+
+test('a lazy baseline explains the required preload settings before staging', async t => {
+  const f = fixture(t)
+  writeFileSync(join(f.agy, 'mcp_config.json'), JSON.stringify({ mcpServers: { agyrs: {} } }))
+  await assert.rejects(prepareExperimentStage(f.options, f.dependencies), /four default eager tools/)
   assert.equal(existsSync(f.options.out), false)
 })
 

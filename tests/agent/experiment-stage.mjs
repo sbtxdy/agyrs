@@ -2,7 +2,8 @@ import { execFileSync } from 'node:child_process'
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { isDeepStrictEqual, parseArgs } from 'node:util'
+import { isDeepStrictEqual } from 'node:util'
+import { parseStudyArgs } from './cli.mjs'
 import { renderToolRules } from '../../scripts/antigravity-rules.mjs'
 import { digest, inside } from './experiment-core.mjs'
 import { preflight, profile } from './hosts.mjs'
@@ -11,6 +12,7 @@ import { readingTemplates, renderCodeIntelSkill, validateReading } from './readi
 import { pluginGroups, surfaces } from './surface.mjs'
 
 const sourceDefault = fileURLToPath(new URL('../../', import.meta.url))
+const requiredAgyVersion = '1.6.7'
 const optimizedTexts = ['rules/AGENTS.md', 'skills/agyrs-code-intel/SKILL.md']
 const supportFiles = ['tests/sandbox-env.mjs', 'tests/shell-blackbox/client.mjs',
   'scripts/child-env.mjs', 'scripts/antigravity-rules.mjs', 'scripts/hygiene/source.mjs',
@@ -81,7 +83,7 @@ export async function prepareExperimentStage({ out, baseline, sourceRoot = sourc
   const executableHashes = Object.fromEntries([exe, agyBin, node].map(file => [file, hashFile(file)]))
   const versions = await (dependencies.preflight ?? preflight)(agyBin)
   const found = typeof versions.agy === 'string' ? versions.agy.match(/\b\d+\.\d+\.\d+\b/g) : []
-  if (found?.length !== 1 || found[0] !== '1.6.7') throw new Error('Expected agy 1.6.7')
+  if (found?.length !== 1 || found[0] !== requiredAgyVersion) throw new Error('Expected agy ' + requiredAgyVersion)
   const surface = (dependencies.surfaces ?? surfaces)(exe, pluginGroups)
   const plugins = pluginInputs(baseline, profile, exe, surface)
   if (inside(realpathSync.native(plugins.agy.dir), out)) throw new Error('Output must be outside original plugin directories')
@@ -136,11 +138,19 @@ export async function prepareExperimentStage({ out, baseline, sourceRoot = sourc
 }
 
 async function main() {
-  const { positionals, values } = parseArgs({ allowPositionals: true, options: {
+  const usage = [
+    'node tests/agent/experiment-stage.mjs prepare <new-directory> --baseline <stage> --agy-bin <agy.exe> [--reading batch|parallel|narrow]',
+    'Use agy ' + requiredAgyVersion + ' and a stage containing agyrs.exe and antigravity/agyrs.',
+    'The JSON result contains the stage manifest path (stage) and the executable script path (frozenRunner).',
+  ].join('\n')
+  const { positionals, values } = parseStudyArgs(usage, {
     baseline: { type: 'string' }, 'agy-bin': { type: 'string' }, reading: { type: 'string' },
-  } })
-  if (positionals.length !== 2 || positionals[0] !== 'prepare' || !values.baseline || !values['agy-bin']) {
-    throw new Error('Expected prepare <new-out> --baseline <plugin-01> --agy-bin <agy.exe> [--reading batch|parallel|narrow]')
+  })
+  if (positionals.length !== 2 || positionals[0] !== 'prepare' || !positionals[1].trim() ||
+      !values.baseline?.trim() || !values['agy-bin']?.trim()) {
+    console.error(usage)
+    process.exitCode = 1
+    return
   }
   const stage = await prepareExperimentStage({ out: positionals[1], baseline: values.baseline,
     agyBin: values['agy-bin'], reading: values.reading })

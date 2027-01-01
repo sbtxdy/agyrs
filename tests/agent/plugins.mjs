@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { globSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { dirname, join, relative } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -11,17 +12,31 @@ const digestFiles = (dir, files) => Object.fromEntries(files.map(file => [file, 
 
 export function pluginInputs(root, profile, exe, surface) {
   const agy = join(root, 'antigravity/agyrs')
-  const mcp = JSON.parse(readFileSync(join(agy, 'mcp_config.json'), 'utf8')).mcpServers.agyrs
-  const eager = Object.keys(mcp.tools).filter(name => mcp.tools[name].eager)
+  const tools = JSON.parse(readFileSync(join(agy, 'mcp_config.json'), 'utf8')).mcpServers?.agyrs?.tools ?? {}
+  const eager = Object.keys(tools).filter(name => tools[name].eager)
   const binary = hash(readFileSync(exe))
   if (surface.agy.candidate.eager.length !== 4 ||
-      !isDeepStrictEqual(eager.sort(), [...surface.agy.candidate.eager].sort()) ||
-      hash(readFileSync(join(agy, 'bin/agyrs.exe'))) !== binary) {
-    throw new Error('Inconsistent staged tools, skills, hooks or binary')
+      !isDeepStrictEqual(eager.sort(), [...surface.agy.candidate.eager].sort())) {
+    throw new Error('Inconsistent staged tool settings. The benchmark requires the four default eager tools in mcp_config.json.')
+  }
+  if (hash(readFileSync(join(agy, 'bin/agyrs.exe'))) !== binary) {
+    throw new Error('Inconsistent staged binary. The plugin must use the same agyrs.exe as the benchmark.')
   }
   return {
     agy: { dir: agy, target: join(profile, '.gemini/config/plugins/agyrs'), files: digestFiles(agy, agyFiles),
       config: hash(readFileSync(join(agy, 'mcp_config.json'))) },
+  }
+}
+
+// Discovery files contain credentials. Check only the registration for this trial's child process.
+export async function waitForTrialIpc(state, pid, timeoutMs = 5000) {
+  const marker = join(state, 'ipc', 'session-' + pid + '.json')
+  const deadline = performance.now() + timeoutMs
+  for (;;) {
+    const entry = lstatSync(marker, { throwIfNoEntry: false })
+    if (entry?.isFile()) return
+    if (entry || performance.now() >= deadline) throw new Error('Missing trial IPC registration for process ' + pid)
+    await delay(25)
   }
 }
 

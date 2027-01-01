@@ -7,7 +7,8 @@ import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { isDeepStrictEqual, parseArgs } from 'node:util'
+import { isDeepStrictEqual } from 'node:util'
+import { parseStudyArgs } from './cli.mjs'
 import { tasks } from './fixtures.mjs'
 import { surfaceTasks } from './surface-tasks.mjs'
 import { groups, pluginGroups, repoGroups, surfaces } from './surface.mjs'
@@ -160,16 +161,27 @@ function binary(exe) {
   }
 }
 
-const { positionals, values: study } = parseArgs({
-  allowPositionals: true, options: {
-    plugins: { type: 'string' }, repos: { type: 'string' }, surface: { type: 'boolean' },
-    example: { type: 'string' }, inventory: { type: 'string' },
-    compare: { type: 'string' }, task: { type: 'string' }, 'agy-eager': { type: 'boolean' },
-  },
+const usage = [
+  'node tests/agent/benchmark.mjs run <new-directory> [rounds] [seed] [study]',
+  'node tests/agent/benchmark.mjs resume <directory> [rounds] [seed] --surface --repos <directory> [--plugins <stage>]',
+  'node tests/agent/benchmark.mjs report <directory>',
+  '',
+  'Choose at most one study for run',
+  '  --surface [--repos <directory> [--plugins <stage>]]',
+  '  --example <capability>',
+  '  --inventory <natural-task>',
+  '  --compare <baseline-exe> [--task <id>] [--agy-eager]',
+  'Run and resume use live model quota. Resume requires the original repository study arguments.',
+  'Report replays the saved evidence offline.',
+].join('\n')
+const { positionals, values: study } = parseStudyArgs(usage, {
+  plugins: { type: 'string' }, repos: { type: 'string' }, surface: { type: 'boolean' },
+  example: { type: 'string' }, inventory: { type: 'string' },
+  compare: { type: 'string' }, task: { type: 'string' }, 'agy-eager': { type: 'boolean' },
 })
 const { example, inventory, compare, task } = study
 const [action, directory, count = '1', seedText = '186'] = positionals
-if (!directory || !['run', 'resume', 'report'].includes(action) || positionals.length > 4 ||
+if (!directory?.trim() || !['run', 'resume', 'report'].includes(action) || positionals.length > 4 ||
     (action === 'resume' && !study.repos) ||
     (action === 'report' && (positionals.length !== 2 || Object.keys(study).length)) ||
     (study.repos !== undefined && (!study.surface || !study.repos.trim())) ||
@@ -179,7 +191,8 @@ if (!directory || !['run', 'resume', 'report'].includes(action) || positionals.l
     (compare !== undefined && (!compare.trim() || example !== undefined || inventory !== undefined)) ||
     (inventory !== undefined && (example !== undefined || !tasks.some(t => !t.capability && t.id === inventory))) ||
     (example !== undefined && !Object.hasOwn(examples, example))) {
-  throw new Error('Expected run <new-directory> [rounds] [seed] [--surface [--repos <directory> [--plugins <stage>]] | --example <capability> | --inventory <natural-task> | --compare <baseline-exe> [--task <id>] [--agy-eager]] or report <directory>')
+  console.error(usage)
+  process.exit(1)
 }
 const out = resolve(directory)
 if (action === 'report') {
@@ -209,7 +222,7 @@ if (action === 'report') {
   }
   const inputs = study.repos ? repositoryInputs(resolve(study.repos), studyTasks) : undefined
   const versions = preflight()
-  const sources = ['benchmark', 'fixtures', 'hosts', 'server', 'events', 'trace', 'report'].map(name => name + '.mjs')
+  const sources = ['benchmark', 'cli', 'fixtures', 'hosts', 'server', 'events', 'trace', 'report'].map(name => name + '.mjs')
   sources.push('../../scripts/child-env.mjs', '../sandbox-env.mjs', '../shell-blackbox/client.mjs')
   sources.push('../../scripts/hygiene/manifest.mjs', '../../scripts/hygiene/source.mjs')
   sources.push('surface.mjs', 'surface-tasks.mjs', 'plugins.mjs')

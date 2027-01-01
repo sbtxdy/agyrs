@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
-import { pluginActivity, withAgyPlugin } from './plugins.mjs'
+import { pluginActivity, waitForTrialIpc, withAgyPlugin } from './plugins.mjs'
 import { pluginGroups, surfaces } from './surface.mjs'
 import { surfaceTasks } from './surface-tasks.mjs'
 import { promptFor } from './hosts.mjs'
@@ -106,6 +106,15 @@ test('plugin replay requires one IPC registration and matching checkpoint action
     assert.equal(run({ ...ipc, pid: 0 }, call).valid, false)
     assert.equal(run(ipc, { ...call, action: 'mark' }).valid, false)
   }
+})
+
+test('the trial reports a missing IPC marker and only accepts its own registration', async t => {
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-trial-ipc-'))
+  t.after(() => rmSync(state, { recursive: true, force: true }))
+  mkdirSync(join(state, 'ipc'))
+  writeFileSync(join(state, 'ipc/session-77.json'), 'contents are private')
+  await assert.rejects(waitForTrialIpc(state, 78, 0), /Missing trial IPC registration for process 78/)
+  await waitForTrialIpc(state, 77, 0)
 })
 
 test('hook receipts are scoped to the benchmark workspace and IPC server', t => {
