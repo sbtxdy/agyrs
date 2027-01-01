@@ -434,7 +434,7 @@ pub(crate) async fn run_search_cli(
         }
         if query != QueryFlags::default() {
             return Err(CliOutcome::usage_err(
-                "Error: query-level CLI flags (e.g. --type, --mode, --path, --code-only) cannot be mixed with --json-file / --json-stdin; put per-query options inside the JSON payload (only --cwd, --max-chars, --max-bytes, --timeout apply globally).",
+                "Error: query-level CLI flags (e.g. --type, --mode, --path, --code-only) cannot be mixed with --json-file / --json-stdin. Put per-query options inside the JSON payload. Global options are --cwd, --max-chars, --max-bytes, --timeout and --no-ipc.",
             ));
         }
         let (payload, cwd) = common.load_json_object(
@@ -507,6 +507,22 @@ mod tests {
         assert_eq!(query["output_mode"], "totals");
     }
 
+    #[tokio::test]
+    async fn json_conflict_hint_preserves_global_options() {
+        let args = vec_s(&["--json-stdin", "--no-ipc", "--type", "text"]);
+        let err = run_search_cli(&args, Some("{}")).await.unwrap_err();
+        assert_eq!(err.exit_code, 2);
+        for flag in [
+            "--cwd",
+            "--max-chars",
+            "--max-bytes",
+            "--timeout",
+            "--no-ipc",
+        ] {
+            assert!(err.stderr.contains(flag), "{}", err.stderr);
+        }
+    }
+
     #[test]
     fn search_cli_preserves_explicit_preview_opt_out() {
         for (args, expected) in [
@@ -569,6 +585,14 @@ mod tests {
         assert_eq!(p1.common.cwd.as_deref(), Some("/repo/demo"));
         assert_eq!(p1.positionals, vec_s(&["status"]));
         assert_eq!(join_git_tokens(&p1.positionals), "status");
+        let implicit = p1.query.positional_query(&p1.positionals).unwrap();
+        assert!(implicit.get("max_results").is_none());
+        let limited = expect_ready(&["-t", "git", "--max-results", "2", "ls-files"]);
+        let explicit = limited
+            .query
+            .positional_query(&limited.positionals)
+            .unwrap();
+        assert_eq!(explicit["max_results"], 2);
 
         // 2. Trailing `--max-chars` + `--cwd` after git flags are parsed while git flags stay intact.
         let p2 = expect_ready(&[

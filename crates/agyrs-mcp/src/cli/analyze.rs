@@ -8,7 +8,7 @@ use super::clap_args::{
 use super::dep_graph::DepGraphFlags;
 use super::diagnostics::DiagnosticsFlags;
 use super::diff_impact::DiffImpactFlags;
-use super::help::subcommand_help_text;
+use super::help::{PACK_INPUTS, subcommand_help_text};
 use super::options::{
     CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags, insert_opt, resolve_cli_cwd,
     try_forward_cli_ipc,
@@ -184,15 +184,19 @@ pub(super) fn help_text(action: Option<&str>) -> String {
     let mut text = match action {
         Some(name) => {
             let usage = match name {
-                "dep_graph" => " <PATHS...>",
-                "diagnostics" => " [FILES...]",
-                "patch_impact" => " --patch <TEXT>",
-                "task_context" => " [--query TEXT | --symbol NAME [--def-file FILE]]",
-                "lsp_status" => " [--path FILE]",
-                "symbol_refs" => " --symbol NAME [PATHS...]",
-                _ => " [PATHS...]",
+                "dep_graph" => "<PATHS...>",
+                "diagnostics" => "[FILES...]",
+                "pack_context" => PACK_INPUTS,
+                "patch_impact" => "--patch <TEXT>",
+                "task_context" => "[--query TEXT | --symbol NAME [--def-file FILE]]",
+                "lsp_status" => "[--path FILE]",
+                "symbol_refs" => "--symbol NAME [PATHS...]",
+                "semantic_refs" => {
+                    "(--symbol NAME [PATHS...] | FILE --line N [--character COL | --symbol NAME])"
+                }
+                _ => "[PATHS...]",
             };
-            format!("Usage: agyrs analyze {name}{usage} [OPTIONS]\n")
+            format!("Usage: agyrs analyze {name} {usage} [OPTIONS]\n")
         }
         None => format!(
             "Usage: agyrs analyze --action <ACTION> [OPTIONS] [PATHS...]\n  agyrs analyze <ACTION> --help\n  agyrs analyze --json-stdin|--json-file <FILE> [OPTIONS]\n\nUnified static code and LSP analysis:\n  {}\n",
@@ -568,6 +572,19 @@ mod tests {
             DEFAULT_PACK_FILES,
         );
         let help = help_text(Some(action));
+        for usage in [help.as_str(), subcommand_help_text("pack").unwrap()] {
+            let synopsis = usage.lines().next().unwrap();
+            for input in [
+                "<PATHS...>",
+                "--path",
+                "--include",
+                "--diff",
+                "--base",
+                "--staged",
+            ] {
+                assert!(synopsis.contains(input), "{synopsis}");
+            }
+        }
         assert!(
             help.lines()
                 .any(|line| line.contains("--include-rdeps") && line.contains("--from-deps"))
@@ -602,6 +619,9 @@ mod tests {
         assert!(diagnostics.contains("--path <FILE>") && diagnostics.contains("Git dirty files"));
         assert!(!diagnostics.contains("or directory"));
         let refs = help_text(Some("semantic_refs"));
+        let synopsis = refs.lines().next().unwrap();
+        assert!(synopsis.contains("--symbol NAME [PATHS...]"));
+        assert!(synopsis.contains("FILE --line N"));
         assert!(refs.contains("workspace-wide") && refs.contains("agyrs semantic-refs --scope"));
         assert!(refs.contains("static fallback"));
     }

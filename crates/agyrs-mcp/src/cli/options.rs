@@ -15,7 +15,7 @@ use tokio::io::AsyncReadExt;
 pub(crate) const CLI_JSON_STDIN_CAP: usize = 16 * 1024 * 1024;
 pub(crate) const CLI_MAX_BYTES_CEILING: usize = 1_024 * 1_024;
 
-/// Exit codes: `0` = success, `1` = tool/business failure, `2` = CLI usage/input error.
+/// Exit codes: `0` = success, `1` = tool failure (including validation), `2` = CLI usage or parsing error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliOutcome {
     pub exit_code: i32,

@@ -466,7 +466,7 @@ fn build_checkpoint_definition(inline_max_bytes: usize) -> Value {
                 "cwd": s_str("Workspace root for the checkpointed edits."),
                 "action": s_enum(&["mark", "list", "diff", "rollback"], "Checkpoint operation."),
                 "label": s_str("Label name for mark."),
-                "target": s_str("Transaction ID, label, or 'last' for diff or rollback."),
+                "target": s_str("For diff or rollback, use initial, last or a baseline label or transaction ID."),
                 "paths": s_str_array(Some(1), 500, "Optional paths to scope diff or rollback."),
                 "dry_run": s_bool("Preview rollback without modifying files."),
                 "plan_rev": s_str("Require the rollback plan_rev from dry_run."),
@@ -529,17 +529,12 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
 pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
     let (min_max_chars, default_search_max_chars) =
         compute_default_max_chars(inline_max_bytes, DEFAULT_SEARCH_MIN_MAX_CHARS);
-    let csharp = if TreeSitterAstAnalyzer::GRAMMAR_PROFILE == "full" {
-        "/cs"
-    } else {
-        ""
-    };
     let query_props = json!({
         "type": s_enum(&["text", "regex", "glob", "git", "fuzzy", "symbol", "ast"], "fuzzy: paths. symbol: names/paths/docs."),
-        "language": s_str(format!("Required for ast only ($X, $_, $$$ARGS). rs/js/ts/tsx/py/go/c/cpp{csharp}/ps1/java/bash.")),
+        "language": s_str("Required for ast ($X, $_, $$$ARGS). rs/js/ts/tsx/py/go/c/cpp/cs/ps1/java/bash."),
         "pattern": s_str("Pattern, terms or read-only git args."),
         "path": {"type":"string"},
-        "glob": s_str("Path filter. Exclude with !dir/."),
+        "glob": s_str("Exclude with !dir/."),
         "kind": s_enum(&["file", "directory", "all"], "Glob. Default file."),
         "max_depth": s_int(MIN_MAX_DEPTH, Some(MAX_MAX_DEPTH), "Omit for git."),
         "multiline": s_bool("Text/regex."),
@@ -547,10 +542,10 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "file_type": s_str("Language/ext. Omit for kind=directory."),
         "sort_by": s_enum(&["path", "mtime"], "Default path."),
         "case_sensitive": s_bool("Text/regex true, glob false."),
-        "context_lines": s_int(0, None, format!("Text/regex only. Default 0, capped at {MAX_CONTEXT_LINES}. Omit for body previews.")),
-        "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), format!("Default {DEFAULT_MAX_RESULTS}, fuzzy {DEFAULT_FUZZY_MAX_RESULTS}.")),
+        "context_lines": s_int(0, None, format!("Text/regex only. Default 0, cap {MAX_CONTEXT_LINES}. Omit for body previews.")),
+        "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), format!("Default {DEFAULT_MAX_RESULTS}, fuzzy {DEFAULT_FUZZY_MAX_RESULTS}. Git line limit is opt-in. Patches ignore it.")),
         "max_line_chars": s_int(MIN_MAX_LINE_CHARS, Some(MAX_MAX_LINE_CHARS), "Default 240."),
-        "include_ignored": s_bool("Gitignored and hidden files."),
+        "include_ignored": s_bool("Ignored and hidden files."),
         "with_stats": s_bool("Glob line counts and sizes."),
         "encoding": s_str(SOURCE_ENCODINGS),
         "word_boundary": s_bool("ASCII identifier boundaries."),
@@ -565,7 +560,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "name": "batch_search",
         "title": "Batch search",
         "description": format!(
-            "Batch independent queries. For production-only call chains, start with queries[].exclude_tests:true and queries[].enclosing:true. For broad text/regex (repo or directory) use queries[].context_lines:0. On misses change terms or scope. Function bodies only? Batch exact names with queries[].definition_body:true + queries[].enclosing_role:\"def\". Reuse [def] body + rev and [same impl L...] candidate signatures. [ref in fn ...] gives the outer name without a header read. Batch topic globs (**/*term*) and literal text by module. Rename? Start with old and new names, queries[].enclosing:true, tests too. Omit definition_body for [scope L...] clues + rev. Batch missing symbols/ranges. Recheck edits. Files: {{\"queries\":[{{\"type\":\"glob\",\"pattern\":\"**/*\"}}]}}. All calls: check aliases. queries[].output_mode: text/regex/glob/ast. max_depth. {inline_max_bytes}B."
+            "Batch independent queries. For production-only call chains use queries[].exclude_tests:true + queries[].enclosing:true. For broad text/regex (repo or directory) use queries[].context_lines:0. On misses change terms or scope. For bodies use exact names with queries[].definition_body:true + queries[].enclosing_role:\"def\". Reuse [def] body + rev and [same impl L...] candidate signatures. [ref in fn ...] names the enclosing function. Batch topic globs (**/*term*) with literal text. Rename? Check old and new names, queries[].enclosing:true, tests too. Omit definition_body for [scope L...] clues + rev. Batch missing symbols/ranges. Recheck edits. Files: {{\"queries\":[{{\"type\":\"glob\",\"pattern\":\"**/*\"}}]}}. All calls: check aliases. queries[].output_mode: text/regex/glob/ast. max_depth. {inline_max_bytes}B."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
@@ -635,14 +630,11 @@ struct ToolRegisterEnv {
 
 impl ToolRegisterEnv {
     fn new(plugin_root: Option<PathBuf>, edits: EditServices) -> Self {
-        let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
-        let workspace_engine = agyrs_core::workspace::WorkspaceEngine::global();
-        workspace_engine.register_snapshot_parser(Arc::clone(&analyzer));
         Self {
             inline_max_bytes: resolve_inline_max_bytes(None),
             include_verification: false,
-            analyzer,
-            workspace_engine,
+            analyzer: Arc::new(TreeSitterAstAnalyzer),
+            workspace_engine: agyrs_core::workspace::WorkspaceEngine::global(),
             plugin_root: Arc::new(plugin_root),
             edits,
         }

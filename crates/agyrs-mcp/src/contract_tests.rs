@@ -1672,12 +1672,13 @@ fn cli_help_numeric_bounds_match_domain_ssot() {
         MIN_REFS_RESULTS,
     };
     use agyrs_core::limits::{
+        DEFAULT_OUTLINE_MIN_MAX_CHARS, DEFAULT_SEARCH_MIN_MAX_CHARS,
         DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS, DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_MS,
         DEFAULT_VERIFY_TIMEOUT_SEC, MAX_INLINE_MAX_BYTES, MAX_SNAPSHOT_BYTES, MCP_CALL_BUDGET_SEC,
         MIN_INLINE_MAX_BYTES, MIN_VERIFY_MAX_CHARS,
     };
     use agyrs_outline::{MAX_DIR_OUTLINE_FILES, MAX_SLICE_CONTEXT_LINES};
-    use agyrs_search::DEFAULT_MAX_RESULTS;
+    use agyrs_search::{DEFAULT_FUZZY_MAX_RESULTS, DEFAULT_MAX_RESULTS};
     use agyrs_verify::VERIFY_MAX_CAPTURE_BYTES;
 
     fn find_help_line<'a>(help: &'a str, subcmd: &str, needle: &str) -> &'a str {
@@ -1856,6 +1857,21 @@ fn cli_help_numeric_bounds_match_domain_ssot() {
     );
     assert_max_bytes_bounds(search, "search");
     assert_timeout_bounds(search, "search");
+    assert!(search.contains(&format!("-t fuzzy defaults to {DEFAULT_MAX_RESULTS}")));
+    assert!(search.contains(&format!(
+        "fuzzy queries default to {DEFAULT_FUZZY_MAX_RESULTS}"
+    )));
+    for (command, help, minimum) in [
+        ("outline", outline, DEFAULT_OUTLINE_MIN_MAX_CHARS),
+        ("search", search, DEFAULT_SEARCH_MIN_MAX_CHARS),
+    ] {
+        let line = find_help_line(help, command, "--max-chars <N>");
+        assert_eq!(
+            parse_uint_after(line, "round up to ", command),
+            minimum as u64
+        );
+        assert_eq!(line.contains("--fuzzy"), command == "search");
+    }
 
     // apply
     let apply = subcommand_help_text("apply").expect("apply help");
@@ -1878,6 +1894,7 @@ fn cli_help_numeric_bounds_match_domain_ssot() {
     // verify
     let verify = subcommand_help_text("verify").expect("verify help");
     let verify_cap = find_help_line(verify, "verify", "captures up to ");
+    assert!(verify_cap.contains("per stream"));
     assert_eq!(
         parse_uint_after(verify_cap, "captures up to ", "verify capture"),
         (VERIFY_MAX_CAPTURE_BYTES / (1024 * 1024)) as u64
@@ -2039,6 +2056,33 @@ fn cli_help_numeric_bounds_match_domain_ssot() {
     assert_timeout_bounds(analyze, "analyze");
 }
 
+#[tokio::test]
+async fn cli_exit_help_distinguishes_tool_validation_from_parse_errors() {
+    let help = root_help_text();
+    let args = ["--no-ipc", "--json-stdin"].map(str::to_owned);
+    for (input, code, reason) in [
+        ("{}", 1, "arguments rejected by the tool"),
+        ("{", 2, "malformed JSON"),
+    ] {
+        let out = crate::cli::run_cli_subcommand("search", &args, Some(input)).await;
+        assert_eq!(out.exit_code, code, "{out:?}");
+        assert!(out.stdout.is_empty() && !out.stderr.is_empty(), "{out:?}");
+        let prefix = format!("{code}  ");
+        assert!(
+            help.lines()
+                .any(|line| line.starts_with(&prefix) && line.contains(reason))
+        );
+    }
+    // Both inputs are numeric. The depth bound is checked by the tool, the
+    // result count bound by the CLI parser before dispatch.
+    for (flag, code) in [("--max-depth", 1), ("--max-results", 2)] {
+        let args = ["--no-ipc", "example", flag, "0"].map(str::to_owned);
+        let out = crate::cli::run_cli_subcommand("trace", &args, None).await;
+        assert_eq!(out.exit_code, code, "{flag}: {out:?}");
+        assert!(out.stdout.is_empty() && !out.stderr.is_empty(), "{out:?}");
+    }
+}
+
 #[test]
 fn cli_help_and_schema_wording_match_actual_behavior() {
     let root = root_help_text();
@@ -2060,6 +2104,10 @@ fn cli_help_and_schema_wording_match_actual_behavior() {
     assert!(root.contains(rename_usage));
     let rename = subcommand_help_text("rename-symbol").unwrap();
     assert!(rename.contains(rename_usage));
+    let read = subcommand_help_text("read").unwrap();
+    assert!(read.lines().any(
+        |line| line.contains("--skeleton-fallback") && line.contains("only for symbol slices")
+    ));
 
     let checkpoint = subcommand_help_text("checkpoint").unwrap();
     assert!(checkpoint.contains("`last` selects the latest transaction"));
@@ -2077,6 +2125,9 @@ fn cli_help_and_schema_wording_match_actual_behavior() {
     assert!(lsp.contains("agyrs lsp stop --path . --language rust"));
 
     let search_help = subcommand_help_text("search").expect("search help");
+    assert!(search_help.contains("Git has no default line limit"));
+    assert!(search_help.contains("line-oriented output"));
+    assert!(search_help.contains("Patch output ignores this option"));
     assert!(
         !search_help.contains("\n\\"),
         "search help must not contain stray escaped backslashes"
@@ -2088,10 +2139,22 @@ fn cli_help_and_schema_wording_match_actual_behavior() {
 
     let search = registered_schema_by_name("batch_search");
     let query = &search["properties"]["queries"]["items"]["properties"];
+    let limits = query["max_results"]["description"].as_str().unwrap();
+    assert!(limits.contains("Git line limit is opt-in") && limits.contains("Patches ignore"));
     let enclosing = query["enclosing"]["description"].as_str().unwrap();
     assert!(enclosing.contains("totals omit") && enclosing.contains("enclosing_role=def/ref"));
 
     let apply_help = subcommand_help_text("apply").expect("apply help");
+    assert!(!apply_help.contains("< patch.json"));
+    assert!(apply_help.contains("agyrs apply --json-file patch.json --dry-run"));
+    for (help, supports_record) in [(apply_help, true), (rename, false)] {
+        let note = help
+            .lines()
+            .find(|line| line.contains("resident job_wait"))
+            .unwrap();
+        assert!(note.contains("--rollback-on-verify-fail"));
+        assert_eq!(note.contains("--verify-record"), supports_record);
+    }
     assert!(
         !apply_help.contains("after commit"),
         "apply --format runs before commit"

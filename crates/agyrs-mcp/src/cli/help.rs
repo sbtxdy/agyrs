@@ -13,6 +13,8 @@ fn code_tool_names() -> Vec<&'static str> {
 
 const ROOT_HELP_TEMPLATE: &str = include_str!("../../templates/root.txt");
 const MCP_HELP_TEMPLATE: &str = include_str!("../../templates/mcp.txt");
+pub(super) const PACK_INPUTS: &str =
+    "(<PATHS...> | --path PATH | --include GLOB | --diff | --base REF | --staged)";
 
 fn render_help_template(template: &str, replacements: &[(&str, &str)]) -> String {
     let mut rendered = template.replace("\r\n", "\n");
@@ -32,6 +34,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
         &[
             ("{version}", env!("CARGO_PKG_VERSION")),
             ("{tools_csv}", tools_csv.as_str()),
+            ("{pack_inputs}", PACK_INPUTS),
         ],
     )
 }
@@ -121,7 +124,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --no-exported            Include private/internal symbols (overrides directory exported default)\n\
                --signatures             API skeleton mode: docs, declaration signatures, and compact type fields\n\
                --encoding <ENC>         auto | utf-8 | utf-16le | utf-16be | gb18030 | gbk\n\
-               --max-chars <N>          Character budget within max-bytes\n\
+               --max-chars <N>          Character budget within max-bytes. Smaller values round up to 1000\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
                --json-file <FILE>       Read JSON object {paths,...} or string array from file\n\
                --json-stdin             Read JSON payload from stdin\n\
@@ -211,7 +214,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --session-id <ID>        Scope resident read history\n\
                -C, --context <N>        Default context lines around symbol slices (0..=200)\n\
                --encoding <ENC>         auto | utf-8 | utf-16le | utf-16be | gb18030 | gbk\n\
-               --skeleton-fallback      Return AST skeleton instead of truncated head when exceeding budget\n\
+               --skeleton-fallback      Try an AST outline only for symbol slices that exceed the budget\n\
                --preview-lines <N>      Show up to N leading lines of one plain path, omitted names and a cursor\n\
                --max-chars <N>          Character budget within max-bytes (minimum: 64)\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
@@ -233,7 +236,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              trailing `--cwd`/`--max-chars`/`--max-bytes`/`--timeout`/`--no-ipc` before `--` are also accepted).\n\
              \n\
              Options:\n\
-               --fuzzy                  Rank paths by basename, contiguous text and word initials (top 5, MCP fuzzy defaults to 10).\n\
+               --fuzzy                  Rank paths by basename, contiguous text and word initials (top 5 by default).\n\
+                                        Positional -t fuzzy defaults to 40 results. JSON and MCP fuzzy queries default to 10.\n\
                                         Supports --path, --max-results, --max-depth and --include-ignored.\n\
                -t, --type <KIND>        text (default) | regex | glob | git | fuzzy | symbol (name, path, docs) | ast\n\
                --language <LANG>        Required for ast (rs/js/ts/tsx/py/go/c/cpp/ps1/java/bash/cs).\n\
@@ -249,7 +253,9 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -s, --case-sensitive     Case-sensitive matching (default for text/regex)\n\
                -U, --multiline          Enable multiline matching\n\
                -C, --context <N>        Text/regex context lines (0..=20)\n\
-               --max-results <N>        Max matches/files per query (1..=200, default: 40)\n\
+               --max-results <N>        Max matches/files per query (1..=200, default: 40 except Git, --fuzzy and JSON fuzzy)\n\
+                                        Git has no default line limit. Set this before the Git subcommand to limit line-oriented output\n\
+                                        such as ls-files. Patch output ignores this option. Output budgets still apply.\n\
                --max-line-chars <N>     Max chars per displayed line (80..=2000)\n\
                --include-ignored        Search ignored directories (dist/build/target/.gitignore)\n\
                --with-stats             Include line counts and sizes on glob queries\n\
@@ -263,7 +269,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --no-strings             Exclude matches inside AST string literals\n\
                --code-only              Shorthand for --no-comments --no-strings\n\
                --cwd <DIR>              Workspace root (default: current dir)\n\
-               --max-chars <N>          Character budget within max-bytes\n\
+               --max-chars <N>          Character budget within max-bytes. Smaller values round up to 500 except with --fuzzy\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
                --timeout <SEC>          Query timeout budget in seconds (1..=600, default: 150)\n\
                --json-file <FILE>       Read batch JSON ({queries,...} or query array/object) from file\n\
@@ -273,12 +279,13 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
         ),
         "apply" => Some(
             "Usage: agyrs apply --json-file <FILE> [OPTIONS]\n\
-                    agyrs apply --json-stdin [OPTIONS] < patch.json\n\
+                    agyrs apply --json-stdin [OPTIONS]\n\
                     agyrs apply --json-b64 <BASE64> [OPTIONS]\n\
                     agyrs apply --path <FILE> --target <TEXT> --replacement <TEXT> [OPTIONS]\n\
              \n\
              Applies 1..=100 file edits in a two-phase atomic CAS transaction with reverse rollback.\n\
              Accepts an {edits,...} JSON object or a bare edits array [...].\n\
+             To preview edits in PowerShell, run `agyrs apply --json-file patch.json --dry-run --show-diff`.\n\
              Only resident MCP apply_edits accepts preverify and candidate_id.\n\
              For create with overwrite:true, a truncation placeholder and a drop of at least half the lines in a file of 60+ lines block the edit.\n\
              Use hunks for partial edits. Set allow_truncation:true on that JSON edit for an intentional full replacement.\n\
@@ -320,7 +327,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --verify-record          Record synchronous verify for verify-delta\n\
                --verify-cwd <DIR>       Working directory for --verify (requires --verify; confined to --cwd / writable dirs)\n\
                --verify-shell <SHELL>   Verify using bash, pwsh, or python\n\
-               --verify-foreground-wait-ms <MS> Return job_id after this wait with resident job_wait and rollback off\n\
+               --verify-foreground-wait-ms <MS> Return a job_id for unfinished verification if a slot is available.\n\
+                                        Requires resident job_wait. Omit both --verify-record and --rollback-on-verify-fail.\n\
                --verify-timeout-ms <MS> Inline verify timeout in ms (1000..=150000, default: 60000)\n\
                --max-verify-chars <N>   Max chars reserved for verify output\n\
                --read-only-dir <DIR>    Forbid edits under DIR (repeatable; or set AGYRS_READ_ONLY_DIRS)\n\
@@ -338,7 +346,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
             "Usage: agyrs verify [OPTIONS] [--] <COMMAND...>\n\
              \n\
              Defaults CI and NO_COLOR to 1 if unset. Windows uses Git Bash or falls back to cmd.exe.\n\
-             The verifier captures up to 8 MiB, folds passing build output and extracts failures within the byte budget.\n\
+             The verifier captures up to 8 MiB per stream, folds passing build output and extracts failures within the byte budget.\n\
              Returns exit 0 on PASS, exit 1 on FAIL/TIMEOUT/ERROR.\n\
              \n\
              Options (must appear before <COMMAND>):\n\
@@ -426,7 +434,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
             "Error: subcommand 'reload' is retired; replace the binary in its directory and start a new MCP session.",
         ),
         "pack" => Some(PACK_HELP.get_or_init(|| format!(
-            "Usage: agyrs pack [OPTIONS] [PATHS...]\n\
+            "Usage: agyrs pack [OPTIONS] {PACK_INPUTS}\n\
                     agyrs pack --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
              Packs target modules, globs, git-diff files, and static dependencies into a token-estimated context bundle.\n\
@@ -478,7 +486,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --verify <CMD>           Run post-commit verify command\n\
                --verify-cwd <DIR>       Working directory for --verify\n\
                --verify-shell <SHELL>   bash | pwsh | python\n\
-               --verify-foreground-wait-ms <MS> Wait ms before job_wait handoff\n\
+               --verify-foreground-wait-ms <MS> Return a job_id for unfinished verification if a slot is available.\n\
+                                        Requires resident job_wait. Omit --rollback-on-verify-fail.\n\
                --verify-timeout-ms <MS> Inline verify timeout in ms\n\
                --max-verify-chars <N>   Max chars reserved for verify output\n\
                --session-id <ID>        Checkpoint session scope ID\n\
@@ -493,7 +502,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
         "trace" => Some(
             "Usage: agyrs trace SYMBOL [--direction forward|reverse|path] [--to SYMBOL]\n\
              [--path FILE] [--line N] [--to-path FILE] [--to-line N] [--max-depth 1..8]\n\
-             [--max-results 1..200] [--max-chars N] [--cwd DIR] [--exclude-tests] [--semantic]\n\
+             [--max-results 1..200] [--max-chars N] [--cwd DIR] [--exclude-tests] [--semantic] [--no-ipc]\n\
+             Or pass --json-stdin / --json-file FILE instead of the positional symbol.\n\
              --exclude-tests skips test paths and Rust test items. via_closure marks deferred calls.\n\
              Static by default; --semantic requests LSP Call Hierarchy when available.",
         ),
@@ -503,12 +513,12 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Static skips LSP, warm borrows a ready server. Auto (default) and required may start it.\n\
              The LSP budget includes startup. Required fails without semantic evidence.\n\
              [--max-results N] [--max-chars N]. Explicit warmup: agyrs inspect --path FILE --warmup. Reuse requires resident IPC.\n\
-             Or pass --json-stdin / --json-file FILE. Use --cwd DIR to select the workspace.\n\
+             Or pass --json-stdin / --json-file FILE. Use --cwd DIR to select the workspace and --no-ipc to bypass reuse.\n\
              Definition, hover, implementations, callers and Tier-1 tests. Lines start at 1, UTF-16 columns at 0.",
         ),
         "code-actions" => Some(
             "Usage: agyrs code-actions --path FILE (--line N [--character COL] | --symbol NAME) [--cwd DIR]\n\
-             [--action-id HEX] [--dry-run] [--max-chars N] [--session-id ID]\n\
+             [--action-id HEX] [--dry-run] [--max-chars N] [--session-id ID] [--no-ipc]\n\
              Or pass --json-stdin / --json-file FILE. Preview first, then resubmit the same position\n\
              and --action-id (JSON action_id) to apply with strict revisions. Commands are never executed.",
         ),
@@ -604,6 +614,7 @@ mod tests {
     fn help_templates_substitute_placeholders_without_trailing_newlines() {
         assert!(ROOT_HELP_TEMPLATE.contains("{version}"));
         assert!(ROOT_HELP_TEMPLATE.contains("{tools_csv}"));
+        assert!(ROOT_HELP_TEMPLATE.contains("{pack_inputs}"));
         assert!(MCP_HELP_TEMPLATE.contains("{tools_csv}"));
 
         let root = root_help_text_for_tools(&["batch_search", "exec"]);
@@ -611,6 +622,7 @@ mod tests {
         assert!(!root.ends_with('\n'));
         assert!(!root.contains("{version}"));
         assert!(!root.contains("{tools_csv}"));
+        assert!(root.contains(PACK_INPUTS));
         assert!(root.contains(env!("CARGO_PKG_VERSION")));
         assert!(root.contains("Available --tools: batch_search,exec"));
 

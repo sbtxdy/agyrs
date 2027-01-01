@@ -29,7 +29,7 @@ agyrs verify [OPTIONS] [--] <COMMAND...>                 Run command with noise-
 agyrs diff-impact [OPTIONS] [PATHS...]                   AST-level git diff & caller blast radius
 agyrs dep-graph [OPTIONS] <PATHS...>                     Static import/reverse-dep graph & cycles
 agyrs refs [OPTIONS] <SYMBOL> [PATHS...]                 Zero-LSP definitions & import-ranked references
-agyrs pack [OPTIONS] [PATHS...]                          Pack filtered files & deps with token stats
+agyrs pack [OPTIONS] {pack_inputs}  Pack files and dependencies with token stats
 agyrs exec --command <CMD> | --stdin-json | <JSON|->     Run a foreground command
 agyrs exec --program <PROGRAM> [--arg VALUE]...          Run a local .exe, .cmd or .bat with literal arguments
 agyrs doctor [--host HOST --performance] [--json]        Check Windows shell or plugin host settings
@@ -51,8 +51,8 @@ Available --tools: {tools_csv}
 
 Exit codes for code commands:
 0  Success (result on stdout)
-1  Tool/business failure (diagnostics on stderr)
-2  CLI usage, argument, or JSON input error (details on stderr)
+1  Tool failure, including arguments rejected by the tool (diagnostics on stderr)
+2  CLI usage or parsing error, including malformed JSON (details on stderr)
 
 exec and run print JSON on stdout, including errors. They return the child exit code
 on normal exit, 124 on timeout and 1 for invalid arguments.

@@ -32,7 +32,7 @@ pub(crate) fn build_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name":"changes",
         "title":"Task changes",
-        "description":format!("Read checkpoint evidence and verification status without running commands ({inline_max_bytes}B max)."),
+        "description":format!("Read checkpoint evidence without running commands. Includes recorded status if verify_delta is enabled ({inline_max_bytes}B max)."),
         "annotations":tool_annotations(true),
         "inputSchema":{
             "type":"object", "additionalProperties":false,
