@@ -547,10 +547,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "file_type": s_str("Language/ext. Omit for kind=directory."),
         "sort_by": s_enum(&["path", "mtime"], "Default path."),
         "case_sensitive": s_bool("Text/regex true, glob false."),
-        "context_lines": {
-            "type": "integer", "minimum": 0, "default": 0,
-            "description": format!("Omit for repo/dir or body previews. Known file max {MAX_CONTEXT_LINES}.")
-        },
+        "context_lines": s_int(0, None, format!("Text/regex only. Default 0, capped at {MAX_CONTEXT_LINES}. Omit for body previews.")),
         "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), format!("Default {DEFAULT_MAX_RESULTS}, fuzzy {DEFAULT_FUZZY_MAX_RESULTS}.")),
         "max_line_chars": s_int(MIN_MAX_LINE_CHARS, Some(MAX_MAX_LINE_CHARS), "Default 240."),
         "include_ignored": s_bool("Gitignored and hidden files."),
@@ -612,7 +609,7 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
             "properties": {
                 "cwd": s_str("Optional for absolute paths."),
                 "paths": s_str_array(Some(1), MAX_OUTLINES, format!("Files or dirs (max {MAX_DIR_OUTLINE_FILES} files).")),
-                "view": s_enum(&["auto", "names", "standard"], "Auto uses names for dirs."),
+                "view": s_enum(&["auto", "names", "standard"], "Any dir makes auto use names and prefer exports for all paths."),
                 "kinds": s_str("CSV. callable includes fn and method."),
                 "filter": s_str("Substring, /regex/ or Parent::member."),
                 "symbols": s_str_array(Some(1), MAX_SYMBOLS_FILTER, "Exact names. Omit filter."),

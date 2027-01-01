@@ -11,6 +11,55 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 #[tokio::test]
+async fn code_only_reports_lexical_fallback_for_unavailable_filters() {
+    let ws = TempWorkspace::new("noise-filter-gap");
+    ws.write_file("query.sql", "-- token_for_search\n");
+    ws.write_file("unknown.txt", "// token_for_search\n");
+    ws.write_file(
+        "large.rs",
+        &format!("// token_for_search\n{}", " ".repeat(2 << 20)),
+    );
+    ws.write_file("ok.rs", "fn token_for_search() {}\n");
+    for indexed in [false, true] {
+        for (path, definition) in [
+            ("query.sql", false),
+            ("query.sql", true),
+            ("unknown.txt", false),
+            ("unknown.txt", true),
+            ("large.rs", false),
+            ("ok.rs", false),
+        ] {
+            let output = run_batch_search(
+                json!({"queries":[{"type":"text", "pattern":"token_for_search", "path":path,
+                    "exclude_comments":true, "exclude_strings":true, "definition_body":definition}]}),
+                &ws.root,
+                ToolRuntimeConfig::default().with_workspace_engine(indexed.then(WorkspaceEngine::global)),
+                if path == "unknown.txt" {
+                    Arc::new(agyrs_core::NoopAstAnalyzer)
+                } else {
+                    Arc::new(agyrs_outline::TreeSitterAstAnalyzer)
+                },
+            ).await;
+            assert!(!output.is_error, "{}", output.text);
+            let state = output.structured_content.expect("coverage");
+            if path == "ok.rs" {
+                assert_eq!(state["scan_complete"], true, "{state}");
+                assert!(output.text.contains("[static]"), "{}", output.text);
+            } else {
+                assert_eq!(state["scan_complete"], false, "{state}");
+                assert_eq!(state["reasons"], json!(["noise_filter_unavailable"]));
+                assert!(
+                    output.text.contains("[lexical]") && output.text.contains("filter unavailable"),
+                    "{}",
+                    output.text
+                );
+                assert!(!output.text.contains("[static]"), "{}", output.text);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn ast_filters_recount_in_count_files_with_matches_and_summary_modes() {
     let ws = TempWorkspace::new("ast-summary-modes");
     ws.write_file(

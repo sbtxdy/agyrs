@@ -192,6 +192,10 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
         ts::syntax::check_syntax(path, source)
     }
 
+    fn supports_noise_filter(&self, path: &Path, source: &str) -> bool {
+        ts::noise::noise_language(path, source).is_some()
+    }
+
     fn extract_noise_spans(&self, path: &Path, source: &str) -> Vec<NoiseSpan> {
         ts::noise::extract_noise_spans(path, source)
     }

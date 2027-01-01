@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::TreeSitterAstAnalyzer;
 use crate::dir_scan::{OutlineTarget, expand_outline_paths, expand_outline_paths_with_cap};
 use crate::lang::{count_source_lines, split_normalized_lines};
-use crate::parse::missing_paths_error;
+use crate::parse::{READ_RANGE_ADVICE, missing_paths_error};
 use crate::render::budget_pack::{
     LazySignatureSource, RenderedSection, assemble_budgeted_sections,
     assemble_budgeted_sections_with_status, format_symbol_line,
@@ -200,7 +200,7 @@ fn load_file_target(
             Ok(BoundedTextReadWithMeta::TooLarge(len)) => {
                 return LoadedTarget::Static {
                     text: format!(
-                        "## Outline: {rel_display}\n(file exceeds 10 MiB outline limit ({:.1} MiB); use read_file with StartLine/EndLine directly)",
+                        "## Outline: {rel_display}\n(file exceeds 10 MiB outline limit ({:.1} MiB); {READ_RANGE_ADVICE})",
                         len as f64 / (1024.0 * 1024.0)
                     ),
                     failed: false,
@@ -258,7 +258,7 @@ fn load_file_target(
                 });
             return LoadedTarget::Static {
                 text: format!(
-                    "{header}\n(unsupported file type '{type_label}' for outline; use read_file directly)"
+                    "{header}\n(unsupported file type '{type_label}' for outline; {READ_RANGE_ADVICE})"
                 ),
                 failed: false,
             };
@@ -655,7 +655,7 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                     );
                     let flat = flat_opt.unwrap_or_default();
                     let shown_groups = collect_names_by_kind(&flat, include_nested_matches);
-                    let omitted_here = if implicit_dir_exported_only && p.from_dir {
+                    let omitted_here = if implicit_dir_exported_only {
                         let count_impl_as_private = opts
                             .kind_filter
                             .as_ref()
@@ -674,8 +674,8 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                     if let Some(sec) = format_names_groups(display, p.line_count, &shown_groups) {
                         if p.from_dir {
                             matched_dir_files += 1;
-                            omitted_private_in_shown += omitted_here;
                         }
+                        omitted_private_in_shown += omitted_here;
                         sections.push(sec);
                     } else if p.from_dir {
                         omitted_dir_files += 1;
@@ -689,6 +689,7 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                             );
                         }
                     } else {
+                        omitted_private_in_shown += omitted_here;
                         let empty_note = render_empty_match_note(
                             &p,
                             effective_exported_only,

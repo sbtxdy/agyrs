@@ -9,15 +9,13 @@ use serde_json::{Map, Value, json};
 
 pub const MAX_SLICE_RADIUS: usize = 200;
 pub const MAX_SLICE_CONTEXT_LINES: usize = 200;
-const CORRUPTED_FALLBACK_ADVICE: &str =
-    "immediately fall back to parallel built-in read_file(StartLine, EndLine) calls.";
 
 fn corrupted_slices_err(items: &[CorruptedItem]) -> ToolOutput {
     ToolOutput::err(format_corrupted_array_error(
         "Validation failed",
         "read_slices",
         items,
-        CORRUPTED_FALLBACK_ADVICE,
+        crate::parse::READ_RANGE_ADVICE,
     ))
 }
 

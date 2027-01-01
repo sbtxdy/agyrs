@@ -5,7 +5,7 @@ pub mod enclosing;
 mod forwarder;
 pub(crate) mod method_scope;
 
-use crate::decode::{decode_bytes_for_search, read_after_stat};
+use crate::decode::{SearchBom, decode_bytes_for_search, read_after_stat};
 use crate::parse::types::{DIR_SEARCH_MAX_FILE_BYTES, SearchQuery};
 use agyrs_core::encoding::{RequestedEncoding, normalize_crlf_cow};
 use agyrs_core::workspace::{FileChangeStamp, FileFingerprint, RepoHandle, WorkspaceEngine};
@@ -75,6 +75,7 @@ pub(crate) struct AstSourceVersion {
     pub(crate) fingerprint: FileFingerprint,
     pub(crate) token: u64,
     pub(crate) stamp: FileChangeStamp,
+    pub(crate) bom: SearchBom,
 }
 
 #[derive(Clone)]
@@ -87,7 +88,7 @@ impl AstSource {
     fn matches(&self, text: &Arc<str>, version: Option<AstSourceVersion>) -> bool {
         // Tokens order publication, not content. Separate reads of the same version
         // can share a parse, but equal metadata alone cannot identify a snapshot.
-        let identity = |v: AstSourceVersion| (v.fingerprint, v.stamp);
+        let identity = |v: AstSourceVersion| (v.fingerprint, v.stamp, v.bom);
         self.version.map(identity) == version.map(identity)
             && (Arc::ptr_eq(&self.text, text) || self.text == *text)
     }
@@ -152,11 +153,7 @@ impl AstFileEntry {
                 if !meta.is_file() || meta.len() > DIR_SEARCH_MAX_FILE_BYTES as u64 {
                     return None;
                 }
-                let version = token.map(|token| AstSourceVersion {
-                    fingerprint: FileFingerprint::from_metadata(&meta),
-                    token,
-                    stamp: FileChangeStamp::capture(&file),
-                });
+                let stamped = token.map(|token| (token, FileChangeStamp::capture(&file)));
                 let raw_bytes =
                     read_after_stat(file, meta.len() as usize, DIR_SEARCH_MAX_FILE_BYTES)
                         .ok()??;
@@ -167,7 +164,12 @@ impl AstFileEntry {
                         .map(|cow| Arc::from(cow.as_ref()))?;
                 Some(AstSource {
                     text: decoded,
-                    version,
+                    version: stamped.map(|(token, stamp)| AstSourceVersion {
+                        fingerprint: FileFingerprint::from_metadata(&meta),
+                        token,
+                        stamp,
+                        bom: SearchBom::detect(&raw_bytes),
+                    }),
                 })
             })
             .as_ref()

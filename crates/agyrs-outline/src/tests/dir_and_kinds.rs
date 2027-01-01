@@ -1056,6 +1056,21 @@ fn directory_implicit_exported_only_always_emits_footer_hint_when_private_omitte
         out.text
     );
 
+    // A directory activates the same implicit filter for explicit files in the batch.
+    ws.write("api.rs", "pub fn public_api() {}\nfn secret_api() {}\n");
+    ws.write("auxiliary.rs", "fn private_helper() {}\n");
+    let mixed = block_on(run_quick_outline(
+        json!({ "paths": ["api.rs", "auxiliary.rs", "src"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(mixed.text.contains("public_api") && !mixed.text.contains("secret_api"));
+    assert!(
+        mixed.text.contains("3 private symbols omitted"),
+        "{}",
+        mixed.text
+    );
+
     // Passing exported_only: false shows private symbols and removes the omission hint.
     let all_out = block_on(run_quick_outline(
         json!({ "paths": ["src"], "exported_only": false }),

@@ -160,7 +160,9 @@ test('Generic and Antigravity can replay discovery and recovery examples against
     const { tools } = await client.listTools()
     const descriptionOf = name => tools.find(tool => tool.name === name).description
     const searchProps = tools.find(tool => tool.name === 'batch_search').inputSchema.properties
-    assert.equal(searchProps.queries.items.properties.context_lines.default, 0)
+    const context = searchProps.queries.items.properties.context_lines
+    assert.equal(context.default, undefined)
+    assert.match(context.description, /Text\/regex only\. Default 0/)
     assert.equal(searchProps.context_lines, undefined)
     assert.match(descriptionOf('batch_search'), /production-only call chains.*queries\[\]\.exclude_tests:true.*queries\[\]\.enclosing:true/)
     assert.match(searchProps.queries.items.properties.exclude_tests.description, /Omit for renames or all references/)

@@ -14,7 +14,9 @@ use crate::ast::ast_filter::{
     AstBatchFilter, AstCaches, annotate_enclosing_postpass, count_defs_and_refs_in_lines,
 };
 use crate::ast::{AstFileEntry, AstSourceVersion};
-use crate::decode::{DecodeSkip, decode_bytes_for_search, probe_text_reader, read_after_stat};
+use crate::decode::{
+    DecodeSkip, SearchBom, decode_bytes_for_search, probe_text_reader, read_after_stat,
+};
 use crate::parse::types::{
     DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, ExecutedQuerySection, OutputMode, QueryBudget,
     SINGLE_FILE_SEARCH_MAX_BYTES, SearchQuery, SkipTracker, TextCost, TextSearchResult,
@@ -225,7 +227,12 @@ pub(crate) fn finalize_text_or_regex_section(
     }
     let suffix = ast_stats.format_header_suffix();
     let mut coverage = agyrs_core::continuation::Coverage::default();
-    let evidence = if ast_stats.has_enclosing || query.has_ast_filters() {
+    let evidence = if ast_stats.unfiltered_noise_files > 0 {
+        // Retain lexical hits so unsupported files stay searchable. The
+        // requested exclusion cannot be assumed for this set of results.
+        coverage.scan_gap("noise_filter_unavailable");
+        "[lexical]"
+    } else if ast_stats.has_enclosing || query.has_ast_filters() {
         let supported = res
             .files
             .iter()
@@ -302,6 +309,12 @@ pub(crate) fn finalize_text_or_regex_section(
         }
     }
     let mut section_header = format!("{header}{suffix} {evidence}");
+    if ast_stats.unfiltered_noise_files > 0 {
+        section_header.push_str(&format!(
+            " [partial: comment/string filter unavailable in {} matching file(s)]",
+            ast_stats.unfiltered_noise_files
+        ));
+    }
     for name in missing {
         section_header.push_str(&format!(
             " [partial: {}]",
@@ -381,6 +394,7 @@ fn read_version(
         return Err(RawReadResult::Oversized(rel.to_string()));
     }
     Ok(AstSourceVersion {
+        bom: SearchBom::None,
         fingerprint: FileFingerprint::from_metadata(&meta),
         token: token.unwrap_or_default(),
         stamp: token
@@ -396,7 +410,10 @@ fn read_versioned(
     version: AstSourceVersion,
 ) -> RawReadResult {
     match read_after_stat(reader, version.fingerprint.len as usize, max_file_bytes) {
-        Ok(Some(bytes)) => RawReadResult::Bytes(bytes, version),
+        Ok(Some(bytes)) => {
+            let bom = SearchBom::detect(&bytes);
+            RawReadResult::Bytes(bytes, AstSourceVersion { bom, ..version })
+        }
         Ok(None) => RawReadResult::Oversized(rel.to_string()),
         Err(e) => classify_raw_io_error(rel, &e),
     }
@@ -407,7 +424,7 @@ pub(crate) fn scan_decoded_content(
     content: &str,
     ram_seed: Option<(AstSourceVersion, &std::sync::Arc<str>)>,
     shared_rev: Option<&OnceLock<String>>,
-    definition_entry: &OnceCell<AstFileEntry>,
+    definition_entry: &OnceCell<(AstFileEntry, bool)>,
     ctx: &ScanContext<'_>,
     searcher: &mut Searcher,
 ) -> FileScanOutcome {
@@ -560,10 +577,8 @@ pub(crate) fn scan_decoded_content(
         return FileScanOutcome::MissingGrammar(name);
     }
 
-    if !ctx.probe_files_only
-        && (ctx.ast_filter.is_some() || ctx.query.enclosing)
-        && ctx.ast_analyzer.is_supported_path(&target.abs)
-    {
+    let supported = ctx.needs_ast() && ctx.ast_analyzer.is_supported_path(&target.abs);
+    if supported {
         if let Some((version, src_arc)) = ram_seed {
             ctx.ast_caches.seed_snapshot(
                 &target.abs,
@@ -616,6 +631,9 @@ pub(crate) fn scan_decoded_content(
         count,
         file_truncated,
         filtered_noise,
+        noise_unavailable: ctx
+            .ast_filter
+            .is_some_and(|filter| filter.noise_unavailable(&target.abs, content, supported)),
         filtered_defs,
         filtered_refs,
         kept_defs,

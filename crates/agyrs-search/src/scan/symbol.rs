@@ -170,6 +170,7 @@ impl SymbolTarget {
                 fingerprint: file.fingerprint,
                 token,
                 stamp: file.stamp,
+                bom: crate::decode::SearchBom::indexed(file.decode_kind),
             };
             (version, Arc::clone(text))
         });

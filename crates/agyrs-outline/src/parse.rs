@@ -27,20 +27,19 @@ pub struct QuickOutlineRequest {
     pub symbols: Option<Vec<String>>,
     pub kinds: Option<Vec<String>>,
     pub exported_only: Option<bool>,
-    /// None selects names for directories and standard output for files.
+    /// Auto selects names for the whole batch if any path is a directory.
     pub mode: Option<OutlineRenderMode>,
     pub precedence_note: Option<&'static str>,
     pub encoding: RequestedEncoding,
     pub max_chars: Option<usize>,
 }
 
-const FALLBACK_ADVICE: &str =
-    "immediately fall back to parallel built-in read_file(StartLine, EndLine) calls.";
+pub(crate) const READ_RANGE_ADVICE: &str = "use `agyrs read PATH:10-40` or `read_slices` with a valid slices array and start_line/end_line";
 
 const PATH_LIST_OPTIONS: PathListOptions<'static> = PathListOptions {
     tool_name: "quick_outline",
     example_json: EXAMPLE_QUICK_OUTLINE,
-    fallback_advice: FALLBACK_ADVICE,
+    fallback_advice: READ_RANGE_ADVICE,
     max_items: MAX_OUTLINES,
     item_label: "file or directory path string",
 };

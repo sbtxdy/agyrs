@@ -550,6 +550,12 @@ pub trait AstAnalyzer: Send + Sync {
         SyntaxCheckReport::unsupported()
     }
 
+    /// Called after `is_supported_path` succeeds. Analyzers with outline-only
+    /// languages or source limits can decline comment/string filtering here.
+    fn supports_noise_filter(&self, _path: &Path, _source: &str) -> bool {
+        true
+    }
+
     /// Extracts per-line byte ranges covering comments and string literals.
     fn extract_noise_spans(&self, _path: &Path, _source: &str) -> Vec<NoiseSpan> {
         Vec::new()

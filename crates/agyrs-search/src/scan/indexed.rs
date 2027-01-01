@@ -29,6 +29,7 @@ pub(crate) use super::indexed_glob::{
 use super::matcher::{FileTypeMatcher, compile_matcher};
 use crate::ast::AstSourceVersion;
 use crate::ast::ast_filter::{AstBatchFilter, AstCaches};
+use crate::decode::SearchBom;
 use crate::parse::types::{
     OutputMode, QueryBudget, SearchQuery, SearchQueryType, SkipTracker, SortBy, TextSearchResult,
     abs_posix_display, relative_prefix_with_index,
@@ -457,6 +458,7 @@ fn search_indexed_snapshot(
                                 file_truncated: false,
                                 source_rev: String::new(),
                                 filtered_noise: 0,
+                                noise_unavailable: false,
                                 filtered_defs: 0,
                                 filtered_refs: 0,
                                 kept_defs: 0,
@@ -473,6 +475,7 @@ fn search_indexed_snapshot(
                     fingerprint: cand.fingerprint,
                     token: read_token,
                     stamp: cand.stamp,
+                    bom: SearchBom::indexed(cand.decode_kind),
                 };
                 let shared_rev = (!scan_ctx.probe_files_only
                     && scan_ctx.query.result_page.is_some())

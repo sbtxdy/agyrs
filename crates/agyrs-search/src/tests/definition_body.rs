@@ -456,6 +456,51 @@ async fn missing_bodies_share_one_replayable_read_across_queries_and_files() {
 }
 
 #[tokio::test]
+async fn missing_body_replays_the_encoding_selected_by_bom() {
+    use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
+
+    let ws = TempWorkspace::new("bom-definition-reads");
+    for (name, actual, requested) in [
+        ("little", DetectedEncoding::Utf16Le, "utf-8"),
+        ("big", DetectedEncoding::Utf16Be, "utf-16le"),
+        ("utf8", DetectedEncoding::Utf8, "utf-16be"),
+    ] {
+        let source = format!(
+            "fn {name}() {{\n    // {}\n    done_{name}();\n}}\n",
+            "a".repeat(2600)
+        );
+        ws.write_bytes(
+            &format!("{name}.rs"),
+            &encode_text_buffer(&source, actual, true),
+        );
+        let args = json!({"max_chars":1300,"queries":[{
+            "type":"text","pattern":format!("fn {name}"),"definition_body":true,
+            "enclosing_role":"def","encoding":requested
+        }]});
+        for indexed in [false, true] {
+            let output = search(&ws, args.clone(), indexed).await;
+            let replay = output
+                .text
+                .lines()
+                .find_map(|line| line.split_once("read_slices "))
+                .unwrap_or_else(|| panic!("missing read request in {}", output.text))
+                .1;
+            let result = agyrs_outline::run_read_slices(
+                serde_json::from_str(replay).unwrap(),
+                &ws.root,
+                ToolRuntimeConfig::default(),
+            )
+            .await;
+            assert!(
+                !result.is_error && result.text.contains(&format!("done_{name}();")),
+                "{replay}\n{}",
+                result.text
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn grouped_reads_split_at_the_selector_limit_without_repeating_prior_ranges() {
     let ws = TempWorkspace::new("many-definition-reads");
     let padding = "z".repeat(16500);

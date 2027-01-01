@@ -50,6 +50,7 @@ fn quick_outline_tool_handles_filter_exported_only_utf16_and_validation() {
     assert!(!res2.is_error);
     assert!(res2.text.contains("greet中文"));
     assert!(res2.text.contains("unsupported file type '.xyz'"));
+    assert!(res2.text.contains("agyrs read") && res2.text.contains("read_slices"));
 
     // Corrupted literal detection
     let corrupted = block_on(run_quick_outline(json!({ "paths": true }), &ws.dir, cfg));

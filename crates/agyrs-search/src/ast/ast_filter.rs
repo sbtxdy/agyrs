@@ -19,6 +19,7 @@ pub struct AstPostprocessStats {
     pub filtered_defs: usize,
     pub filtered_refs: usize,
     pub filtered_noise: usize,
+    pub unfiltered_noise_files: usize,
 }
 
 impl AstPostprocessStats {
@@ -176,6 +177,10 @@ impl<'a> AstBatchFilter<'a> {
         self.run_enclosing
     }
 
+    pub(crate) fn noise_unavailable(&self, path: &Path, source: &str, supported: bool) -> bool {
+        self.run_noise && (!supported || !self.analyzer.supports_noise_filter(path, source))
+    }
+
     pub(crate) fn filter_file_lines(
         &self,
         abs_path: &Path,
@@ -193,13 +198,14 @@ impl<'a> AstBatchFilter<'a> {
         abs_path: &Path,
         text: Arc<str>,
         version: Option<AstSourceVersion>,
-    ) -> AstFileEntry {
+    ) -> (AstFileEntry, bool) {
         let entry = AstFileEntry::seeded(self.caches.workspace_engine, text, version);
-        if !self.analyzer.is_supported_path(abs_path) {
+        let supported = self.analyzer.is_supported_path(abs_path);
+        if !supported {
             let _ = entry.noise.set(Arc::from([]));
             let _ = entry.symbols.set(None);
         }
-        entry
+        (entry, supported)
     }
 
     pub(crate) fn filter_snapshot(

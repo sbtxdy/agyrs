@@ -4,6 +4,7 @@ use agyrs_core::encoding::{
     DecodedText, RequestedEncoding, TextEncodingError, decode_text_buffer, detect_bomless_utf16,
     detect_utf16_bom, has_utf8_bom, is_likely_binary, is_likely_binary_text_buffer,
 };
+use agyrs_core::workspace::IndexedDecodeKind;
 use std::borrow::Cow;
 use std::io::{Cursor, Read};
 
@@ -27,6 +28,46 @@ pub(crate) enum DecodeSkip {
     Unreadable(String),
 }
 
+/// Preserve BOM precedence when handing a decoded search hit to read_slices.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchBom {
+    None,
+    Utf8,
+    Utf16,
+}
+
+impl SearchBom {
+    pub(crate) fn detect(bytes: &[u8]) -> Self {
+        if detect_utf16_bom(bytes).is_some() {
+            Self::Utf16
+        } else if has_utf8_bom(bytes) {
+            Self::Utf8
+        } else {
+            Self::None
+        }
+    }
+
+    // Indexed text supports only auto and UTF-8 queries. Only a UTF-16
+    // BOM can override either of them.
+    pub(crate) fn indexed(kind: IndexedDecodeKind) -> Self {
+        if kind == IndexedDecodeKind::Utf16Bom {
+            Self::Utf16
+        } else {
+            Self::None
+        }
+    }
+
+    pub(crate) fn effective(self, requested: RequestedEncoding) -> RequestedEncoding {
+        match (self, requested) {
+            (Self::Utf16, _) => RequestedEncoding::Auto,
+            (Self::Utf8, RequestedEncoding::Utf16Le | RequestedEncoding::Utf16Be) => {
+                RequestedEncoding::Utf8
+            }
+            _ => requested,
+        }
+    }
+}
+
 /// Return the sample followed by the unread tail, or stop at a binary sample.
 /// Replaying the prefix through the bounded reader counts it against the limit.
 pub(crate) fn probe_text_reader(
@@ -47,18 +88,7 @@ pub(crate) fn probe_text_reader(
         file_size.max(head.len())
     };
     let sample = &head[..];
-    let effective_encoding = if detect_utf16_bom(sample).is_some() {
-        RequestedEncoding::Auto
-    } else if has_utf8_bom(sample)
-        && matches!(
-            encoding,
-            RequestedEncoding::Utf16Le | RequestedEncoding::Utf16Be
-        )
-    {
-        RequestedEncoding::Utf8
-    } else {
-        encoding
-    };
+    let effective_encoding = SearchBom::detect(sample).effective(encoding);
     if is_likely_binary_text_buffer(sample, Some(effective_encoding), Some(total_len)) {
         return Ok(None);
     }

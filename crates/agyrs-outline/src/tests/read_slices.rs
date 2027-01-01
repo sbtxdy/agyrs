@@ -1793,7 +1793,7 @@ fn out_of_range_around_never_starves_or_bridges_valid_slices_in_same_file() {
 }
 
 #[test]
-fn stringified_slices_parse_and_corrupted_payloads_advise_read_file_fallback() {
+fn stringified_slices_parse_and_corrupted_payloads_advise_cli_fallback() {
     let ws = TempWorkspace::new("read-stringified-corrupted");
     ws.write("demo.rs", "fn first() {}\nfn second() {}\n");
 
@@ -1823,7 +1823,8 @@ fn stringified_slices_parse_and_corrupted_payloads_advise_read_file_fallback() {
             err.is_error
                 && err.text.contains("serialization corruption")
                 && err.text.contains("Do NOT retry")
-                && err.text.contains("read_file"),
+                && err.text.contains("agyrs read")
+                && !err.text.contains("read_file"),
             "unexpected diagnostic for {corrupted}:\n{}",
             err.text
         );

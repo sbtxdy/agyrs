@@ -331,13 +331,14 @@ impl QueryFlags {
         insert_opt(&mut query, "max_results", max_results);
         insert_opt(&mut query, "max_line_chars", self.max_line_chars);
         insert_opt(&mut query, "max_depth", self.max_depth);
+        // Omitted permits automatic short previews. An explicit false disables them.
+        insert_opt(&mut query, "definition_body", self.definition_body);
         for (name, flag) in [
             ("multiline", self.multiline),
             ("include_ignored", self.include_ignored),
             ("with_stats", self.with_stats),
             ("word_boundary", self.word_boundary),
             ("exclude_comments", self.exclude_comments),
-            ("definition_body", self.definition_body),
             ("exclude_tests", self.exclude_tests),
             ("exclude_strings", self.exclude_strings),
         ] {
@@ -504,6 +505,28 @@ mod tests {
         let parsed = expect_ready(&["--mode=TOTALS", "needle"]);
         let query = parsed.query.positional_query(&parsed.positionals).unwrap();
         assert_eq!(query["output_mode"], "totals");
+    }
+
+    #[test]
+    fn search_cli_preserves_explicit_preview_opt_out() {
+        for (args, expected) in [
+            (vec!["--role=def", "needle"], None),
+            (
+                vec!["--role=def", "--definition-body=false", "needle"],
+                Some(false),
+            ),
+            (
+                vec!["--role=def", "--definition-body", "needle"],
+                Some(true),
+            ),
+        ] {
+            let parsed = expect_ready(&args);
+            let query = parsed.query.positional_query(&parsed.positionals).unwrap();
+            assert_eq!(
+                query.get("definition_body").map(|v| v.as_bool().unwrap()),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

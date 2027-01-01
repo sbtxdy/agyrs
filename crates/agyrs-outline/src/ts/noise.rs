@@ -497,14 +497,21 @@ pub(crate) fn literal_indent_ranges(
     Some(ranges)
 }
 
+pub(crate) fn noise_language(path: &Path, source: &str) -> Option<FileLang> {
+    let lang = detect_file_lang(path)?;
+    (strip_utf8_bom(source).0.len() <= MAX_AST_ANALYSIS_BYTES
+        && (matches!(lang, FileLang::Vue | FileLang::Svelte) || super::extract::is_ts_lang(lang)))
+    .then_some(lang)
+}
+
 pub(crate) fn extract_noise_spans(path: &Path, source: &str) -> Vec<NoiseSpan> {
-    let (clean, bom_bytes) = strip_utf8_bom(source);
-    if clean.is_empty() || clean.len() > MAX_AST_ANALYSIS_BYTES {
-        return Vec::new();
-    }
-    let Some(lang) = detect_file_lang(path) else {
+    let Some(lang) = noise_language(path, source) else {
         return Vec::new();
     };
+    let (clean, bom_bytes) = strip_utf8_bom(source);
+    if clean.is_empty() {
+        return Vec::new();
+    }
 
     let line_index = build_line_index(source);
     let mut spans = Vec::new();

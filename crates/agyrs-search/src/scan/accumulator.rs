@@ -28,6 +28,7 @@ pub(crate) struct MatchedFileOutcome {
     pub(crate) file_truncated: bool,
     pub(crate) source_rev: String,
     pub(crate) filtered_noise: usize,
+    pub(crate) noise_unavailable: bool,
     pub(crate) filtered_defs: usize,
     pub(crate) filtered_refs: usize,
     pub(crate) kept_defs: usize,
@@ -57,6 +58,7 @@ impl FileScanOutcome {
             file_truncated: false,
             source_rev: String::new(),
             filtered_noise: 0,
+            noise_unavailable: false,
             filtered_defs: 0,
             filtered_refs: 0,
             kept_defs: 0,
@@ -138,6 +140,7 @@ impl<'a> QueryAccumulator<'a> {
 
     fn add_filtered_stats(&mut self, m: &MatchedFileOutcome) {
         self.ast_stats.filtered_noise += m.filtered_noise;
+        self.ast_stats.unfiltered_noise_files += usize::from(m.noise_unavailable);
         self.ast_stats.filtered_defs += m.filtered_defs;
         self.ast_stats.filtered_refs += m.filtered_refs;
     }
@@ -173,6 +176,7 @@ impl<'a> QueryAccumulator<'a> {
             }
             FileScanOutcome::Definitions(file) => {
                 self.saw_raw_match = true;
+                self.ast_stats.unfiltered_noise_files += usize::from(file.noise_unavailable);
                 self.ast_stats.filtered_noise += file.filtered.0;
                 self.ast_stats.filtered_defs += file.filtered.1;
                 self.ast_stats.filtered_refs += file.filtered.2;

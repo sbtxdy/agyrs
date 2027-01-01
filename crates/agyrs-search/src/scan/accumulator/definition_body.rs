@@ -38,6 +38,7 @@ pub(crate) struct DefinitionFile {
     source: Option<AstSource>,
     groups: [Vec<SearchLine>; PRIORITIES],
     pub filtered: (usize, usize, usize),
+    pub noise_unavailable: bool,
 }
 
 /// Borrow the AST only while classifying this file. A fused scan shares the cell
@@ -56,12 +57,12 @@ impl<'a> DefinitionScan<'a> {
         target: &TargetFile,
         content: &str,
         seed: Option<(AstSourceVersion, &Arc<str>)>,
-        shared: &'a OnceCell<AstFileEntry>,
+        shared: &'a OnceCell<(AstFileEntry, bool)>,
         filter: &'a AstBatchFilter<'a>,
         query: &'a SearchQuery,
         budget: &'a QueryBudget,
     ) -> Self {
-        let entry = shared.get_or_init(|| {
+        let (entry, supported) = shared.get_or_init(|| {
             let (text, version) = match seed {
                 Some((version, text)) => (Arc::clone(text), Some(version)),
                 None => (Arc::from(content), None),
@@ -80,6 +81,7 @@ impl<'a> DefinitionScan<'a> {
                 source: None,
                 groups: Default::default(),
                 filtered: (0, 0, 0),
+                noise_unavailable: filter.noise_unavailable(&target.abs, content, *supported),
             },
             entry,
             filter,

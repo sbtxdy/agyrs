@@ -487,10 +487,13 @@ pub(crate) fn attach_definition_previews(
             );
         }
         defs.sort_by_key(|(start, end, line)| (*start, *end, line.line_number));
-        let source = entry
-            .source
-            .get()
-            .and_then(Option::as_ref)
+        let snapshot = entry.source.get().and_then(Option::as_ref);
+        let read_encoding = snapshot
+            .and_then(|source| source.version)
+            .map_or(query.encoding, |version| {
+                version.bom.effective(query.encoding)
+            });
+        let source = snapshot
             .map(|snapshot| snapshot.text.as_ref())
             .filter(|s| used.fits(budget.chars, budget.bytes) && !s.contains('\u{fffd}'))
             .map(agyrs_core::encoding::normalize_crlf_cow);
@@ -560,7 +563,7 @@ pub(crate) fn attach_definition_previews(
             }
             let fallback = body.is_none();
             let read = DefinitionRead {
-                encoding: query.encoding,
+                encoding: read_encoding,
                 slices: vec![serde_json::json!({
                     "path":path, "start_line":start, "end_line":end
                 })],
