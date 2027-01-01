@@ -31,9 +31,8 @@ function Get-SourceGitInfo {
     if ($LASTEXITCODE -eq 0 -and $sha -match '^[0-9a-f]+$') {
         $info.git_sha = $sha
     }
-    $statusArgs = @("status", "--porcelain")
-    if ($TrackedOnly) { $statusArgs += "--untracked-files=no" }
-    $changes = git --no-optional-locks -C $RootDir @statusArgs 2>$null
+    $untracked = if ($TrackedOnly) { "no" } else { "normal" }
+    $changes = git --no-optional-locks -C $RootDir status --porcelain "--untracked-files=$untracked" 2>$null
     if ($LASTEXITCODE -eq 0) {
         $info.git_dirty = [bool]$changes
     }

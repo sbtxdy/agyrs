@@ -37,8 +37,13 @@ import { parseToolManifest, resolveToolManifestBinary } from "../scripts/hygiene
 import { budgetProfiles } from "../scripts/prefix-budget.mjs";
 import { buildRegistrationEnv } from "../scripts/child-env.mjs";
 import { buildIsolatedEnv } from "./sandbox-env.mjs";
+import { readMutationSites } from "./behavior-mutations.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+test("all behavior mutations still have exactly one source location", () => {
+  assert.equal(readMutationSites(REPO_ROOT).length, 7);
+});
 
 function readSchema(args) {
   return JSON.parse(execFileSync(resolveToolManifestBinary(), ["schema", ...args], {
@@ -95,6 +100,21 @@ test("required Node steps reject skipped-only or missing summaries and report pa
     const output = run.stdout + run.stderr;
     assert.equal(run.status, expectedStatus, output);
     assert.match(output, message);
+  }
+  for (const level of ["fast", "l1", "l2", "hygiene"]) {
+    check(["-File", runner, level, "fake-crate", "-WithE2e", "-Compact"], 2, /-WithE2e requires l3/);
+  }
+  for (const [nextest, command] of [
+    [false, /Rerun: cargo test -p fake-crate --bins -- --show-output/],
+    [true, /Rerun: cargo nextest run -p fake-crate --bins --status-level fail --success-output final/],
+  ]) {
+    check(["-Command", `
+      $env:PATH = ''
+      ${nextest ? "function cargo-nextest {}" : ""}
+      function cargo { $global:LASTEXITCODE = if ($args[0] -eq 'check') { 0 } else { 7 } }
+      & ./scripts/check.ps1 l1 fake-crate -Compact
+      exit $LASTEXITCODE
+    `], 7, command);
   }
   for (const mode of [[], ["-Compact"]]) {
     check(["-File", runner, "hygiene", ...mode], 4, /passed 0 Node tests/);
@@ -211,8 +231,9 @@ test("required Node steps reject skipped-only or missing summaries and report pa
     $env:AGYRS_SHELL_DEFAULT_PREVIEW_BYTES = '4096'
     function git {
       if ($args[0] -ne '--no-optional-locks') { throw 'unexpected Git write' }
-      if ($args -contains '--untracked-files=no') { throw 'check must include untracked files' }
-      if ($args -contains 'rev-parse') { 'abcd1234abcd' } else { ' M fixture' }
+      if ($args -contains 'rev-parse') { 'abcd1234abcd' }
+      elseif ($args -contains '--untracked-files=normal') { '?? fixture' }
+      else { throw 'check must explicitly include untracked files' }
       $global:LASTEXITCODE = 0
     }
     function cargo-nextest {}

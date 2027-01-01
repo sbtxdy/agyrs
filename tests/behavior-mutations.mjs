@@ -28,8 +28,8 @@ const probes = [
   },
   {
     id: 'bytes', path: 'agyrs-shell/src/jobs/read_pages.rs',
-    from: 'let page = SelectedStreamPage {',
-    to: 'let mut res = res; res.text.pop(); let page = SelectedStreamPage {',
+    from: 'text: res.text,',
+    to: 'text: { let mut text = res.text; text.pop(); text },',
     assertion: 'page must contain every byte',
   },
   {
@@ -43,6 +43,15 @@ const probes = [
     assertion: 'CLI recovery points to task_context',
   },
 ]
+
+export function readMutationSites(root) {
+  return probes.map(probe => {
+    const file = join(root, 'crates', probe.path)
+    const source = readFileSync(file, 'utf8')
+    if (source.split(probe.from).length !== 2) throw new Error('Expected one mutation site: ' + probe.path)
+    return { ...probe, file, source }
+  })
+}
 
 export async function mutate(root, execute, passed) {
   const dir = mkdtempSync(join(tmpdir(), 'agyrs-mutations-'))
@@ -68,13 +77,11 @@ export async function mutate(root, execute, passed) {
         },
       })
     }
+    const sites = readMutationSites(dir)
     const control = await buildAndRun([...new Set(probes.map(probe => probe.id))])
     if (!passed(control)) throw new Error('Mutation control failed: ' + JSON.stringify(control))
     const results = []
-    for (const { id, path, from, to, assertion } of probes) {
-      const file = join(dir, 'crates', path)
-      const source = readFileSync(file, 'utf8')
-      if (source.split(from).length !== 2) throw new Error('Expected one mutation site: ' + path)
+    for (const { id, path, from, to, assertion, file, source } of sites) {
       writeFileSync(file, source.replace(from, () => to))
       try {
         const result = await buildAndRun([id])

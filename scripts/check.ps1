@@ -23,6 +23,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($WithE2e -and $Level -ne "l3") {
+    [Console]::Error.WriteLine("Error: -WithE2e requires l3. Run pwsh -File scripts/check.ps1 l3 -WithE2e.")
+    exit 2
+}
 . (Join-Path $PSScriptRoot "build-snapshot.ps1")
 . (Join-Path $PSScriptRoot "test-guards.ps1")
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
@@ -302,26 +306,24 @@ function Record-Degraded {
     $DegradedSteps.Add("$Label ($Reason)")
 }
 
-function Run-CrateTests([string]$TargetCrate, [switch]$LibOnly) {
-    $hasNextest = $testRunner -eq 'nextest'
-    $isBinOnly = (-not (Test-Path -LiteralPath (Join-Path $RepoRoot "crates/$TargetCrate/src/lib.rs")))
-    if ($LibOnly) {
-        if ($isBinOnly) {
-            if ($hasNextest) { cargo nextest run -p $TargetCrate --bins --status-level fail --success-output final }
-            else { cargo test -p $TargetCrate --bins -- --show-output }
-        } else {
-            if ($hasNextest) { cargo nextest run -p $TargetCrate --lib --status-level fail --success-output final }
-            else { cargo test -p $TargetCrate --lib -- --show-output }
-        }
+function Get-RustTestArguments {
+    if ($testRunner -eq 'nextest') { 'nextest', 'run' } else { 'test' }
+    if ($Level -eq 'l3') {
+        '--locked', '--workspace'
     } else {
-        if ($hasNextest) { cargo nextest run -p $TargetCrate --status-level fail --success-output final }
-        else { cargo test -p $TargetCrate -- --show-output }
+        '-p', $Crate
+        if ($Level -in 'fast', 'l1') {
+            if (Test-Path -LiteralPath (Join-Path $RepoRoot "crates/$Crate/src/lib.rs")) { '--lib' } else { '--bins' }
+        }
     }
+    if ($testRunner -eq 'nextest') { '--status-level', 'fail', '--success-output', 'final' }
+    else { '--', '--show-output' }
 }
 
 $RustcVer = Get-ToolVersion "rustc" @("--version")
 $NodeVer = Get-ToolVersion "node" @("--version")
 $testRunner = if (Has-Command "cargo-nextest") { 'nextest' } else { 'test' }
+$rustTestArgs = @(Get-RustTestArguments)
 if (-not $Compact) {
     Write-Host "Toolchain: $RustcVer | node $NodeVer" -ForegroundColor DarkGray
 }
@@ -337,11 +339,11 @@ try {
             Invoke-NodeTestStep "Offline hygiene gate self-tests" "tests/hygiene-gates.mjs"
         }
         "fast" {
-            if (-not $Crate -or $WithE2e) {
+            if (-not $Crate) {
                 [Console]::Error.WriteLine("Usage: pwsh -File scripts/check.ps1 fast <crate-name> (unit tests only; use l3 for -WithE2e)")
                 exit 2
             }
-            Invoke-Step "Fast unit tests ($Crate)" { Run-CrateTests $Crate -LibOnly } "pwsh -File scripts/check.ps1 fast $Crate" -RustTestRunner $testRunner
+            Invoke-Step "Fast unit tests ($Crate)" { cargo @rustTestArgs } "cargo $rustTestArgs" -RustTestRunner $testRunner
         }
         "l1" {
             if (-not $Crate) {
@@ -349,7 +351,7 @@ try {
                 exit 2
             }
             Invoke-Step "L1 cargo check -p $Crate" { cargo check -p $Crate } "cargo check -p $Crate"
-            Invoke-Step "L1 fast unit tests ($Crate)" { Run-CrateTests $Crate -LibOnly } "cargo nextest run -p $Crate --lib" -RustTestRunner $testRunner
+            Invoke-Step "L1 fast unit tests ($Crate)" { cargo @rustTestArgs } "cargo $rustTestArgs" -RustTestRunner $testRunner
         }
         "l2" {
             if (-not $Crate) {
@@ -357,7 +359,7 @@ try {
                 exit 2
             }
             Invoke-Step "L2 clippy ($Crate)" { cargo clippy -p $Crate --all-targets -- -D warnings } "cargo clippy -p $Crate --all-targets -- -D warnings"
-            Invoke-Step "L2 all tests ($Crate)" { Run-CrateTests $Crate } "cargo nextest run -p $Crate" -RustTestRunner $testRunner
+            Invoke-Step "L2 all tests ($Crate)" { cargo @rustTestArgs } "cargo $rustTestArgs" -RustTestRunner $testRunner
             Invoke-Step "L2 rustfmt check ($Crate)" { cargo fmt -p $Crate -- --check } "cargo fmt -p $Crate -- --check"
             Invoke-HygieneStep "L2 hygiene guard"
             Invoke-Step "L2 PowerShell AST syntax preflight" { Test-PowerShellSyntax } "pwsh -File scripts/check.ps1 hygiene"
@@ -380,11 +382,7 @@ try {
                     if ([string]::IsNullOrWhiteSpace($env:AGYRS_REQUIRE_ENV_TESTS)) {
                         $env:AGYRS_REQUIRE_ENV_TESTS = "1"
                     }
-                    if ($testRunner -eq 'nextest') {
-                        cargo nextest run --locked --workspace --status-level fail --success-output final
-                    } else {
-                        cargo test --locked --workspace -- --show-output
-                    }
+                    cargo @rustTestArgs
                 } finally {
                     if (-not $hadReqEnv) {
                         Remove-Item Env:AGYRS_REQUIRE_ENV_TESTS -ErrorAction SilentlyContinue
@@ -392,7 +390,7 @@ try {
                         $env:AGYRS_REQUIRE_ENV_TESTS = $prevReqEnv
                     }
                 }
-            } "cargo test --locked --workspace" -RustTestRunner $testRunner
+            } "cargo $rustTestArgs" -RustTestRunner $testRunner
             if (Has-Command "cargo-machete") {
                 Invoke-Step "L3 unused dependency check (cargo-machete)" { cargo machete } "cargo machete"
             } else {

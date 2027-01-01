@@ -49,10 +49,12 @@ fn main() {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
     });
-    let git_dirty = dirty.unwrap_or_else(|| match git(&["status", "--porcelain"]) {
-        Some(out) if out.trim().is_empty() => "false",
-        Some(_) => "true",
-        None => "unknown",
+    let git_dirty = dirty.unwrap_or_else(|| {
+        match git(&["status", "--porcelain", "--untracked-files=normal"]) {
+            Some(out) if out.trim().is_empty() => "false",
+            Some(_) => "true",
+            None => "unknown",
+        }
     });
     let profile = env::var("PROFILE").expect("Cargo sets PROFILE");
     let target = env::var("TARGET").expect("Cargo sets TARGET");
