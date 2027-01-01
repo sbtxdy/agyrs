@@ -42,6 +42,14 @@ $ErrorActionPreference = "Stop"
 if ($HostTarget -ne 'Antigravity' -or $PSBoundParameters.ContainsKey('CodexDir') -or $PSBoundParameters.ContainsKey('InstallCodex')) {
     throw 'Codex plugin support has been retired. Remove -HostTarget Codex/All, -CodexDir and -InstallCodex to sync Antigravity.'
 }
+if ($Verify) {
+    foreach ($option in 'ShellTools', 'ShellEagerTools', 'ShellBashPath', 'ToolLoading', 'ScrubEnv', 'PreserveEnv',
+                        'SkipChecks', 'SkipSkills', 'SkipRules', 'ForceTemplates', 'ForceRules', 'DryRun') {
+        if ($PSBoundParameters.ContainsKey($option)) {
+            throw "-$option is for installation only. Remove it from -Verify or run the installation separately."
+        }
+    }
+}
 . (Join-Path $PSScriptRoot "build-snapshot.ps1")
 . (Join-Path $PSScriptRoot "test-guards.ps1")
 . (Join-Path $PSScriptRoot "sync-destination.ps1")
@@ -263,7 +271,9 @@ function Invoke-PluginEngine {
 function Read-CandidateSchema {
     param([string]$Image, [string[]]$ProbeArgs, [string]$HostProfile, $ServerEnv)
     $result = Invoke-PluginEngine $Image $ProbeArgs $HostProfile $ServerEnv
-    if ($result.ExitCode -ne 0 -or -not $result.Stdout) { throw "The candidate cannot serve the configured MCP tool selection. Rebuild the binary before syncing." }
+    if ($result.ExitCode -ne 0 -or -not $result.Stdout) {
+        throw "The candidate cannot serve the configured MCP tool selection. Check the profile, tool lists and environment in mcp_config.json against agyrs schema --manifest."
+    }
     return $result.Stdout | ConvertFrom-Json
 }
 
@@ -407,9 +417,13 @@ function Test-AntigravityInstall {
     }
     $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
     if (-not $nodeCmd) {
-        throw "Node.js (`node`) is required for -Verify."
+        throw 'Node.js is required for -Verify.'
     }
     $verifyArgs = @($VerifyScriptPath, "--plugin-dir", $PluginDir)
+    if ($LocalOnly) {
+        # The current rollback image must stay in bin until verification succeeds.
+        $verifyArgs += @("--sync-id", $agPlan.Id)
+    }
     if ($BinaryPath -or $AutoDetectedSiblingBinary) {
         $verifyArgs += @("--binary-path", $ReleaseExe)
     }
@@ -860,6 +874,10 @@ function Render-McpConfigJson {
         # Clean the persisted selection before any profile-specific early return.
         $argv = @((Get-ConfigField $unified args) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
         $updatedSelection = Update-PreservedMcpEnvironment $unified
+        $selection = Read-ToolSelection $unified
+        if ($selection.Profile -notin 'all','code','code+verify','shell') {
+            throw 'Invalid --profile in mcp_config.json. Use all, code, code+verify or shell.'
+        }
         for ($i = 0; $i -lt $argv.Count; $i++) {
             $flag, $csv = $argv[$i] -split "=", 2
             if ($flag -notin @("--tools", "--eager-tools")) { continue }
@@ -870,7 +888,10 @@ function Render-McpConfigJson {
                 $csv = $argv[$i]
             }
             $names = [string[]](Split-UniqueCsv $csv)
-            $kept = @($names | Where-Object { $_ -notin $RemovedMcpTools })
+            $kept = @($names | Where-Object {
+                $_ -notin $RemovedMcpTools -and
+                    -not ($selection.ReadOnly -and $flag -eq '--eager-tools' -and $_ -in $ReadOnlyDeniedTools)
+            })
             if ($kept.Count -eq $names.Count) { continue }
             if (-not $kept.Count -and $flag -eq "--tools") {
                 if ($ExplicitShellTools) { continue }
@@ -900,6 +921,20 @@ function Render-McpConfigJson {
         }
         foreach ($name in $RemovedMcpTools) {
             if ($null -ne $settings -and $null -ne $settings.PSObject.Properties[$name]) {
+                $settings.PSObject.Properties.Remove($name)
+                $updatedSelection = $true
+            }
+        }
+        # A user may have added --read-only to an existing eager installation.
+        # Prune only stale preload markers, never unrelated host settings.
+        if ($selection.ReadOnly -and $null -ne $settings) {
+            foreach ($name in $ReadOnlyDeniedTools) {
+                $entry = $settings.PSObject.Properties[$name]
+                if ($null -eq $entry) { continue }
+                if ((Get-ConfigField $entry.Value eager) -isnot [bool] -or
+                    @($entry.Value.PSObject.Properties).Count -ne 1) {
+                    throw "Review custom tools.$name in mcp_config.json before syncing. --read-only excludes this tool."
+                }
                 $settings.PSObject.Properties.Remove($name)
                 $updatedSelection = $true
             }
@@ -1259,8 +1294,8 @@ $ExplicitShellBash = $PSBoundParameters.ContainsKey("ShellBashPath")
 $ExplicitScrubEnv = $PSBoundParameters.ContainsKey("ScrubEnv")
 $ExplicitPreserveEnv = $PSBoundParameters.ContainsKey("PreserveEnv")
 $PreserveEnvList = Split-UniqueCsv -Csv $PreserveEnv
-if ($SkipShell -and ($ExplicitScrubEnv -or $ExplicitPreserveEnv)) {
-    throw "-ScrubEnv and -PreserveEnv apply to agyrs-shell and cannot be combined with -SkipShell."
+if ($SkipShell -and ($ExplicitShellTools -or $ExplicitShellEager -or $ExplicitShellBash -or $ExplicitScrubEnv -or $ExplicitPreserveEnv)) {
+    throw "-ShellTools, -ShellEagerTools, -ShellBashPath, -ScrubEnv and -PreserveEnv cannot be combined with -SkipShell."
 }
 
 Push-Location -LiteralPath $RepoRoot
@@ -1368,16 +1403,8 @@ try {
     if ($ShellEagerTrimmed -and ($ShellEagerTrimmed.ToLowerInvariant() -ne "none")) {
         $ShellEagerList = Split-UniqueCsv -Csv $ShellEagerTrimmed
         Assert-ValidShellToolNames -Names $ShellEagerList -ParamName "ShellEagerTools"
-        if ($ShellToolList.Count -gt 0) {
-            if ($PSBoundParameters.ContainsKey("ShellEagerTools")) {
-                foreach ($eagerName in $ShellEagerList) {
-                    if ($ShellToolList -notcontains $eagerName) {
-                        throw "Tool '$eagerName' in -ShellEagerTools is not included in -ShellTools ($($ShellToolList -join ','))"
-                    }
-                }
-            } else {
-                $ShellEagerList = @($ShellEagerList | Where-Object { $ShellToolList -contains $_ })
-            }
+        if (-not $ExplicitShellEager) {
+            $ShellEagerList = @($ShellEagerList | Where-Object { $ShellToolList -contains $_ })
         }
     }
 
@@ -1396,6 +1423,22 @@ try {
         }
         $installed
     }
+    $existingServers = Get-ConfigField $existingConfig mcpServers
+    $legacySteps = @(
+        foreach ($name in 'code','shell') {
+            if ($null -ne $existingServers -and $existingServers.PSObject.Properties[$name]) {
+                "Back up and migrate mcpServers.$name to agyrs, or rename it if unrelated."
+            }
+        }
+        if (Test-Path -LiteralPath (Join-Path $PluginBinDir 'agyrs-shell.exe')) {
+            'Close old sessions and move bin/agyrs-shell.exe outside the plugin.'
+        }
+    )
+    if ($legacySteps.Count) {
+        $legacy = "Full verification requires migrating the old installation. $($legacySteps -join ' ') Sync preserves these entries."
+        if ($VerifyAfterSync -and -not $DryRun) { throw $legacy }
+        Write-Warning $legacy
+    }
     # The renderer edits the document in place. Keep the original for preview and upgrade hints.
     $preservedConfig = if ($null -ne $existingConfig -and ($DryRun -or -not $ForceTemplates)) {
         $existingConfig | ConvertTo-Json -Depth 64 | ConvertFrom-Json
@@ -1413,7 +1456,22 @@ try {
     }
     $serverEnv = Get-ConfigField $configDoc.mcpServers.agyrs 'env'
     $HasShell = ($candidateSelection.Profile -ne "code") -and (@($candidateSelection.Enabled | Where-Object { $_ -in $ValidShellTools }).Count -gt 0)
-    $EffectiveRulePath = if ($HasShell -or $candidateSelection.Enabled -contains 'verify_delta') {
+    # Host-side visibility changes guides, not the MCP registration or its install mode.
+    $routing = $candidateSelection.Clone()
+    $settings = Get-ConfigField $configDoc.mcpServers.agyrs tools
+    $routing.Enabled = @($candidateSelection.Enabled | Where-Object {
+        $visible = Get-ConfigField (Get-ConfigField $settings $_) enabled
+        $visible -isnot [bool] -or $visible
+    })
+    if (-not $routing.Enabled.Count) { throw 'No enabled tools remain in mcp_config.json. Check --profile, --tools, --read-only and tools.*.enabled.' }
+    if ($ExplicitShellEager) {
+        foreach ($name in $ShellEagerList) {
+            if ($name -notin $routing.Enabled -or $name -notin $candidateSelection.Eager) {
+                throw "Tool '$name' in -ShellEagerTools must be enabled for preloading. Check -ShellTools, -ToolLoading and mcp_config.json."
+            }
+        }
+    }
+    $EffectiveRulePath = if (@($routing.Enabled | Where-Object { $_ -notin $ToolManifest.profiles.code }).Count) {
         $SourceWindowsRulePath
     } else {
         $SourceWindowsCodeRulePath
@@ -1423,7 +1481,7 @@ try {
     $destRule = Join-Path $TargetRulesDir $ruleName
     $hasRuleTemplate = Test-Path -LiteralPath $EffectiveRulePath -PathType Leaf
     if ($hasRuleTemplate) {
-        $ruleText = Get-RenderedRule $EffectiveRulePath $candidateSelection
+        $ruleText = Get-RenderedRule $EffectiveRulePath $routing
         $ruleHash = Get-BytesSha256Hex ([Text.Encoding]::UTF8.GetBytes($ruleText))
         if (-not $SkipRules) {
             Watch-SyncPath $agPlan $destRule
@@ -1483,7 +1541,7 @@ try {
             Write-Host "[DryRun] Would sync $SourceSkillsDir -> $TargetSkillsDir" -ForegroundColor Yellow
             if ((Test-Path -LiteralPath $SourceSkillsDir -PathType Container) -and (Test-Path -LiteralPath $TargetSkillsDir -PathType Container)) {
                 $previewSourceSkills = @{}
-                foreach ($tool in $candidateSelection.Enabled) {
+                foreach ($tool in $routing.Enabled) {
                     if ($tool -in $DefaultCodeTools) { $previewSourceSkills['agyrs-code-intel'] = $true }
                     if ($tool -in $ValidShellTools -or $tool -in $ReadOnlyDeniedTools) { $previewSourceSkills['agyrs-edit-shell'] = $true }
                 }
@@ -1536,6 +1594,9 @@ try {
     $probe = Read-CandidateSchema $ReleaseExe $probeArgs 'antigravity' $serverEnv
     $sourceSkills = @{}
     if (-not $SkipSkills) {
+        if ($routing.Enabled.Count -ne $candidateSelection.Enabled.Count) {
+            $probe = Read-CandidateSchema $ReleaseExe @('schema', '--skills', '--tools', ($routing.Enabled -join ',')) 'antigravity' $serverEnv
+        }
         foreach ($name in @("agyrs-code-intel", "agyrs-edit-shell")) {
             $skill = Get-ConfigField $probe.skills $name
             $sourcePath = Join-Path (Join-Path $SourceSkillsDir $name) "SKILL.md"

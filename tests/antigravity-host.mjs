@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
-import { antigravityEnv, parseHostArgs, verifyHostEvents, verifyWorkflowOutputs, workflowRequests } from '../scripts/verify-antigravity.mjs'
+import { antigravityEnv, parseHostArgs, parseOracle, verifyHostEvents, verifyWorkflowOutputs, workflowRequests } from '../scripts/verify-antigravity.mjs'
 import { boundaryResults, controlResults, mixedContinuation } from '../scripts/antigravity-boundary.mjs'
 
 const workspace = resolve('workspace-源码')
@@ -82,6 +82,17 @@ test('disabled workflows are reported and excluded from allowed host calls regar
     /Unexpected agyrs tool: apply_edits/)
 })
 
+test('the read workflow fits the registered schema and checks coverage before a host call', () => {
+  const env = { AGYRS_MAX_INLINE_BYTES: '1024' }
+  const { read_slices } = workflowRequests({ env }).requests
+  assert.equal(read_slices.inputs.max_chars, 1024)
+  read_slices.output = 'only a partial long function'
+  assert.throws(() => verifyWorkflowOutputs({ read_slices }, workspace), /continuation.*1024.*AGYRS_MAX_INLINE_BYTES/)
+  assert.equal(workflowRequests({ env: { agyrs_max_inline_bytes: '2399' } }).requests.read_slices.inputs.max_chars, 2399)
+  assert.equal(workflowRequests({ env: { AGYRS_MAX_INLINE_BYTES: ' ' } }).requests.read_slices.inputs.max_chars, 2400)
+  assert.ok(workflowRequests({ env, tools: { read_slices: { enabled: false } } }).requests.batch_search)
+})
+
 test('selected workflows still validate revisions, continuation and dry run when other tools are hidden', () => {
   const cwd = process.cwd()
   const { batch_search, read_slices, apply_edits } = workflowRequests({}).requests
@@ -138,6 +149,18 @@ test('rejects a SUCCESS result carrying denied_actions, or a failed tool without
   delete events.at(-1).result.denied_actions
   events[0].step_update.state = 'ERROR'
   assert.throws(() => verifyHostEvents(events, workspace, expected), /Host tool failed/)
+  for (const state of ['FAILED', 'CANCELLED', 'CANCELED']) {
+    events[0].step_update.state = state
+    assert.throws(() => verifyHostEvents([events[0], ...successfulEvents()], workspace, expected), /Host tool failed/)
+  }
+})
+
+test('an explicit oracle always requires both SHA-256 digests', () => {
+  const valid = { search: 'a'.repeat(64), read_merged: 'b'.repeat(64) }
+  assert.deepEqual(parseOracle(JSON.stringify(valid)), valid)
+  for (const bad of [false, null, 0, '', [], {}, { search: valid.search }, { ...valid, read_merged: 'A'.repeat(64) }]) {
+    assert.throws(() => parseOracle(JSON.stringify(bad)), /--oracle requires/)
+  }
 })
 
 test('even successful required calls cannot hide an extra write, foreign server, or unrelated file read', () => {

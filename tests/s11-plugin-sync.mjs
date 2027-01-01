@@ -41,7 +41,7 @@ function runSyncScript({
   scrubEnv = undefined,
   preserveEnv = "",
   skipShell = false,
-  skipChecks = true,
+  skipChecks,
   skipRules = false,
   dryRun = false,
   verify = false,
@@ -84,7 +84,7 @@ function runSyncScript({
     args.push("-PreserveEnv", preserveEnv);
   }
   if (skipShell) args.push("-SkipShell");
-  if (skipChecks) args.push("-SkipChecks");
+  if (skipChecks ?? !verify) args.push("-SkipChecks");
   if (skipRules) args.push("-SkipRules");
   if (dryRun) args.push("-DryRun");
   if (verify) args.push("-Verify");
@@ -441,6 +441,58 @@ export function readPreviewSync({ repoRoot, binPath, baseTmp, runVerifyInstall }
  * isolated temp directory with spaces in its path — never touching the user's
  * real plugin installation.
  */
+export function toolSelectionSync({ repoRoot, binPath, baseTmp, runVerifyInstall }) {
+  const pluginDir = path.join(baseTmp, "selection");
+  const isolatedEnv = buildIsolatedEnv(path.join(baseTmp, "selection-state"));
+  const runSync = createSyncRunner(isolatedEnv);
+  const sync = opts => runSync({ repoRoot, binPath, pluginDir, hostTarget: null, ...opts });
+  const config = path.join(pluginDir, "mcp_config.json");
+  const manifest = path.join(pluginDir, ".install-manifest.json");
+  const server = () => readJsonNoBom(config).parsed.mcpServers.agyrs;
+  const store = entry => fs.writeFileSync(config, JSON.stringify({ mcpServers: { agyrs: entry } }));
+  sync();
+  const initial = server();
+  const saved = readJsonNoBom(manifest);
+  for (const mode of [undefined, "unknown", "code-only"]) {
+    fs.writeFileSync(manifest, JSON.stringify({ ...saved.parsed, mode }));
+    const expected = mode === "code-only" ? /tools\/list returned 'unified'/ : /Expected mode/;
+    assert.throws(() => runVerifyInstall(["--plugin-dir", pluginDir, "--json"], isolatedEnv),
+      err => err.status === 1 && JSON.parse(err.stdout).errors.some(issue => expected.test(issue)));
+  }
+  assert.throws(() => sync({ verify: true, skipShell: true }), /tools\/list returned 'unified'/);
+  fs.writeFileSync(manifest, saved.raw);
+  for (const opts of [{ shellTools: "invalid" }, { scrubEnv: true }, { dryRun: true }]) {
+    assert.throws(() => sync({ verify: true, ...opts }), /installation only/);
+  }
+
+  const readOnly = { ...initial, args: [...initial.args, "--read-only", "--eager-tools=" + Object.keys(initial.tools).join(",")] };
+  store(readOnly);
+  sync();
+  assert.deepEqual(Object.keys(server().tools), ["batch_search", "read_slices"]);
+  assert.ok(server().args.includes("--eager-tools=batch_search,read_slices"));
+  assert.match(readManagedRule(pluginDir), /Read-only MCP/);
+  readOnly.tools.exec.custom = "preserve";
+  store(readOnly);
+  assert.throws(() => sync({ dryRun: true }), /custom tools\.exec/);
+  assert.deepEqual(server(), readOnly);
+
+  const hidden = { ...initial, args: ["--tools=batch_search,exec", "--ipc"], tools: { exec: { enabled: false } } };
+  store(hidden);
+  sync();
+  assert.deepEqual(server(), hidden);
+  assert.equal(readJsonNoBom(manifest).parsed.mode, "unified");
+  assert.doesNotMatch(readManagedRule(pluginDir), /`exec`/);
+  assert.equal(fs.existsSync(path.join(pluginDir, "skills", "agyrs-edit-shell")), false);
+  assert.throws(() => sync({ shellEagerTools: "exec", dryRun: true }), /must be enabled/);
+
+  store({ ...initial, args: ["--tools=batch_search,job_start", "--ipc"], tools: {} });
+  sync({ shellEagerTools: "job_start" });
+  assert.equal(server().tools.job_start.eager, true);
+  assert.throws(() => sync({ shellEagerTools: "exec", dryRun: true }), /must be enabled/);
+  store({ ...initial, args: ["--profile=invalid"] });
+  assert.throws(() => sync({ dryRun: true }), /Invalid --profile/);
+}
+
 export async function s11PluginPackagingAndSync({
   repoRoot,
   binPath,
@@ -504,6 +556,7 @@ export async function s11PluginPackagingAndSync({
 
     await workspaceProtectionSync({ repoRoot, binPath, baseTmp });
     readPreviewSync({ repoRoot, binPath, baseTmp, runVerifyInstall });
+    toolSelectionSync({ repoRoot, binPath, baseTmp, runVerifyInstall });
     // 1. Dry-run (code-only via -SkipShell) must not mutate disk.
     const dryOut = runSync({
       repoRoot,
@@ -724,6 +777,7 @@ export async function s11PluginPackagingAndSync({
     assert.doesNotMatch(dryDefault, /Codex/);
     const synced = runSync({ ...defaults, toolLoading: "eager" });
     assert.match(synced, /agyrs install verify PASSED/);
+    assert.doesNotMatch(synced, /agyrs\.exe\.old\./, "The current rollback image is not a stale backup");
     assert.match(synced, /Antigravity local: committed/);
     assert.match(runSync({ ...defaults, verify: true }), /agyrs install verify PASSED/);
     assert.equal(fs.existsSync(cliMarker), false);
@@ -822,6 +876,7 @@ export async function s11PluginPackagingAndSync({
     ]);
     const customVerify = JSON.parse(customVerifyRaw);
     assert.ok(customVerify.warnings.some((warning) => warning.includes("agyrs-guard.PreToolUse")));
+    assert.ok(customVerify.warnings.some((warning) => warning.includes("agyrs.exe.old.")));
     assert.equal(
       customVerify.ok,
       true,

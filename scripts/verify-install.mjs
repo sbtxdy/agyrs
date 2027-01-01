@@ -70,6 +70,7 @@ const NORMALIZED_TEXT_EXTS = new Set([
 function parseArgs(argv) {
   const opts = {
     pluginDir: path.join(os.homedir(), ".gemini", "config", "plugins", "agyrs"),
+    syncId: null,
     binaryPath: null,
     mode: "auto",
     checkSource: false,
@@ -84,6 +85,11 @@ function parseArgs(argv) {
         throw new Error("--plugin-dir requires a non-empty directory path");
       }
       opts.pluginDir = path.resolve(argv[++i]);
+    } else if (arg === "--sync-id") {
+      if (!/^[0-9a-f]{32}$/.test(argv[i + 1] ?? "")) {
+        throw new Error("--sync-id requires the installer's 32-digit hexadecimal transaction ID");
+      }
+      opts.syncId = argv[++i];
     } else if (arg === "--binary-path") {
       if (!argv[i + 1]?.trim() || argv[i + 1].startsWith("--")) {
         throw new Error("--binary-path requires a file path");
@@ -416,7 +422,14 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
       const marked = configured.filter(([, settings]) => settings.eager === true).map(([name]) => name).sort(ordinalCompare);
       if (expected.join() !== marked.join()) throw new Error(`Registration eager [${marked}] differs from --eager-tools [${expected}]`);
     }
-    return { tools: tools.map((entry) => entry.name), readOnly };
+    // Host visibility affects routing and skills, but cannot turn a shell-capable
+    // MCP registration into a code-only one.
+    const listed = tools.map((entry) => entry.name);
+    const mode = listed.every(name => DEFAULT_CODE_TOOLS.includes(name) || name === "verify_delta")
+      ? "code-only" : "unified";
+    const visible = listed.filter(name => server.tools?.[name]?.enabled !== false);
+    if (!visible.length) throw new Error("No tools remain enabled in mcp_config.json");
+    return { tools: visible, readOnly, mode };
   } catch (err) {
     errors.push(`Configured MCP service failed its handshake or tool listing: ${String(err.stderr || err.message).trim()}`);
   }
@@ -438,7 +451,7 @@ function getRepoGitState(repoRoot) {
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
     if (sha) out.git_sha = sha;
-    const status = execFileSync("git", ["--no-optional-locks", "-C", repoRoot, "status", "--porcelain"], {
+    const status = execFileSync("git", ["--no-optional-locks", "-C", repoRoot, "status", "--porcelain", "--untracked-files=normal"], {
       encoding: "utf8",
       timeout: 5_000,
       stdio: ["ignore", "pipe", "ignore"],
@@ -590,6 +603,7 @@ function main() {
         "",
         "Options:",
         "  --plugin-dir <DIR>    Installed plugin directory (default: ~/.gemini/config/plugins/agyrs)",
+        "  --sync-id <ID>        Installer only. Identify the active transaction's rollback image",
         "  --mode <MODE>         auto (default) | unified | code-only",
         "  --binary-path <FILE>  Require the installed engine to match this file's SHA-256",
         "  --check-source        Compare with this checkout. Without --binary-path, also compare",
@@ -634,13 +648,13 @@ function main() {
     if (manifest.plugin_name !== "agyrs") {
       errors.push(`Unexpected manifest plugin_name: ${JSON.stringify(manifest.plugin_name)}`);
     }
-    if (resolvedMode === "auto") {
-      resolvedMode = manifest.mode === "unified" ? "unified" : "code-only";
-    } else if (manifest.mode && manifest.mode !== resolvedMode) {
+    if (!["code-only", "unified"].includes(manifest.mode)) {
+      errors.push("Expected mode 'code-only' or 'unified' in .install-manifest.json");
+    } else if (resolvedMode === "auto") {
+      resolvedMode = manifest.mode;
+    } else if (manifest.mode !== resolvedMode) {
       errors.push(`Install mode mismatch: manifest='${manifest.mode}', requested='${resolvedMode}'`);
     }
-  } else if (resolvedMode === "auto") {
-    resolvedMode = "unified";
   }
 
   const expectedVersion = pluginJson?.version ?? manifest?.plugin_version ?? null;
@@ -724,6 +738,10 @@ function main() {
     } else {
       observed = verifyToolRegistration(expectedBin, registration, errors, serverName);
       if (observed) {
+        if (resolvedMode === "auto") resolvedMode = observed.mode;
+        if (resolvedMode !== observed.mode) {
+          errors.push(`Install mode mismatch: expected '${resolvedMode}', tools/list returned '${observed.mode}'. Check mcp_config.json and resync.`);
+        }
         const probe = runBinaryCapture(
           expectedBin,
           ["schema", "--skills", `--tools=${observed.tools.join(",")}`],
@@ -738,7 +756,7 @@ function main() {
             if (text === null) {
               if (fs.existsSync(path.join(pluginDir, "skills", name))) errors.push(`Inactive skill installed: ${rel}`);
             } else if (!text || diskBundle?.files[rel] !== sha256Utf8(text.replaceAll("\r\n", "\n"))) {
-              errors.push(`Installed skill does not match enabled tools: ${rel}`);
+              errors.push(`Installed skill does not match enabled tools: ${rel}. Run sync-plugin.ps1 without -SkipSkills.`);
             }
           }
         } catch (err) {
@@ -747,10 +765,10 @@ function main() {
       }
     }
     if ("shell" in servers || "code" in servers) {
-      errors.push("mcp_config.json still contains a legacy Windows code or shell registration");
+      errors.push("Review mcpServers.code and mcpServers.shell in mcp_config.json. Back up legacy settings outside the plugin, migrate to mcpServers.agyrs and rename any unrelated entries before syncing.");
     }
     if (fs.existsSync(path.join(pluginDir, "bin", "agyrs-shell.exe"))) {
-      errors.push("Legacy bin/agyrs-shell.exe is still installed");
+      errors.push("Legacy bin/agyrs-shell.exe is still installed. Close old sessions and move it outside the plugin before syncing.");
     }
     for (const retired of RETIRED_SKILL_DIRS) {
       if (fs.existsSync(path.join(pluginDir, "skills", retired))) {
@@ -777,10 +795,14 @@ function main() {
     verifyHooks(hooksPath, expectedBin, errors, manifest?.hooks_customized === true ? warnings : errors);
     const binDir = path.join(pluginDir, "bin");
     if (fs.existsSync(binDir)) {
-      const staleOld = fs.readdirSync(binDir).filter((n) => n.includes(".old."));
+      // A failed rollback can leave its recovery directory behind after the lock closes.
+      const pending = opts.syncId && fs.existsSync(path.join(pluginDir, ".agyrs-sync.lock"))
+        && fs.existsSync(path.join(pluginDir, `.agyrs-rollback-${opts.syncId}`))
+        ? `agyrs.exe.old.${opts.syncId}` : null;
+      const staleOld = fs.readdirSync(binDir).filter((n) => n.includes(".old.") && n !== pending);
       if (staleOld.length > 0) {
         warnings.push(
-          `Locked previous binary backup(s) still in bin/ (${staleOld.join(", ")}); restart host client and re-sync to clean.`,
+          `Previous binary backups found in bin/ (${staleOld.join(", ")}). If they remain after sync, close old sessions and sync again.`,
         );
       }
     }

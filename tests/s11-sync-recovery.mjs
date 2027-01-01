@@ -84,7 +84,12 @@ export function checkSyncDestinations({ repoRoot, baseTmp, runSync, sha256File }
     const { ag, pluginDir } = fixture();
     fs.mkdirSync(path.join(pluginDir, "bin"), { recursive: true });
     fs.copyFileSync(candidate, path.join(pluginDir, "bin/agyrs-shell.exe"));
-    assert.match(runSync(ag), /Antigravity local: committed/);
+    assert.throws(() => runSync({ ...ag, hostTarget: null }), /Full verification requires migrating/);
+    assert.equal(fs.existsSync(path.join(pluginDir, "bin/agyrs.exe")), false);
+    const result = runSync(ag);
+    assert.match(result, /Full verification requires migrating/);
+    assert.match(result, /Antigravity local: committed/);
+    assert.equal(sha256File(path.join(pluginDir, "bin/agyrs-shell.exe")), sha256File(candidate));
     assert.equal(sha256File(path.join(pluginDir, "bin/agyrs.exe")), sha256File(candidate));
   }
   // Old marketplace and package directories must still be protected from accidental conversion.
@@ -396,7 +401,10 @@ export function checkSyncRecovery({ repoRoot, baseTmp, runSync, isolatedEnv, sha
     const withBackup = digests(pluginDir);
     assert.match(runSync({ ...defaults, verify: true }, session), /agyrs install verify PASSED/);
     assert.deepEqual(digests(pluginDir), withBackup, "verification must leave old images alone");
-    assert.match(runSync(defaults, session), /Antigravity local: committed/);
+    const resync = runSync(defaults, session);
+    assert.match(resync, /Antigravity local: committed/);
+    assert.deepEqual(resync.match(/agyrs\.exe\.old\.[0-9a-f]{32}/g), backups,
+      "Report earlier backups during sync, excluding only the current rollback image");
     assert.equal(fs.existsSync(backupPath), false, "same-image retry must clean released backups");
     const committed = digests(pluginDir);
     assert.match(runSync({ ...defaults, verify: true }, session), /agyrs install verify PASSED/);

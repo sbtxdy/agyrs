@@ -48,7 +48,9 @@ export function verifyHostEvents(events, workspace, expected, definitionsDir = d
   for (const { step_update: step } of events) {
     if (step?.step_type !== 'tool') continue
     const info = step.tool_info ?? {}
-    if (step.state === 'ERROR' || info.error) throw new Error(`Host tool failed: ${step.tool_name}`)
+    if (['ERROR', 'FAILED', 'CANCELLED', 'CANCELED'].includes(step.state) || info.error) {
+      throw new Error(`Host tool failed: ${step.tool_name} (${step.state})`)
+    }
     if (step.state !== 'DONE') continue
     const params = info.parameters ?? {}
     let name = step.tool_name
@@ -160,6 +162,14 @@ export function workflowRequests(config) {
     }
   }
   if (!Object.keys(requests).length) throw new Error('No enabled workflows. Skipped: ' + skipped.join(', '))
+  // Respect the registration's schema limit. The direct CLI checks the actual
+  // fixture and continuation before any host call, even with a smaller budget.
+  const env = antigravityEnv(config.env, {})
+  const limit = Object.entries(env).find(([key]) => key.toUpperCase() === 'AGYRS_MAX_INLINE_BYTES')?.[1]
+  if (requests.read_slices && /^\+?\d+$/.test(String(limit).trim())) {
+    const read = requests.read_slices.inputs
+    read.max_chars = Math.min(read.max_chars, Math.max(1024, Number(limit)))
+  }
   return { requests, skipped }
 }
 
@@ -195,7 +205,7 @@ function verifyWorkflowRead({ inputs, output: read }, workspace, searchRev) {
       first.expected_rev !== read.match(/\[rev:([0-9a-f]{12})/)?.[1] ||
       !boundary || first.start_line !== Number(boundary[1]) + 1 ||
       !Number.isInteger(first.end_line) || first.end_line < first.start_line) {
-    throw new Error('Budgeted multi-symbol read must include the short body and continuation')
+    throw new Error(`Budgeted multi-symbol read must include the short body and continuation (max_chars=${inputs.max_chars}). Check the checkout and AGYRS_MAX_INLINE_BYTES.`)
   }
   return readRev
 }
@@ -229,6 +239,16 @@ export function parseHostArgs(argv) {
   }
 }
 
+export function parseOracle(text) {
+  const oracle = JSON.parse(text)
+  for (const key of ['search', 'read_merged']) {
+    if (typeof oracle?.[key] !== 'string' || !/^[0-9a-f]{64}$/.test(oracle[key])) {
+      throw new Error(`--oracle requires a lowercase SHA-256 digest for ${key}`)
+    }
+  }
+  return oracle
+}
+
 async function main(argv) {
   const values = parseHostArgs(argv)
   if (values.help) {
@@ -238,6 +258,8 @@ async function main(argv) {
 
 --plugin-dir selects the installed mcp_config.json for comparison. --definitions-dir selects
 the exact server schema directory for allowed lazy reads. Neither changes agy's registrations.
+Supply a source checkout path when running from a ZIP. --oracle takes a user-provided JSON
+object with lowercase SHA-256 digests for search and read_merged (see plugin/README.md).
 --boundary runs the real CLI with synthetic files, a temporary profile, a read-only agyrs
 registration and a loopback Gemini test peer. No sign-in or external model is required.`)
     return
@@ -256,7 +278,7 @@ registration and a loopback Gemini test peer. No sign-in or external model is re
     return
   }
   const workspace = realpathSync.native(resolve(values.workspace ?? join(dirname(script), '..')))
-  const golden = values.oracle ? JSON.parse(readFileSync(values.oracle, 'utf8')) : null
+  const golden = values.oracle ? parseOracle(readFileSync(values.oracle, 'utf8')) : null
   const { requests, skipped } = values.workflows ? workflowRequests(config) : {
     skipped: [],
     requests: {
@@ -274,7 +296,12 @@ registration and a loopback Gemini test peer. No sign-in or external model is re
     }).replace(/\r?\n$/, '')
     req.output = direct(req.inputs)
     if (req.cli === 'read' && req.inputs.max_chars != null) {
-      req.outputWithBudget = max_chars => direct({ ...req.inputs, max_chars })
+      req.outputWithBudget = max_chars => {
+        const inputs = { ...req.inputs, max_chars }
+        const output = direct(inputs)
+        verifyWorkflowRead({ inputs, output }, workspace)
+        return output
+      }
     }
     if (golden && createHash('sha256').update(req.output).digest('hex') !== golden[req.key]) {
       throw new Error(`Direct ${req.cli} output differs from frozen oracle ${req.key}`)
